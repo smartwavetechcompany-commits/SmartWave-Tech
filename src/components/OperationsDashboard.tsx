@@ -2075,6 +2075,7 @@ export function OperationsDashboard() {
                         const isCredit = bal < -0.01;
                         const totalSettled = account.totalPayments;
                         const totalDiscount = account.totalDiscounts || 0;
+                        const totalRateAdj = account.totalRateAdjustments || 0;
                         const isOutstanding = bal > 0.01 && totalSettled <= 0;
                         const isPartial = bal > 0.01 && totalSettled > 0;
 
@@ -2098,6 +2099,18 @@ export function OperationsDashboard() {
                                 {totalSettled > 0 ? `(${formatCurrency(totalSettled, currency, exchangeRate)} paid)` : '(Unpaid)'}
                               </span>
                             </div>
+                            {totalRateAdj !== 0 && (
+                              <div className={cn(
+                                "text-[9px] font-medium flex items-center gap-1",
+                                totalRateAdj < 0 ? "text-sky-400" : "text-amber-400"
+                              )}>
+                                <span>
+                                  {totalRateAdj < 0 ? 'Rate Adj:' : 'Rate Adj (Upgrade):'}{' '}
+                                  {totalRateAdj > 0 ? '+' : ''}
+                                  {formatCurrency(totalRateAdj, currency, exchangeRate)}
+                                </span>
+                              </div>
+                            )}
                             {totalDiscount > 0 && (
                               <div className="text-[9px] text-emerald-400 font-medium flex items-center gap-1">
                                 <Tag size={10} className="text-emerald-400 shrink-0" />

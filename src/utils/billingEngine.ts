@@ -66,6 +66,8 @@ export interface BillingState {
   totalPayments: number;       // Actual payments received from guest
   totalDiscounts?: number;     // Total discounts applied (promotions, concessions)
   totalCredits?: number;       // Total credits reducing debt (payments + discounts + transfers)
+  totalRateAdjustments?: number; // Signed room-transfer rate adjustments (negative = downgrade, positive = upgrade)
+  netCharges?: number;         // Net charges after rate adjustments and discounts
   outstandingBalance: number;  // totalCharges - totalCredits
   isOverstaying: boolean;      // True if the guest is currently overstaying
   projectedRoomCharge: number; // Charges that are due but not yet posted
@@ -745,6 +747,8 @@ export function calculateBilling(
     totalPayments: account.totalPayments,
     totalDiscounts: account.totalDiscounts,
     totalCredits: account.totalCredits,
+    totalRateAdjustments: account.totalRateAdjustments || 0,
+    netCharges: account.netCharges ?? account.totalCharges,
     outstandingBalance: account.outstandingBalance,
     isOverstaying: res.status === 'checked_in' && account.totalOverstayCharges > 0,
     projectedRoomCharge: 0,

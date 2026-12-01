@@ -3,6 +3,7 @@ import { collection, getDocs, query, where } from 'firebase/firestore';
 import { LedgerEntry, Guest, Reservation, Hotel, FinanceRecord } from '../types';
 import { calculateStayDuration } from '../utils/dateUtils';
 import { calculateReservationAccount } from '../utils/financialUtils';
+import { isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 
 export interface GuestAccountSummary {
   totalCharges: number;
@@ -232,7 +233,9 @@ export function calculateGuestFinancialPosition(
 
           totalCredits += e.amount;
 
-          if (cat === 'payment' && !isDiscount) {
+          if (isRateAdjustmentEntry(e)) {
+            // Rate adjustment reduces balance via totalCredits, never counted as cash payment or money transfer
+          } else if (cat === 'payment' && !isDiscount) {
             totalPayments += e.amount;
           } else if (isDiscount) {
             totalDiscounts += e.amount;
@@ -267,7 +270,9 @@ export function calculateGuestFinancialPosition(
 
         totalCredits += e.amount;
 
-        if (cat === 'payment' && !isDiscount) {
+        if (isRateAdjustmentEntry(e)) {
+          // Rate adjustment reduces balance via totalCredits, never counted as cash payment or money transfer
+        } else if (cat === 'payment' && !isDiscount) {
           totalPayments += e.amount;
         } else if (isDiscount) {
           totalDiscounts += e.amount;

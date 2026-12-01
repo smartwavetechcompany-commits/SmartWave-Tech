@@ -175,10 +175,12 @@ export function formatCurrency(amount: number, currency: 'NGN' | 'USD' = 'NGN', 
   const value = currency === 'USD' ? safeAmount / safeRate : safeAmount;
   
   if (currency === 'NGN') {
-    return '₦' + new Intl.NumberFormat('en-NG', {
+    const isNeg = value < -0.004;
+    const formatted = new Intl.NumberFormat('en-NG', {
       minimumFractionDigits: 0,
       maximumFractionDigits: 0,
-    }).format(value);
+    }).format(Math.abs(value));
+    return `${isNeg ? '-' : ''}₦${formatted}`;
   }
 
   return new Intl.NumberFormat('en-US', {

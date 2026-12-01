@@ -3,6 +3,7 @@ import { BillingEngine } from './billingEngine';
 import { calculateStayDuration } from './dateUtils';
 import { calculateBookedRoomTotal } from './rateSnapshot';
 import { isPostedPenaltyLedgerEntry } from './policyUtils';
+import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 
 export interface GuestAccountSummary {
   totalCharges: number;
@@ -11,9 +12,11 @@ export interface GuestAccountSummary {
   totalServiceCharges: number;
   totalPayments: number; // Actual payments received from guest (cash, card, bank, etc.)
   totalDiscounts: number; // Discounts / promotional concessions granted
-  totalCredits: number; // Total credits reducing debt (payments + discounts + transfers)
+  totalCredits: number; // Total credits reducing debt (payments + discounts + transfers + rate adjustments)
   totalRefunds: number;
   totalTransfers: number;
+  totalRateAdjustments?: number; // Signed room-transfer rate adjustments (negative = downgrade credit, positive = upgrade debit)
+  netCharges?: number; // Net charges after rate adjustments and discounts
   outstandingBalance: number; // Positive = guest owes money (Debt), 0 = settled, Negative = credit balance (Overpaid)
   netAmountDue: number; // Always non-negative amount owed or 0 if paid/credit
   creditBalance: number; // Always non-negative overpayment/credit or 0
@@ -75,7 +78,9 @@ export function calculateReservationAccount(
 
           totalCredits += e.amount;
 
-          if (cat === 'payment' && !isDiscount) {
+          if (isRateAdjustmentEntry(e)) {
+            // Rate adjustment reduces debt via totalCredits, never counted as cash payment or money transfer
+          } else if (cat === 'payment' && !isDiscount) {
             totalPayments += e.amount;
           } else if (isDiscount) {
             totalDiscounts += e.amount;
@@ -153,8 +158,16 @@ export function calculateReservationAccount(
   let totalCredits = 0; // All credit entries reducing charges
   let totalRefunds = 0;
   let totalTransfers = 0;
+  let totalRateAdjustments = 0;
+  let rateAdjustmentReductions = 0;
 
   if (resLedger && resLedger.length > 0) {
+    const ledgerSummary = computeFolioSummary(resLedger, {
+      currentRoomNumber: res.roomNumber,
+      reservationStatus: res.status,
+    });
+    totalRateAdjustments = ledgerSummary.rateAdjustments;
+    rateAdjustmentReductions = ledgerSummary.rateAdjustmentReductions;
     const nightly = BillingEngine.getNightlyRate(res, hotel, ledgerEntries);
     const maxLegitimateGrossRoom = calculateBookedRoomTotal(
       res,
@@ -216,7 +229,10 @@ export function calculateReservationAccount(
 
         totalCredits += e.amount;
 
-        if (cat === 'payment' && !isDiscount) {
+        if (isRateAdjustmentEntry(e)) {
+          // Rate adjustment (e.g. room transfer to a cheaper room) reduces balance via totalCredits
+          // but is NOT cash/payment and NOT a money transfer.
+        } else if (cat === 'payment' && !isDiscount) {
           totalPayments += e.amount;
         } else if (isDiscount) {
           totalDiscounts += e.amount;
@@ -380,6 +396,8 @@ export function calculateReservationAccount(
     accountStatus = 'SETTLED';
   }
 
+  const netCharges = Number((totalCharges - rateAdjustmentReductions - totalDiscounts).toFixed(2));
+
   return {
     totalCharges,
     totalRoomCharges,
@@ -390,6 +408,8 @@ export function calculateReservationAccount(
     totalCredits,
     totalRefunds,
     totalTransfers,
+    totalRateAdjustments: Number(totalRateAdjustments.toFixed(2)),
+    netCharges,
     outstandingBalance,
     netAmountDue,
     creditBalance,
@@ -659,7 +679,9 @@ export function calculateGuestAccount(
           credits += e.amount;
           const cat = (e.category || '').toLowerCase();
           const desc = (e.description || '').toLowerCase();
-          if (cat === 'discount' || desc.includes('discount') || desc.includes('promo')) {
+          if (isRateAdjustmentEntry(e)) {
+            // Rate adjustment reduces debt via credits, never counted as cash payment or transfer
+          } else if (cat === 'discount' || desc.includes('discount') || desc.includes('promo')) {
             discounts += e.amount;
           } else if (cat === 'payment') {
             directPayments += e.amount;

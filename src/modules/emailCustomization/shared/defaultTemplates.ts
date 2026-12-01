@@ -991,6 +991,7 @@ export function buildDefaultTemplateVariant(
           { id: "row_checkout", label: isDe ? "Abreise" : "Check-Out", valueTemplate: "{{check_out_date}}" },
           { id: "row_rate_adj", label: isDe ? "Preisanpassung" : "Rate Adjustment", valueTemplate: "{{rate_adjustment}}" },
           { id: "row_total", label: isDe ? "Aktualisierter Gesamtbetrag" : "Updated Stay Total", valueTemplate: "{{total_amount}}" },
+          { id: "row_paid", label: isDe ? "Bezahlter Betrag" : "Amount Paid", valueTemplate: "{{amount_paid}}" },
           { id: "row_balance", label: isDe ? "Restbetrag" : "Remaining Balance", valueTemplate: "{{remaining_balance}}" },
         ],
       });

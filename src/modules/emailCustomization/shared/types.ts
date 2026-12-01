@@ -1232,8 +1232,8 @@ export const DEFAULT_HOTEL_EMAIL_SETTINGS: HotelEmailSettings = {
   dateFormat: "iso",
   timeFormat: "24h",
   currencyDisplay: {
-    mode: "code",
-    decimals: 2,
+    mode: "symbol",
+    decimals: 0,
     thousandsSeparator: ",",
   },
   preArrivalDaysBefore: 1,

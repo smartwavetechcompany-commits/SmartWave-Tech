@@ -155,7 +155,7 @@ function buildRenderContextFromRecords(params: {
     ledgerEntries,
     paymentAmount,
   });
-  const totalAmount = financial.hasFinancialData ? financial.originalAmount : undefined;
+  const totalAmount = financial.hasFinancialData ? financial.netPayableAmount : undefined;
   const originalAmount = financial.hasFinancialData ? financial.originalAmount : undefined;
   const discountAmount = financial.discountAmount > 0 ? financial.discountAmount : undefined;
   const amountPaid = financial.hasFinancialData ? financial.amountPaid : undefined;

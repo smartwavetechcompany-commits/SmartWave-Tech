@@ -4,9 +4,10 @@
  * IMPORTANT:
  * - Never mutates reservation, folio, payment, discount, or ledger records.
  * - Never modifies PMS financial business logic or billing calculations.
- * - Ensures granted discounts are clearly shown as discounts and NEVER misclassified
- *   as an outstanding balance due in guest emails.
+ * - Delegates ledger-backed calculations to the single source of truth `computeFolioSummary`
+ *   so emails, receipts, folios, booking rows, and guest profiles always agree identically.
  */
+import { computeFolioSummary } from "../../shared/folioSummary.ts";
 
 export type EmailPaymentStatusLabel =
   | "Fully Settled"
@@ -36,14 +37,23 @@ export interface EmailFinancialBreakdownInput {
    * pre-extension `reservation.ledgerBalance` or pre-extension `paymentStatus === "paid"`.
    */
   ignoreStaleReservationBalance?: boolean;
+  /**
+   * Only true for `reservation.stay_extended` events where newly added future nights may not yet
+   * be posted to the ledger. Never used for room transfers or regular ledger-backed emails.
+   */
+  allowUnpostedStayExtensionProjection?: boolean;
 }
 
 export interface EmailFinancialBreakdown {
   originalAmount: number;
   discountAmount: number;
+  /** Signed room-transfer rate adjustments (negative = downgrade credit, positive = upgrade debit) */
+  rateAdjustments?: number;
   netPayableAmount: number;
   amountPaid: number;
   remainingBalance: number;
+  /** Non-negative credit / overpayment balance when ledger balance is negative */
+  creditBalance?: number;
   paymentStatus: EmailPaymentStatusLabel;
   hasFinancialData: boolean;
 }
@@ -226,125 +236,84 @@ export function computeEmailFinancialBreakdown(
       ? resolveBookedStayRoomTotalWithExclusiveTax(res, input.hotel)
       : 0;
 
-  // 1. Authoritative ledger + reservation reconciliation path
+  // 1. Authoritative single-source-of-truth ledger path via computeFolioSummary
   if (entries.length > 0) {
-    let grossDebits = 0;
-    let roomAndStayTaxDebits = 0;
-    let ancillaryDebits = 0;
-    let penaltyDebits = 0;
-    let discountCredits = 0;
-    let discountDebits = 0;
-    let paymentCredits = 0;
-    let refundDebits = 0;
-
-    for (const e of entries) {
-      const amt = toFiniteNumber(e.amount) || 0;
-      if (amt <= 0) continue;
-      const type = String(e.type || "").toLowerCase();
-      const cat = String(e.category || "").toLowerCase();
-      const desc = String(e.description || "").toLowerCase();
-      const chargeType = String(e.chargeType || "").toLowerCase();
-
-      if (type === "debit") {
-        if (cat === "refund") {
-          refundDebits += amt;
-        } else if (cat === "discount") {
-          discountDebits += amt;
-        } else {
-          grossDebits += amt;
-          const isRoomOrOverstay =
-            cat === "room" ||
-            chargeType === "room_rate" ||
-            chargeType === "overstay";
-          const isAncillaryTax =
-            cat === "tax" &&
-            (desc.includes("restaurant") ||
-              desc.includes("f&b") ||
-              desc.includes("f & b") ||
-              desc.includes("bar") ||
-              desc.includes("kitchen") ||
-              desc.includes("food") ||
-              desc.includes("pos") ||
-              desc.includes("bill #"));
-          const isStayTax = cat === "tax" && !isAncillaryTax;
-
-          if (isRoomOrOverstay || isStayTax) {
-            roomAndStayTaxDebits += amt;
-          } else {
-            ancillaryDebits += amt;
-          }
-          if (isLedgerPenaltyEntry(e)) {
-            penaltyDebits += amt;
-          }
-        }
-      } else if (type === "credit") {
-        const isDiscount = cat === "discount" || desc.includes("discount") || desc.includes("promo");
-        if (isDiscount) {
-          discountCredits += amt;
-        } else if (
-          cat === "payment" ||
-          cat === "deposit" ||
-          cat === "city_ledger" ||
-          cat === "transfer" ||
-          cat === "loyalty" ||
-          cat === "credit"
-        ) {
-          paymentCredits += amt;
-        }
-      }
-    }
-
-    const resTotal = toFiniteNumber(res?.totalAmount) ?? 0;
-    const baseStayTotal = Math.max(resTotal, snapshotStayTotal);
-    const effectiveStayTotal =
-      overrideStayTotal !== undefined && overrideStayTotal > 0
-        ? Math.max(baseStayTotal, overrideStayTotal)
-        : baseStayTotal;
+    const summary = computeFolioSummary(entries, {
+      currentRoomNumber: res?.roomNumber ? String(res.roomNumber) : undefined,
+      reservationStatus: resStatus || undefined,
+    });
 
     // Preserve No-Show / Cancelled classification: only posted penalties create liability
-    if (isNoShowOrCancelled && penaltyDebits <= 0.01) {
-      const netPaid = round2(Math.max(0, paymentCredits - refundDebits));
+    if (isNoShowOrCancelled && summary.grossTotal <= 0.01) {
+      const resTotal = toFiniteNumber(res?.totalAmount) ?? 0;
+      const baseStayTotal = Math.max(resTotal, snapshotStayTotal);
       return {
-        originalAmount: round2(effectiveStayTotal > 0 ? effectiveStayTotal : grossDebits),
-        discountAmount: round2(Math.max(0, discountCredits - discountDebits)),
+        originalAmount: round2(baseStayTotal > 0 ? baseStayTotal : summary.grossTotal),
+        discountAmount: summary.discounts,
+        rateAdjustments: 0,
         netPayableAmount: 0,
-        amountPaid: netPaid,
+        amountPaid: summary.netPaymentsReceived,
         remainingBalance: 0,
+        creditBalance: summary.creditBalance,
         paymentStatus: "No Balance Due",
-        hasFinancialData: effectiveStayTotal > 0 || grossDebits > 0 || netPaid > 0,
+        hasFinancialData:
+          baseStayTotal > 0 || summary.grossTotal > 0 || summary.netPaymentsReceived > 0,
       };
     }
 
-    // Reconcile full booked/extended stay charges (snapshotStayTotal vs posted room debits) + ancillary debits,
-    // while also honoring any higher explicit post-extension total (e.g. authoritativeAccount.totalCharges).
-    const roomStayAndAncillary =
-      Math.max(roomAndStayTaxDebits, snapshotStayTotal, resTotal) + ancillaryDebits;
-    const originalAmount = round2(
-      isNoShowOrCancelled
-        ? penaltyDebits
-        : Math.max(
-            grossDebits,
-            roomStayAndAncillary,
-            overrideStayTotal !== undefined && overrideStayTotal > 0 ? overrideStayTotal : 0
-          )
-    );
-    const ledgerNetDiscount = round2(Math.max(0, discountCredits - discountDebits));
+    // ONLY for stay_extended events where newly added future nights are in rateSnapshot/override
+    // and not yet posted to the ledger, include the strictly room-only unposted extension delta.
+    // NEVER use reservation.totalAmount here (it already includes F&B and would double-count!).
+    let unpostedExtensionDelta = 0;
+    if (input.allowUnpostedStayExtensionProjection && !isNoShowOrCancelled) {
+      const postedRoomAndTax = summary.roomCharges + summary.taxes;
+      const roomSnapshotDelta =
+        snapshotStayTotal > postedRoomAndTax + 0.01
+          ? snapshotStayTotal - postedRoomAndTax
+          : 0;
+      const overrideDelta =
+        overrideStayTotal !== undefined && overrideStayTotal > summary.netCharges + 0.01
+          ? overrideStayTotal - summary.netCharges
+          : 0;
+      unpostedExtensionDelta = round2(Math.max(roomSnapshotDelta, overrideDelta));
+    }
+
+    const originalAmount = round2(summary.grossTotal + unpostedExtensionDelta);
+    const rateAdjustments = Number(summary.rateAdjustments.toFixed(2));
     const explicitFallbackDiscount = toFiniteNumber(input.fallbackDiscountAmount);
-    const discountAmount =
-      ledgerNetDiscount > 0
-        ? ledgerNetDiscount
-        : explicitFallbackDiscount !== undefined && explicitFallbackDiscount > 0
+    const extraFallbackDiscount =
+      summary.discounts <= 0.01
+        ? explicitFallbackDiscount !== undefined && explicitFallbackDiscount > 0
           ? round2(explicitFallbackDiscount)
           : res
             ? resolveReservationDiscount(res, originalAmount)
-            : 0;
-    const netPayableAmount = round2(Math.max(0, originalAmount - discountAmount));
-    const recordedNetPayments = round2(Math.max(0, paymentCredits - refundDebits));
+            : 0
+        : 0;
+    const discountAmount = round2(summary.discounts + extraFallbackDiscount);
+
+    // Net charges = grossTotal + signed rateAdjustments - discounts (+ unposted extension delta if applicable)
+    const netPayableAmount = round2(
+      Math.max(0, summary.netCharges + unpostedExtensionDelta - extraFallbackDiscount)
+    );
+    const recordedNetPayments = summary.netPaymentsReceived;
     const amountPaid =
       triggerPayment !== undefined && triggerPayment > 0 && recordedNetPayments === 0
         ? round2(triggerPayment)
         : recordedNetPayments;
-    const remainingBalance = round2(Math.max(0, netPayableAmount - amountPaid));
+
+    // Exact ledger running balance (with optional unposted extension delta & unposted discount)
+    const signedBalance = Number(
+      (
+        summary.balanceDue +
+        unpostedExtensionDelta -
+        extraFallbackDiscount -
+        (recordedNetPayments === 0 && triggerPayment !== undefined && triggerPayment > 0
+          ? triggerPayment
+          : 0)
+      ).toFixed(2)
+    );
+    const remainingBalance = signedBalance > 0.01 ? round2(signedBalance) : 0;
+    const creditBalance = signedBalance < -0.01 ? round2(Math.abs(signedBalance)) : 0;
 
     const paymentStatus: EmailPaymentStatusLabel =
       netPayableAmount <= 0.01
@@ -358,11 +327,18 @@ export function computeEmailFinancialBreakdown(
     return {
       originalAmount,
       discountAmount,
+      rateAdjustments,
       netPayableAmount,
       amountPaid,
-      remainingBalance: remainingBalance <= 0.01 ? 0 : remainingBalance,
+      remainingBalance,
+      creditBalance,
       paymentStatus,
-      hasFinancialData: originalAmount > 0 || amountPaid > 0 || discountAmount > 0,
+      hasFinancialData:
+        originalAmount > 0 ||
+        netPayableAmount > 0 ||
+        amountPaid > 0 ||
+        discountAmount > 0 ||
+        Math.abs(rateAdjustments) > 0,
     };
   }
 
@@ -496,8 +472,10 @@ export interface NotificationEventFinancialResolution {
   chargeAmount?: number;
   originalAmount?: number;
   discountAmount?: number;
+  rateAdjustments?: number;
   amountPaid?: number;
   balanceDue?: number;
+  creditBalance?: number;
   paymentStatus?: string;
   depositAmount?: number;
   depositBalance?: number;
@@ -537,10 +515,16 @@ export function resolveNotificationEventFinancials(params: {
   const isPaymentEvent = PAYMENT_TRIGGER_EVENTS.has(eventType);
   const isTransactionEvent = TRANSACTION_AMOUNT_EVENTS.has(eventType);
   const isCorporateEvent = eventType.startsWith("corporate.");
-  const isStayTotalMutationEvent =
-    eventType === "reservation.stay_extended" || eventType === "reservation.room_transferred";
+  const isStayExtendedEvent = eventType === "reservation.stay_extended";
+  const isRoomTransferredEvent = eventType === "reservation.room_transferred";
+  const isStayTotalMutationEvent = isStayExtendedEvent || isRoomTransferredEvent;
+  const hasPostedLedgerEntries = Array.isArray(ledgerEntries) && ledgerEntries.length > 0;
+  // For room transfers with posted ledger entries, computeFolioSummary is authoritative;
+  // never override it with stale meta.newTotalAmount.
   const effectiveStayTotalOverride =
-    isStayTotalMutationEvent && metaNewTotalAmount !== undefined && metaNewTotalAmount > 0
+    (isStayExtendedEvent || (isRoomTransferredEvent && !hasPostedLedgerEntries)) &&
+    metaNewTotalAmount !== undefined &&
+    metaNewTotalAmount > 0
       ? metaNewTotalAmount
       : undefined;
 
@@ -553,6 +537,7 @@ export function resolveNotificationEventFinancials(params: {
     fallbackDiscountAmount: metaDiscount,
     effectiveStayTotal: effectiveStayTotalOverride,
     ignoreStaleReservationBalance: isStayTotalMutationEvent,
+    allowUnpostedStayExtensionProjection: isStayExtendedEvent,
   });
 
   // Base reservation/folio figures
@@ -560,14 +545,19 @@ export function resolveNotificationEventFinancials(params: {
     financialBreakdown.originalAmount > 0 ? financialBreakdown.originalAmount : undefined;
   let discountAmount =
     financialBreakdown.discountAmount > 0 ? financialBreakdown.discountAmount : undefined;
+  const rateAdjustments = financialBreakdown.rateAdjustments || 0;
   let amountPaid: number | undefined =
     financialBreakdown.amountPaid > 0 ? financialBreakdown.amountPaid : undefined;
   let balanceDue: number | undefined =
     isCorporateEvent && corpBalance !== undefined
       ? round2(Math.max(0, corpBalance))
-      : reservation || metaOutstanding !== undefined
+      : reservation || metaOutstanding !== undefined || hasPostedLedgerEntries
         ? financialBreakdown.remainingBalance
         : undefined;
+  const creditBalance: number | undefined =
+    financialBreakdown.creditBalance && financialBreakdown.creditBalance > 0
+      ? financialBreakdown.creditBalance
+      : undefined;
   let paymentStatus: string | undefined = financialBreakdown.hasFinancialData
     ? financialBreakdown.paymentStatus
     : undefined;
@@ -602,7 +592,7 @@ export function resolveNotificationEventFinancials(params: {
     if (eventType === "corporate.payment_settled" && txVal !== undefined) {
       amountPaid = txVal;
     }
-  } else if (eventType === "reservation.stay_extended") {
+  } else if (isStayExtendedEvent) {
     chargeAmount =
       metaAdditionalCharge !== undefined ? round2(Math.max(0, metaAdditionalCharge)) : undefined;
     totalAmount =
@@ -611,15 +601,18 @@ export function resolveNotificationEventFinancials(params: {
         : metaNewTotalAmount !== undefined
           ? round2(Math.max(0, metaNewTotalAmount))
           : undefined;
-  } else if (eventType === "reservation.room_transferred") {
+  } else if (isRoomTransferredEvent) {
     chargeAmount =
       metaPriceDifference !== undefined ? round2(Math.abs(metaPriceDifference)) : undefined;
+    // Always use authoritative netCharges (gross + signed rate adjustment - discounts)
     totalAmount =
-      financialBreakdown.netPayableAmount > 0
+      financialBreakdown.hasFinancialData
         ? financialBreakdown.netPayableAmount
         : metaNewTotalAmount !== undefined
           ? round2(Math.max(0, metaNewTotalAmount))
           : undefined;
+    // Always populate Amount Paid (even when 0) so Room Transfer email shows exact real payments received
+    amountPaid = financialBreakdown.amountPaid;
   } else if (eventType === "payment.received" || eventType === "receipt.sent") {
     chargeAmount = metaAmount !== undefined ? round2(Math.max(0, metaAmount)) : undefined;
     amountPaid =
@@ -646,8 +639,10 @@ export function resolveNotificationEventFinancials(params: {
     chargeAmount,
     originalAmount,
     discountAmount,
+    rateAdjustments,
     amountPaid,
     balanceDue,
+    creditBalance,
     paymentStatus,
     depositAmount,
     depositBalance,

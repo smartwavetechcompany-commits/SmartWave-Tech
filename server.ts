@@ -22,6 +22,7 @@ import {
   callerHasStaffManagement,
   callerIsHotelStaff,
 } from "./src/utils/serverSecurity.ts";
+import { formatPMSCurrency } from "./src/modules/shared/folioSummary.ts";
 import {
   sendEmailWithResend,
   isResendConfigured,
@@ -4573,7 +4574,7 @@ async function startServer() {
   function formatMoneyForEmail(amount: unknown, currency = "NGN"): string {
     const num = Number(amount);
     if (!Number.isFinite(num)) return "";
-    return `${currency} ${num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    return formatPMSCurrency(num, currency);
   }
 
   // Shared handler for dedicated server-built reservation notifications (confirmation, checked_in, checked_out, cancelled, no_show)
@@ -5414,46 +5415,58 @@ async function startServer() {
             const prevType = cleanMetaStr("previousRoomType");
             const newRoomNum = cleanMetaStr("roomNumber") || (reservationDoc?.roomNumber ? String(reservationDoc.roomNumber) : undefined);
             const newType = cleanMetaStr("newRoomType") || (reservationDoc?.roomType ? String(reservationDoc.roomType) : undefined);
-            const priceDiffNum =
+            const rawPriceDiffNum =
               meta.priceDifference !== undefined && Number.isFinite(Number(meta.priceDifference))
                 ? Number(meta.priceDifference)
                 : 0;
-            const newTotalNum =
-              meta.newTotalAmount !== undefined && Number.isFinite(Number(meta.newTotalAmount))
-                ? Number(meta.newTotalAmount)
-                : undefined;
+            const effectiveRateAdj =
+              resolvedFin.rateAdjustments && Math.abs(resolvedFin.rateAdjustments) > 0.005
+                ? resolvedFin.rateAdjustments
+                : rawPriceDiffNum;
+            const updatedStayTotal =
+              resolvedFin.totalAmount !== undefined
+                ? resolvedFin.totalAmount
+                : financialBreakdown.hasFinancialData
+                  ? financialBreakdown.netPayableAmount
+                  : undefined;
+            const amountPaidVal =
+              resolvedFin.amountPaid !== undefined
+                ? resolvedFin.amountPaid
+                : financialBreakdown.amountPaid;
+            const remainingBalVal =
+              resolvedFin.balanceDue ?? financialBreakdown.remainingBalance;
 
             const rows: EmailSummaryRow[] = [
-              { label: "Hotel", value: hotelBrand.hotelName },
-              { label: "Guest", value: resolvedGuestName },
               ...(safeResId ? [{ label: "Booking Reference", value: safeResId.slice(0, 8).toUpperCase() }] : []),
+              { label: "Guest Name", value: resolvedGuestName },
               ...(prevRoom
                 ? [{ label: "Previous Room", value: `Room ${prevRoom}${prevType ? ` (${prevType})` : ""}` }]
                 : []),
               ...(newRoomNum
                 ? [{ label: "New Room", value: `Room ${newRoomNum}${newType ? ` (${newType})` : ""}` }]
                 : []),
-              ...(reservationDoc?.checkIn ? [{ label: "Check-In Date", value: String(reservationDoc.checkIn) }] : []),
-              ...(reservationDoc?.checkOut ? [{ label: "Check-Out Date", value: String(reservationDoc.checkOut) }] : []),
-              ...(priceDiffNum !== 0
+              ...(reservationDoc?.checkIn ? [{ label: "Check-In", value: String(reservationDoc.checkIn) }] : []),
+              ...(reservationDoc?.checkOut ? [{ label: "Check-Out", value: String(reservationDoc.checkOut) }] : []),
+              ...(Math.abs(effectiveRateAdj) > 0.005
                 ? [
                     {
                       label: "Rate Adjustment",
-                      value: `${priceDiffNum > 0 ? "+" : "-"}${formatMoneyForEmail(Math.abs(priceDiffNum), hotelBrand.currency)}`,
+                      value: formatPMSCurrency(effectiveRateAdj, hotelBrand.currency, 1500, { forcePlusSign: true }),
                     },
                   ]
-                : [{ label: "Rate Adjustment", value: "No change" }]),
-              ...(newTotalNum !== undefined
-                ? [{ label: "Updated Stay Total", value: formatMoneyForEmail(newTotalNum, hotelBrand.currency) }]
                 : []),
-              ...(reservationDoc
+              ...(updatedStayTotal !== undefined
+                ? [{ label: "Updated Stay Total", value: formatMoneyForEmail(updatedStayTotal, hotelBrand.currency) }]
+                : []),
+              ...(reservationDoc || financialBreakdown.hasFinancialData
                 ? [
                     {
+                      label: "Amount Paid",
+                      value: formatMoneyForEmail(amountPaidVal, hotelBrand.currency),
+                    },
+                    {
                       label: "Remaining Balance",
-                      value: formatMoneyForEmail(
-                        resolvedFin.balanceDue ?? financialBreakdown.remainingBalance,
-                        hotelBrand.currency
-                      ),
+                      value: formatMoneyForEmail(remainingBalVal, hotelBrand.currency),
                     },
                   ]
                 : []),
@@ -6095,11 +6108,15 @@ async function startServer() {
               meta.priceDifference !== undefined && Number.isFinite(Number(meta.priceDifference))
                 ? Number(meta.priceDifference)
                 : undefined;
+            const effectiveRateAdjVal =
+              resolvedFin.rateAdjustments && Math.abs(resolvedFin.rateAdjustments) > 0.005
+                ? resolvedFin.rateAdjustments
+                : rawPriceDiff;
             const formattedRateAdjustment =
               typedEvent === "reservation.room_transferred"
-                ? rawPriceDiff && rawPriceDiff !== 0
-                  ? `${rawPriceDiff > 0 ? "+" : "-"}${formatMoneyForEmail(Math.abs(rawPriceDiff), plan.brand.currency || "NGN")}`
-                  : "No change"
+                ? effectiveRateAdjVal && Math.abs(effectiveRateAdjVal) > 0.005
+                  ? formatPMSCurrency(effectiveRateAdjVal, plan.brand.currency || "NGN", 1500, { forcePlusSign: true })
+                  : ""
                 : undefined;
 
             const rawCategory = cleanMetaStr("category");

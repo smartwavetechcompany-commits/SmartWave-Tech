@@ -17,6 +17,11 @@ import {
   isRoomApplicableTax,
   shouldUseStoredReservationTax,
 } from '../utils/receiptStayReconciliation';
+import {
+  computeFolioSummary,
+  formatRoomChargeDisplayLabel,
+  isRateAdjustmentEntry,
+} from '../modules/shared/folioSummary';
 
 const getSafeStr = (val: any, fallback: string = ''): string => {
   if (typeof val === 'string') return val;
@@ -347,6 +352,14 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
   const processedEntries = processLedgerTaxes(reconciledEntries, hotel.taxes || [], 'showOnReceipt');
   
   const isNoShowOrCancelledRes = reservation?.status === 'no_show' || reservation?.status === 'cancelled';
+  const folioSummary = computeFolioSummary(processedEntries, {
+    currentRoomNumber: reservation?.roomNumber,
+    reservationStatus: reservation?.status,
+  });
+  const useLedgerAsSingleSource = Boolean(
+    type !== 'corporate' && type !== 'restaurant' && folioSummary.hasEntries
+  );
+
   const debits = processedEntries.filter(e => e.type === 'debit');
   const chargeDebits = debits.filter(e => {
     if (getSafeStr(e.category).toLowerCase() === 'refund') return false;
@@ -354,39 +367,18 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
     return true;
   });
   const credits = processedEntries.filter(e => e.type === 'credit');
+  const nonAdjustmentCredits = credits.filter(e => !isRateAdjustmentEntry(e));
+  const rateAdjustmentItems = folioSummary.lineItems.filter(item => item.kind === 'rate_adjustment');
   
   const totalDebits = debits.reduce((acc, e) => acc + e.amount, 0);
   const totalChargeDebits = chargeDebits.reduce((acc, e) => acc + e.amount, 0);
   const totalCredits = credits.reduce((acc, e) => acc + e.amount, 0);
   
-  const totalDiscounts = credits.filter(e => {
-    const cat = getSafeStr(e.category).toLowerCase();
-    const desc = getSafeStr(e.description).toLowerCase();
-    return cat === 'discount' || desc.includes('discount') || desc.includes('promo') || desc.includes('concession');
-  }).reduce((acc, e) => acc + e.amount, 0);
-
-  const totalTransfers = credits.filter(e => {
-    const cat = getSafeStr(e.category).toLowerCase();
-    const desc = getSafeStr(e.description).toLowerCase();
-    const isDiscount = cat === 'discount' || desc.includes('discount') || desc.includes('promo') || desc.includes('concession');
-    return !isDiscount && (cat === 'transfer' || cat === 'city_ledger' || (cat !== 'payment' && desc.includes('transfer')));
-  }).reduce((acc, e) => acc + e.amount, 0);
-
-  const totalReversals = credits.filter(e => {
-    const cat = getSafeStr(e.category).toLowerCase();
-    const desc = getSafeStr(e.description).toLowerCase();
-    return cat === 'reversal' || desc.startsWith('reversal') || desc.includes('reversal:');
-  }).reduce((acc, e) => acc + e.amount, 0);
-
-  const totalPayments = credits.filter(e => {
-    const cat = getSafeStr(e.category).toLowerCase();
-    const desc = getSafeStr(e.description).toLowerCase();
-    const isDiscount = cat === 'discount' || desc.includes('discount') || desc.includes('promo') || desc.includes('concession');
-    const isTransfer = cat === 'transfer' || cat === 'city_ledger' || (cat !== 'payment' && desc.includes('transfer'));
-    const isReversal = cat === 'reversal' || desc.startsWith('reversal') || desc.includes('reversal:');
-    const isRefund = cat === 'refund';
-    return !isDiscount && !isTransfer && !isReversal && !isRefund && (cat === 'payment' || e.type === 'credit');
-  }).reduce((acc, e) => acc + e.amount, 0);
+  const totalDiscounts = folioSummary.discounts;
+  const totalTransfers = folioSummary.cityLedgerTransfers;
+  const totalReversals = folioSummary.reversals;
+  const totalPayments = folioSummary.paymentsReceived;
+  const totalRateAdjustments = folioSummary.rateAdjustments;
 
   const isLinkedRoomCreditAllocation = (e: LedgerEntry) => {
     const desc = getSafeStr(e.description).toLowerCase();
@@ -401,18 +393,26 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
   const totalTaxDebits = processedEntries.filter(e => getSafeStr(e.category) === 'tax' && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
   let otherTaxAmount = 0;
   
-  // Room charges check and unposted accommodation calculation
-  const roomDebits = debits.filter(e => getSafeStr(e.category).toLowerCase() === 'room' || e.chargeType === 'room_rate');
+  // Room charges check (exclude room-transfer rate adjustments so they live in the Adjustments section)
+  const roomDebits = debits.filter(
+    e =>
+      !isRateAdjustmentEntry(e) &&
+      (getSafeStr(e.category).toLowerCase() === 'room' || e.chargeType === 'room_rate')
+  );
   const hasRoomChargeInLedger = roomDebits.length > 0;
   const postedNightsCount = roomDebits.length;
 
   let unpostedRoomBase = 0;
-  if (reservation && type !== 'restaurant' && !isNoShowOrCancelledRes) {
-    // Reconstruct gross room charges (with any inclusive taxes merged back onto room entries)
-    // so comparing against tax-inclusive expectedTotalRoom never double-counts posted inclusive taxes.
+  if (reservation && type !== 'restaurant' && !isNoShowOrCancelledRes && !useLedgerAsSingleSource) {
+    // Only project unposted base room charges when the reservation has NO posted ledger entries yet
+    // (e.g. pre-check-in preview receipt). Never invent unposted lines by subtracting reservation totals
+    // once ledger entries exist.
     const reconstructedEntries = BillingEngine.reconstructInclusiveTaxes(reconciledEntries);
     const reconstructedRoomDebits = reconstructedEntries.filter(
-      e => e.type === 'debit' && (getSafeStr(e.category).toLowerCase() === 'room' || e.chargeType === 'room_rate' || e.chargeType === 'overstay')
+      e =>
+        e.type === 'debit' &&
+        !isRateAdjustmentEntry(e) &&
+        (getSafeStr(e.category).toLowerCase() === 'room' || e.chargeType === 'room_rate' || e.chargeType === 'overstay')
     );
     const stayRecon = computeReceiptUnpostedRoomBase({
       reservation,
@@ -434,14 +434,14 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
     );
   }
 
-  // Subtotal represents the gross charges of all stay/service items (excluding refund outflow debits).
-  // We keep inclusive taxes as part of the subtotal (since they are built into the prices).
-  // Therefore, we only subtract exclusive tax debits from the ledger's total charge debits.
+  // Subtotal represents gross charges of stay/service items BEFORE rate adjustments & exclusive taxes.
   const totalExclusiveTaxDebits = processedEntries
     .filter(e => getSafeStr(e.category) === 'tax' && e.type === 'debit' && !getSafeStr(e.description).toLowerCase().includes('inclusive'))
     .reduce((acc, e) => acc + e.amount, 0);
 
-  const subtotal = Math.max(0, (totalChargeDebits - totalExclusiveTaxDebits) + unpostedRoomBase);
+  const subtotal = useLedgerAsSingleSource
+    ? Math.max(0, Number((folioSummary.grossTotal - folioSummary.exclusiveTaxes).toFixed(2)))
+    : Math.max(0, (totalChargeDebits - folioSummary.rateAdjustmentIncreases - totalExclusiveTaxDebits) + unpostedRoomBase);
   
   // Calculate Taxes
   const activeTaxes = (hotel.taxes || []).filter(t => {
@@ -531,8 +531,11 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
     }
   }
 
-  let grandTotal = subtotal + exclusiveTaxTotal;
+  let grandTotal = useLedgerAsSingleSource
+    ? Number((folioSummary.grossTotal + folioSummary.rateAdjustments).toFixed(2))
+    : Number((subtotal + exclusiveTaxTotal + totalRateAdjustments).toFixed(2));
   if (
+    !useLedgerAsSingleSource &&
     reservation &&
     type !== 'corporate' &&
     type !== 'restaurant' &&
@@ -544,15 +547,18 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
   }
 
   const hasPaymentInLedger = activeLedger.some(e => e.category?.toLowerCase() === 'payment' && e.type === 'credit');
-  const totalPaid = totalCredits + (type === 'corporate' ? 0 : (hasPaymentInLedger ? 0 : (reservation?.paidAmount || 0)));
-  const netPaid = Math.max(0, totalPaid - totalRefunds - totalLinkedRoomAllocations);
-  let balance = grandTotal - netPaid;
+  const totalNonAdjustmentCredits =
+    totalPayments + totalDiscounts + totalTransfers + totalReversals +
+    (type === 'corporate' ? 0 : (hasPaymentInLedger || useLedgerAsSingleSource ? 0 : (reservation?.paidAmount || 0)));
+  const netPaid = Math.max(0, totalNonAdjustmentCredits - totalRefunds - totalLinkedRoomAllocations);
+  let balance = useLedgerAsSingleSource
+    ? folioSummary.balanceDue
+    : Number((grandTotal - netPaid).toFixed(2));
 
-  // Authoritative fallback cross-check with getReservationLiveBalance
-  if (reservation && type !== 'corporate' && type !== 'restaurant') {
+  // Authoritative fallback cross-check when ledger entries are not yet present
+  if (!useLedgerAsSingleSource && reservation && type !== 'corporate' && type !== 'restaurant') {
     const liveBal = getReservationLiveBalance(reservation, hotel, activeLedger);
     if (isNoShowOrCancelledRes) {
-      // Strictly mirror authoritative No-Show / Cancelled liability (0 unless a penalty was posted)
       grandTotal = Math.max(0, Number(totalChargeDebits.toFixed(2)));
       balance = Number((grandTotal - netPaid).toFixed(2));
     } else if (liveBal > balance + 0.01) {
@@ -740,15 +746,18 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                       </p>
                     );
                   }
-                  const roomDebits = debits.filter(e => e.category?.toLowerCase() === 'room');
+                  const postedRoomItems = debits.filter(
+                    e => !isRateAdjustmentEntry(e) && (e.category?.toLowerCase() === 'room' || e.chargeType === 'room_rate')
+                  );
                   const renderedNights: React.ReactNode[] = [];
                   
-                  // Render already posted room charges from the ledger
-                  roomDebits.forEach((e, index) => {
+                  // Render already posted room charges from the ledger with current room & transfer history
+                  postedRoomItems.forEach((e, index) => {
+                    const displayLabel = formatRoomChargeDisplayLabel(e.description, reservation?.roomNumber);
                     renderedNights.push(
                       <div key={`${e.id || 'posted-room'}-${index}`} className="flex justify-between items-start gap-4 py-0.5">
                         <div className="flex-1 min-w-0">
-                          <p className="text-sm font-bold">{formatReceiptDescription(e.description)}</p>
+                          <p className="text-sm font-bold">{displayLabel || formatReceiptDescription(e.description)}</p>
                           <p className="text-[10px] text-zinc-500 font-medium">Posted Charge • Room {reservation?.roomNumber || 'N/A'}</p>
                         </div>
                         <span className="font-bold text-sm text-right shrink-0 whitespace-nowrap">{formatCurrency(e.amount, currency, exchangeRate)}</span>
@@ -756,20 +765,17 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                     );
                   });
 
-                  // Generate unposted/projected room charges chronologically (including overstays & extensions) for active/pre-checkout stays
-                  if (reservation && (reservation.status !== 'checked_out' || roomDebits.length === 0)) {
+                  // Only generate projected room lines when NO ledger entries exist yet (e.g. pre-check-in booking preview).
+                  // Never derive or invent "UNPOSTED" extension/adjustment lines by subtracting totals.
+                  if (reservation && !useLedgerAsSingleSource && postedRoomItems.length === 0) {
                     const resAccount = calculateReservationAccount(reservation, hotel, filteredEntries);
-                    const postedNightsCount = roomDebits.length;
                     const totalNights = resAccount.totalNights;
                     const bookedNightsCount = resAccount.bookingNights || reservation.nights || 1;
                     const nightlyRate = reservation.originalNightlyRate || reservation.nightlyRate || (reservation.nights ? reservation.totalAmount / reservation.nights : 0);
-                    let projectedNightsSum = 0;
                     
-                    if (totalNights > postedNightsCount && (nightlyRate > 0 || reservation.rateSnapshot)) {
-                      const unpostedNights = totalNights - postedNightsCount;
-                      
-                      for (let i = 0; i < unpostedNights; i++) {
-                        const nightIndex = postedNightsCount + i;
+                    if (totalNights > 0 && (nightlyRate > 0 || reservation.rateSnapshot)) {
+                      for (let i = 0; i < totalNights; i++) {
+                        const nightIndex = i;
                         const checkInDate = parseTimestampToDate(reservation.checkIn);
                         const nightDate = (checkInDate && !isNaN(checkInDate.getTime()) && checkInDate.getTime() > 0)
                           ? addDays(checkInDate, nightIndex)
@@ -788,11 +794,10 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                             ? `Projected Room Charge [Extension] (Night of ${dateFormatted})`
                             : `Projected Room Charge (Night of ${dateFormatted})`;
                         
-                        if (rateForThisNight <= 0.01 && unpostedNights > 1 && i === unpostedNights - 1) {
+                        if (rateForThisNight <= 0.01 && totalNights > 1 && i === totalNights - 1) {
                           continue;
                         }
 
-                        projectedNightsSum += rateForThisNight;
                         renderedNights.push(
                           <div key={`projected-room-${nightIndex}-${i}`} className="flex justify-between items-start gap-4 py-0.5 text-zinc-600">
                             <div className="flex-1 min-w-0">
@@ -806,24 +811,6 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                           </div>
                         );
                       }
-                    }
-
-                    // If stay extension or rate adjustment adds unposted room value beyond projected per-night rows,
-                    // display the exact reconciliation line so Accommodation items match the updated stay subtotal.
-                    const unpostedDelta = Number((unpostedRoomBase - projectedNightsSum).toFixed(2));
-                    if (unpostedDelta > 0.5 && !(reservation.corporateId && folioType === 'company')) {
-                      renderedNights.push(
-                        <div key="projected-room-extension-adjustment" className="flex justify-between items-start gap-4 py-0.5 text-zinc-600">
-                          <div className="flex-1 min-w-0">
-                            <p className="text-sm font-bold flex items-center gap-1.5 flex-wrap">
-                              Stay Extension / Rate Adjustment (Room {reservation.roomNumber || 'N/A'})
-                              <span className="px-1.5 py-0.5 bg-zinc-100 text-[8px] text-zinc-500 font-bold uppercase rounded leading-none">Unposted</span>
-                            </p>
-                            <p className="text-[10px] text-zinc-400">Updated stay accommodation balance</p>
-                          </div>
-                          <span className="font-bold text-sm text-right shrink-0 whitespace-nowrap">{formatCurrency(unpostedDelta, currency, exchangeRate)}</span>
-                        </div>
-                      );
                     }
                   } else if (type === 'corporate' && activeCorpReservations.length > 0) {
                     activeCorpReservations.forEach((corpRes) => {
@@ -1001,12 +988,43 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                 })()}
               </div>
             </div>
+            {/* 4. RATE ADJUSTMENTS (Separated from Payments / Credits) */}
+            {rateAdjustmentItems.length > 0 && (
+              <div className="space-y-2.5 mt-4">
+                <div className="border-l-2 border-sky-600 pl-2.5">
+                  <span className="text-[10px] uppercase font-black tracking-widest text-sky-600">4. Adjustments</span>
+                </div>
+                <div className="pl-3 divide-y divide-zinc-100/60">
+                  {rateAdjustmentItems.map((item, index) => (
+                    <div key={`${item.id || 'rate-adj'}-${index}`} className="flex justify-between items-start gap-4 py-1">
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-bold text-zinc-900">{item.displayDescription}</p>
+                        <p className="text-[10px] text-zinc-500 font-medium">
+                          <span className="font-semibold text-sky-700">
+                            {item.isUpgradeAdjustment ? 'Room Upgrade Rate Adjustment' : 'Accommodation Rate Adjustment'}
+                          </span>
+                          {' • '}{safeFormatDate(item.timestamp, 'MMM dd, yyyy HH:mm')}
+                          {item.referenceCode ? ` • Ref: ${item.referenceCode}` : ''}
+                        </p>
+                      </div>
+                      <span className={cn(
+                        "font-bold text-sm text-right shrink-0 whitespace-nowrap",
+                        item.signedAmount < 0 ? "text-sky-700" : "text-amber-700"
+                      )}>
+                        {item.signedAmount > 0 ? '+' : ''}
+                        {formatCurrency(item.signedAmount, currency, exchangeRate)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {/* Payments Section */}
-      {(type === 'comprehensive' || type === 'corporate') && (credits.length > 0 || (type !== 'corporate' && reservation && !hasPaymentInLedger && reservation.paidAmount > 0)) && (
+      {/* Payments Section (Real Payments, Discounts & City Ledger Transfers ONLY — never room-transfer rate adjustments) */}
+      {(type === 'comprehensive' || type === 'corporate') && (nonAdjustmentCredits.length > 0 || (type !== 'corporate' && reservation && !hasPaymentInLedger && !useLedgerAsSingleSource && reservation.paidAmount > 0)) && (
         <div className="space-y-3 mt-5 mb-6 print:mt-4 print:mb-4">
           <div className="flex justify-between gap-4 text-[10px] font-bold text-emerald-600 uppercase tracking-widest border-b border-emerald-100 pb-2">
             <span>Payments / Credits</span>
@@ -1014,7 +1032,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
           </div>
           
           <div className="space-y-2.5">
-            {type !== 'corporate' && reservation && !hasPaymentInLedger && reservation.paidAmount > 0 && (
+            {type !== 'corporate' && reservation && !hasPaymentInLedger && !useLedgerAsSingleSource && reservation.paidAmount > 0 && (
               <div className="flex justify-between items-start gap-4">
                 <div className="flex-1 min-w-0">
                   <p className="text-sm font-bold text-emerald-600">Initial Payment</p>
@@ -1023,23 +1041,23 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                 <span className="font-bold text-sm text-right text-emerald-600 shrink-0 whitespace-nowrap">-{formatCurrency(reservation.paidAmount, currency, exchangeRate)}</span>
               </div>
             )}
-            {credits.map((e, index) => {
+            {nonAdjustmentCredits.map((e, index) => {
               const cat = getSafeStr(e.category).toLowerCase();
               const desc = getSafeStr(e.description).toLowerCase();
               const isReversal = cat === 'reversal' || desc.startsWith('reversal') || desc.includes('reversal:');
               const isDiscount = cat === 'discount' || desc.includes('discount') || desc.includes('promo') || desc.includes('concession');
-              const isTransfer = cat === 'transfer' || cat === 'city_ledger' || (cat !== 'payment' && desc.includes('transfer'));
+              const isTransfer = !isDiscount && !isReversal && (cat === 'transfer' || cat === 'city_ledger' || desc.includes('city ledger'));
               
               let typeLabel = "Payment Received";
               let textCol = "text-emerald-600";
               if (isReversal) {
-                typeLabel = "Reversal / Adjustment";
+                typeLabel = "Reversal";
                 textCol = "text-amber-600";
               } else if (isDiscount) {
                 typeLabel = "Discount";
                 textCol = "text-emerald-600";
               } else if (isTransfer) {
-                typeLabel = "Transfer";
+                typeLabel = "City Ledger Transfer";
                 textCol = "text-indigo-600";
               }
 
@@ -1157,9 +1175,25 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
             <span className="font-bold">{formatCurrency(otherTaxAmount, currency, exchangeRate)}</span>
           </div>
         )}
+        {totalRateAdjustments !== 0 && (
+          <div className={cn(
+            "flex justify-between items-center text-[10px]",
+            totalRateAdjustments < 0 ? "text-sky-700" : "text-amber-700"
+          )}>
+            <span className="uppercase tracking-widest font-bold">
+              {totalRateAdjustments < 0 ? 'Rate Adjustment (Room Transfer)' : 'Rate Adjustment (Upgrade)'}
+            </span>
+            <span className="font-bold">
+              {totalRateAdjustments > 0 ? '+' : ''}
+              {formatCurrency(totalRateAdjustments, currency, exchangeRate)}
+            </span>
+          </div>
+        )}
         
         <div className="border-t border-zinc-200 pt-2 flex justify-between items-center">
-          <span className="text-xs font-black uppercase tracking-tighter">Grand Total</span>
+          <span className="text-xs font-black uppercase tracking-tighter">
+            {totalRateAdjustments !== 0 ? 'Net Total' : 'Grand Total'}
+          </span>
           <span className="text-lg font-black">{formatCurrency(grandTotal, currency, exchangeRate)}</span>
         </div>
         
@@ -1176,14 +1210,14 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
               </div>
             )}
             {totalTransfers > 0 && (
-              <div className="flex justify-between items-center text-emerald-600 text-[10px]">
-                <span className="font-bold uppercase tracking-widest">Transfers</span>
+              <div className="flex justify-between items-center text-indigo-600 text-[10px]">
+                <span className="font-bold uppercase tracking-widest">City Ledger Transfers</span>
                 <span className="font-bold">{formatCurrency(totalTransfers, currency, exchangeRate)}</span>
               </div>
             )}
             {totalReversals > 0 && (
               <div className="flex justify-between items-center text-amber-600 text-[10px]">
-                <span className="font-bold uppercase tracking-widest">Adjustments / Reversals</span>
+                <span className="font-bold uppercase tracking-widest">Reversals</span>
                 <span className="font-bold">-{formatCurrency(totalReversals, currency, exchangeRate)}</span>
               </div>
             )}

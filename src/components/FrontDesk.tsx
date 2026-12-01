@@ -6195,7 +6195,13 @@ export function FrontDesk() {
                   <td className="px-6 py-4 text-sm">
                     <div className="flex flex-col">
                       <span className="font-bold text-zinc-50">
-                        {formatCurrency(billing.totalCharges, currency, exchangeRate)}
+                        {formatCurrency(
+                          (billing.totalRateAdjustments || 0) < 0
+                            ? Math.max(0, billing.totalCharges + (billing.totalRateAdjustments || 0))
+                            : billing.totalCharges,
+                          currency,
+                          exchangeRate
+                        )}
                       </span>
                       <div className="text-[9px] text-zinc-500 font-bold uppercase tracking-tighter mt-1 space-y-0.5 leading-tight">
                         <div className="flex items-center gap-1.5 flex-wrap">
@@ -6215,6 +6221,7 @@ export function FrontDesk() {
                       {(() => {
                         const totalPaid = billing.totalPayments;
                         const totalDiscount = billing.totalDiscounts || 0;
+                        const totalRateAdj = billing.totalRateAdjustments || 0;
                         const isSettled = Math.abs(bal) <= 0.01;
                         const isCredit = bal < -0.01;
                         const isPartial = bal > 0.01 && totalPaid > 0;
@@ -6249,6 +6256,18 @@ export function FrontDesk() {
                                 </span>
                               )}
                             </div>
+                            {totalRateAdj !== 0 && (
+                              <div className={cn(
+                                "text-[9px] font-medium flex items-center gap-1",
+                                totalRateAdj < 0 ? "text-sky-400" : "text-amber-400"
+                              )}>
+                                <span>
+                                  {totalRateAdj < 0 ? 'Rate Adj:' : 'Rate Adj (Upgrade):'}{' '}
+                                  {totalRateAdj > 0 ? '+' : ''}
+                                  {formatCurrency(totalRateAdj, currency, exchangeRate)}
+                                </span>
+                              </div>
+                            )}
                             {totalDiscount > 0 && (
                               <div className="text-[9px] text-emerald-400 font-medium flex items-center gap-1">
                                 <Tag size={10} className="text-emerald-400 shrink-0" />

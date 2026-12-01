@@ -24,6 +24,7 @@ import { validateLedgerTransaction } from '../services/financialService';
 import { canEditInvoice, canVoidTransaction, canApplyDiscount, canProcessRefund, getNoShowPenaltyPolicy, getCancellationFeePolicy, calculatePolicyPenaltyAmount, hasExistingPostedPenalty } from '../utils/policyUtils';
 import { showPolicyBlockedToast } from '../utils/policyToast';
 import { ReceiptGenerator, processLedgerTaxes } from './ReceiptGenerator';
+import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 import { DiscountApplication } from './DiscountApplication';
 import { ConfirmModal } from './ConfirmModal';
 import { LedgerDiagnosticModal } from './LedgerDiagnosticModal';
@@ -1260,6 +1261,10 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
 
   const folioBreakdown = BillingEngine.calculateFolioBreakdown(currentReservation, hotel, processedDisplayedEntries);
   const resAccount = calculateReservationAccount(currentReservation, hotel, processedDisplayedEntries);
+  const folioSummary = computeFolioSummary(processedDisplayedEntries, {
+    currentRoomNumber: currentReservation.roomNumber,
+    reservationStatus: currentReservation.status,
+  });
   const expectedNightsCount = folioBreakdown.stayDuration.totalNights;
   const originalNightsCount = folioBreakdown.stayDuration.bookedNights;
   const nightlyRateCalculated = folioBreakdown.nightlyRate;
@@ -2454,34 +2459,87 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
 
                   <div className="space-y-1.5 text-xs">
                     <div className="flex justify-between">
-                      <span className="text-zinc-450">Total Net Invoice (Gross + Excl. Taxes)</span>
+                      <span className="text-zinc-450">
+                        {folioSummary.rateAdjustments !== 0 ? 'Gross Charges (Before Adjustments)' : 'Total Net Invoice (Gross + Excl. Taxes)'}
+                      </span>
                       <span className="text-zinc-200 font-bold font-mono">
-                        {formatCurrency(totalDebits, currency, exchangeRate)}
+                        {formatCurrency(
+                          folioSummary.rateAdjustments !== 0
+                            ? Math.max(0, totalDebits - folioSummary.rateAdjustmentIncreases)
+                            : totalDebits,
+                          currency,
+                          exchangeRate
+                        )}
                       </span>
                     </div>
+
+                    {folioSummary.rateAdjustments !== 0 && (
+                      <>
+                        <div className={cn(
+                          "flex justify-between",
+                          folioSummary.rateAdjustments < 0 ? "text-sky-400" : "text-amber-400"
+                        )}>
+                          <span>
+                            {folioSummary.rateAdjustments < 0
+                              ? 'Rate Adjustment (Room Transfer)'
+                              : 'Rate Adjustment (Upgrade)'}
+                          </span>
+                          <span className="font-bold font-mono">
+                            {folioSummary.rateAdjustments > 0 ? '+' : ''}
+                            {formatCurrency(folioSummary.rateAdjustments, currency, exchangeRate)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between pt-1 border-t border-zinc-800/50">
+                          <span className="text-zinc-300 font-semibold">Net Stay Charges</span>
+                          <span className="text-zinc-100 font-bold font-mono">
+                            {formatCurrency(
+                              Math.max(0, totalDebits - folioSummary.rateAdjustmentReductions - folioSummary.discounts),
+                              currency,
+                              exchangeRate
+                            )}
+                          </span>
+                        </div>
+                      </>
+                    )}
 
                     <div className="flex justify-between text-emerald-500">
-                      <span>Less: Payments & Credits Applied (Credits)</span>
+                      <span>Less: Payments Received</span>
                       <span className="font-bold font-mono">
-                        -{formatCurrency(totalCredits, currency, exchangeRate)}
+                        -{formatCurrency(
+                          folioSummary.hasEntries ? folioSummary.paymentsReceived : resAccount.totalPayments,
+                          currency,
+                          exchangeRate
+                        )}
                       </span>
                     </div>
 
-                    {resAccount.totalDiscounts > 0 && (
+                    {(folioSummary.hasEntries ? folioSummary.discounts : resAccount.totalDiscounts) > 0 && (
                       <div className="flex justify-between text-emerald-400/80 text-[11px] pl-2">
                         <span className="flex items-center gap-1">
                           <Tag size={10} /> Applied Discounts / Concessions
                         </span>
                         <span className="font-mono">
-                          -{formatCurrency(resAccount.totalDiscounts, currency, exchangeRate)}
+                          -{formatCurrency(
+                            folioSummary.hasEntries ? folioSummary.discounts : resAccount.totalDiscounts,
+                            currency,
+                            exchangeRate
+                          )}
                         </span>
                       </div>
                     )}
-                    {resAccount.totalPayments > 0 && resAccount.totalDiscounts > 0 && (
-                      <div className="flex justify-between text-emerald-400/80 text-[11px] pl-2">
-                        <span>Actual Payments Received</span>
+                    {folioSummary.cityLedgerTransfers > 0 && (
+                      <div className="flex justify-between text-indigo-400/90 text-[11px] pl-2">
+                        <span>City Ledger / Account Transfers</span>
                         <span className="font-mono">
-                          -{formatCurrency(resAccount.totalPayments, currency, exchangeRate)}
+                          -{formatCurrency(folioSummary.cityLedgerTransfers, currency, exchangeRate)}
+                        </span>
+                      </div>
+                    )}
+                    {folioSummary.reversals > 0 && (
+                      <div className="flex justify-between text-zinc-400 text-[11px] pl-2">
+                        <span>Charge Reversals</span>
+                        <span className="font-mono">
+                          -{formatCurrency(folioSummary.reversals, currency, exchangeRate)}
                         </span>
                       </div>
                     )}
@@ -2489,7 +2547,8 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                       const hasLinkedCreditTransfer = processedDisplayedEntries.some(
                         e => e.type === 'debit' && String(e.category).toLowerCase() === 'refund' && String(e.description || '').toLowerCase().includes('linked room')
                       );
-                      const netCreditsRetained = Math.max(0, totalCredits - folioBreakdown.tier3.totalRefunds);
+                      const basePayments = folioSummary.hasEntries ? folioSummary.paymentsReceived : resAccount.totalPayments;
+                      const netPaymentsRetained = Math.max(0, basePayments - folioBreakdown.tier3.totalRefunds);
                       return (
                         <>
                           <div className="flex justify-between text-amber-400">
@@ -2499,9 +2558,9 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                             </span>
                           </div>
                           <div className="flex justify-between text-emerald-400/90 text-[11px] pl-2 pt-1 border-t border-zinc-800/50">
-                            <span>Net Credits Retained on Folio</span>
+                            <span>Net Payments Retained on Folio</span>
                             <span className="font-bold font-mono">
-                              -{formatCurrency(netCreditsRetained, currency, exchangeRate)}
+                              -{formatCurrency(netPaymentsRetained, currency, exchangeRate)}
                             </span>
                           </div>
                         </>
@@ -3872,7 +3931,10 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                               const rawCat = (typeof entry.category === 'string' ? entry.category : (entry.category && typeof entry.category === 'object' ? String((entry.category as any).name || 'other') : 'other')).toLowerCase();
                               let colorClass = "bg-zinc-800 text-zinc-400 border-zinc-700";
                               let label = typeof entry.category === 'string' ? entry.category : 'General';
-                              if (rawCat === 'room' || entry.chargeType === 'room_rate' || entry.chargeType === 'overstay') {
+                              if (isRateAdjustmentEntry(entry)) {
+                                colorClass = "bg-sky-500/10 text-sky-400 border-sky-500/30";
+                                label = entry.type === 'debit' ? 'Rate Adj (+)' : 'Rate Adj';
+                              } else if (rawCat === 'room' || entry.chargeType === 'room_rate' || entry.chargeType === 'overstay') {
                                 colorClass = "bg-blue-500/10 text-blue-400 border-blue-500/30";
                                 label = entry.chargeType === 'overstay' ? 'Overstay' : 'Room Stay';
                               } else if (rawCat === 'restaurant' || rawCat === 'f & b' || rawCat === 'food' || rawCat === 'drink') {
