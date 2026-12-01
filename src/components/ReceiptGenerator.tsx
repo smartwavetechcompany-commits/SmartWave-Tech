@@ -22,6 +22,14 @@ import {
   formatRoomChargeDisplayLabel,
   isRateAdjustmentEntry,
 } from '../modules/shared/folioSummary';
+import {
+  extractRoomTransfersForReceipt,
+  formatReceiptAccommodationLabel,
+  isRoomTransferLedgerEntry,
+  type RoomCatalogItem,
+  type RoomTypeCatalogItem,
+  type RoomTransferActivityLogItem,
+} from '../utils/receiptRoomTransferPresentation';
 
 const getSafeStr = (val: any, fallback: string = ''): string => {
   if (typeof val === 'string') return val;
@@ -328,6 +336,74 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
   }, [type, hotel?.id, account?.id, corporateReservations]);
 
   const activeLedger = (ledgerEntries && ledgerEntries.length > 0) ? ledgerEntries : fetchedLedger;
+
+  // Read-only room transfer metadata listeners (strictly presentation-only, never alters financial totals)
+  const [transferActivityLogs, setTransferActivityLogs] = useState<RoomTransferActivityLogItem[]>([]);
+  const [catalogRooms, setCatalogRooms] = useState<RoomCatalogItem[]>([]);
+  const [catalogRoomTypes, setCatalogRoomTypes] = useState<RoomTypeCatalogItem[]>([]);
+
+  useEffect(() => {
+    setTransferActivityLogs([]);
+    if (type === 'restaurant' || !hotel?.id || !reservation?.id) return;
+    const logsQuery = query(
+      collection(db, 'hotels', hotel.id, 'activityLogs'),
+      where('reservationId', '==', reservation.id),
+      limit(100)
+    );
+    const unsub = onSnapshot(
+      logsQuery,
+      (snap) => {
+        const items: RoomTransferActivityLogItem[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as any;
+          const act = String(data?.action || '').toUpperCase();
+          if (act === 'ROOM_CHANGED' || act === 'ROOM_TRANSFER') {
+            items.push({ id: d.id, ...data });
+          }
+        });
+        setTransferActivityLogs(items);
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, [type, hotel?.id, reservation?.id]);
+
+  const hasRoomTransferSignal =
+    type !== 'restaurant' &&
+    type !== 'corporate' &&
+    Boolean(reservation?.id) &&
+    (activeLedger.some(isRoomTransferLedgerEntry) || transferActivityLogs.length > 0);
+
+  useEffect(() => {
+    if (!hasRoomTransferSignal || !hotel?.id) {
+      setCatalogRooms([]);
+      setCatalogRoomTypes([]);
+      return;
+    }
+    const unsubRooms = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'rooms'),
+      (snap) => {
+        const items: RoomCatalogItem[] = [];
+        snap.forEach((d) => items.push({ id: d.id, ...(d.data() as any) }));
+        setCatalogRooms(items);
+      },
+      () => {}
+    );
+    const unsubTypes = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'room_types'),
+      (snap) => {
+        const items: RoomTypeCatalogItem[] = [];
+        snap.forEach((d) => items.push({ id: d.id, ...(d.data() as any) }));
+        setCatalogRoomTypes(items);
+      },
+      () => {}
+    );
+    return () => {
+      unsubRooms();
+      unsubTypes();
+    };
+  }, [hasRoomTransferSignal, hotel?.id]);
+
   const activeCorpReservations = type === 'corporate'
     ? (corporateReservations || fetchedCorpReservations).filter(r => r.status === 'checked_in' && r.autoNightDeduction !== false)
     : [];
@@ -369,6 +445,20 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
   const credits = processedEntries.filter(e => e.type === 'credit');
   const nonAdjustmentCredits = credits.filter(e => !isRateAdjustmentEntry(e));
   const rateAdjustmentItems = folioSummary.lineItems.filter(item => item.kind === 'rate_adjustment');
+  const roomTransfers =
+    type !== 'restaurant' && type !== 'corporate' && reservation
+      ? extractRoomTransfersForReceipt({
+          ledgerEntries: reconciledEntries,
+          reservation,
+          rooms: catalogRooms,
+          roomTypes: catalogRoomTypes,
+          activityLogs: transferActivityLogs,
+        })
+      : [];
+  const nonTransferRateAdjustmentItems =
+    roomTransfers.length > 0
+      ? rateAdjustmentItems.filter(item => !isRoomTransferLedgerEntry(item.raw))
+      : rateAdjustmentItems;
   
   const totalDebits = debits.reduce((acc, e) => acc + e.amount, 0);
   const totalChargeDebits = chargeDebits.reduce((acc, e) => acc + e.amount, 0);
@@ -753,7 +843,10 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                   
                   // Render already posted room charges from the ledger with current room & transfer history
                   postedRoomItems.forEach((e, index) => {
-                    const displayLabel = formatRoomChargeDisplayLabel(e.description, reservation?.roomNumber);
+                    const displayLabel =
+                      roomTransfers.length > 0
+                        ? formatReceiptAccommodationLabel(e.description, reservation?.roomNumber, roomTransfers)
+                        : formatRoomChargeDisplayLabel(e.description, reservation?.roomNumber);
                     renderedNights.push(
                       <div key={`${e.id || 'posted-room'}-${index}`} className="flex justify-between items-start gap-4 py-0.5">
                         <div className="flex-1 min-w-0">
@@ -881,6 +974,100 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
               </div>
             </div>
 
+            {/* ROOM TRANSFER DETAILS (Informational, For reference only — rendered ONLY when a valid room transfer exists) */}
+            {roomTransfers.length > 0 && (
+              <div className="mt-4 p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 break-inside-avoid page-break-inside-avoid">
+                <div className="flex items-center justify-between gap-2 pb-2 mb-2.5 border-b border-zinc-200">
+                  <span className="text-[10px] uppercase font-black tracking-widest text-zinc-700">
+                    ROOM TRANSFER DETAILS
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-white border border-zinc-200 text-[9px] font-bold uppercase tracking-wider text-zinc-500">
+                    For reference only
+                  </span>
+                </div>
+
+                <div className="space-y-3">
+                  {roomTransfers.map((xfer, idx) => (
+                    <div
+                      key={`${xfer.id}-${idx}`}
+                      className={cn(
+                        "break-inside-avoid page-break-inside-avoid space-y-1.5 text-xs",
+                        idx > 0 && "pt-2.5 border-t border-zinc-200/80"
+                      )}
+                    >
+                      {roomTransfers.length > 1 && (
+                        <p className="text-[10px] font-extrabold uppercase tracking-wider text-zinc-500 mb-1">
+                          Transfer {idx + 1} of {roomTransfers.length}
+                        </p>
+                      )}
+
+                      <div className="flex justify-between items-baseline gap-4">
+                        <span className="text-zinc-500 font-medium shrink-0">Original Room:</span>
+                        <span className="font-bold text-zinc-900 text-right">
+                          Room {xfer.originalRoomNumber}
+                          {xfer.originalRoomName ? ` (${xfer.originalRoomName})` : ''}
+                        </span>
+                      </div>
+
+                      {xfer.formerRoomRate !== undefined && (
+                        <div className="flex justify-between items-baseline gap-4">
+                          <span className="text-zinc-500 font-medium shrink-0">Former Room Rate:</span>
+                          <span className="font-bold text-zinc-900 text-right whitespace-nowrap">
+                            {formatCurrency(xfer.formerRoomRate, currency, exchangeRate)}
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="flex justify-between items-baseline gap-4">
+                        <span className="text-zinc-500 font-medium shrink-0">Transferred Room:</span>
+                        <span className="font-bold text-zinc-900 text-right">
+                          Room {xfer.transferredRoomNumber}
+                          {xfer.transferredRoomName ? ` (${xfer.transferredRoomName})` : ''}
+                        </span>
+                      </div>
+
+                      {xfer.newRoomRate !== undefined && (
+                        <div className="flex justify-between items-baseline gap-4">
+                          <span className="text-zinc-500 font-medium shrink-0">New Room Rate:</span>
+                          <span className="font-bold text-zinc-900 text-right whitespace-nowrap">
+                            {formatCurrency(xfer.newRoomRate, currency, exchangeRate)}
+                          </span>
+                        </div>
+                      )}
+
+                      {xfer.showAdjustmentLine && (
+                        <div className="flex justify-between items-baseline gap-4 pt-1 border-t border-zinc-200/60">
+                          <span className="text-zinc-600 font-semibold shrink-0">{xfer.adjustmentLabel}:</span>
+                          <span className={cn(
+                            "font-bold text-right whitespace-nowrap",
+                            xfer.signedAdjustment < 0 ? "text-sky-700" : "text-amber-700"
+                          )}>
+                            {xfer.signedAdjustment > 0 ? '+' : ''}
+                            {formatCurrency(xfer.signedAdjustment, currency, exchangeRate)}
+                          </span>
+                        </div>
+                      )}
+
+                      {xfer.timestamp && safeFormatDate(xfer.timestamp, 'MMM dd, yyyy, HH:mm', '') && (
+                        <div className="flex justify-between items-baseline gap-4">
+                          <span className="text-zinc-500 font-medium shrink-0">Transfer Date &amp; Time:</span>
+                          <span className="font-medium text-zinc-700 text-right whitespace-nowrap">
+                            {safeFormatDate(xfer.timestamp, 'MMM dd, yyyy, HH:mm', '')}
+                          </span>
+                        </div>
+                      )}
+
+                      {xfer.rateMismatchNote && (
+                        <p className="text-[9px] text-amber-700 italic pt-0.5">
+                          Note: {xfer.rateMismatchNote}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* 2. ADDITIONAL CHARGES & SERVICES BREAKDOWN */}
             <div className="space-y-3 mt-4">
               <div className="border-l-2 border-zinc-900 pl-2.5">
@@ -988,14 +1175,14 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                 })()}
               </div>
             </div>
-            {/* 4. RATE ADJUSTMENTS (Separated from Payments / Credits) */}
-            {rateAdjustmentItems.length > 0 && (
+            {/* 4. RATE ADJUSTMENTS (Non-room-transfer adjustments only; room transfers appear in ROOM TRANSFER DETAILS above) */}
+            {nonTransferRateAdjustmentItems.length > 0 && (
               <div className="space-y-2.5 mt-4">
                 <div className="border-l-2 border-sky-600 pl-2.5">
                   <span className="text-[10px] uppercase font-black tracking-widest text-sky-600">4. Adjustments</span>
                 </div>
                 <div className="pl-3 divide-y divide-zinc-100/60">
-                  {rateAdjustmentItems.map((item, index) => (
+                  {nonTransferRateAdjustmentItems.map((item, index) => (
                     <div key={`${item.id || 'rate-adj'}-${index}`} className="flex justify-between items-start gap-4 py-1">
                       <div className="flex-1 min-w-0">
                         <p className="text-sm font-bold text-zinc-900">{item.displayDescription}</p>
@@ -1181,7 +1368,9 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
             totalRateAdjustments < 0 ? "text-sky-700" : "text-amber-700"
           )}>
             <span className="uppercase tracking-widest font-bold">
-              {totalRateAdjustments < 0 ? 'Rate Adjustment (Room Transfer)' : 'Rate Adjustment (Upgrade)'}
+              {roomTransfers.length === 1 && roomTransfers[0].isMultiNight
+                ? roomTransfers[0].adjustmentLabel
+                : 'Room Rate Adjustment'}
             </span>
             <span className="font-bold">
               {totalRateAdjustments > 0 ? '+' : ''}
