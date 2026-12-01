@@ -266,7 +266,7 @@ export function FrontDesk() {
       initialPayment: 0,
       paymentMethod: 'cash',
       payments: [{ amount: 0, method: 'cash' }],
-      autoNightDeduction: true,
+      autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
       numberOfGuests: Math.min(Math.max(1, room.capacity || 1), 2),
       mealPlan: 'Bed & Breakfast',
       breakfastEntitlement: 'Standard Breakfast Included',
@@ -308,7 +308,7 @@ export function FrontDesk() {
     initialPayment: 0,
     paymentMethod: 'cash' as 'cash' | 'card' | 'transfer',
     payments: [{ amount: 0, method: 'cash' as 'cash' | 'card' | 'transfer' | 'deposit' }],
-    autoNightDeduction: true, // Mandatory toggle for automatic nightly charges
+    autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true, // Controlled via Admin Controls
     numberOfGuests: 1,
     mealPlan: 'Bed & Breakfast',
     breakfastEntitlement: 'Standard Breakfast Included',
@@ -1525,7 +1525,7 @@ export function FrontDesk() {
           nightlyRate: pricePerNight,
           originalNightlyRate: pricePerNight,
           rateSnapshot: initialRateSnapshot,
-          autoNightDeduction: newBooking.autoNightDeduction,
+          autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
           numberOfGuests: stay.numberOfGuests || newBooking.numberOfGuests || 1,
           mealPlan: stay.mealPlan || newBooking.mealPlan || 'Bed & Breakfast',
           breakfastEntitlement: stay.breakfastEntitlement || newBooking.breakfastEntitlement || 'Standard Breakfast Included',
@@ -1857,7 +1857,7 @@ export function FrontDesk() {
         initialPayment: 0,
         paymentMethod: 'cash',
         payments: [{ amount: 0, method: 'cash' }],
-        autoNightDeduction: true,
+        autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
         numberOfGuests: 1,
         mealPlan: 'Bed & Breakfast',
         breakfastEntitlement: 'Standard Breakfast Included',
@@ -3955,7 +3955,7 @@ export function FrontDesk() {
                     initialPayment: 0,
                     paymentMethod: 'cash',
                     payments: [{ amount: 0, method: 'cash' }],
-                    autoNightDeduction: true,
+                    autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
                     numberOfGuests: 1,
                     mealPlan: 'Bed & Breakfast',
                     breakfastEntitlement: 'Standard Breakfast Included',
@@ -4002,7 +4002,7 @@ export function FrontDesk() {
                     initialPayment: 0,
                     paymentMethod: 'cash',
                     payments: [{ amount: 0, method: 'cash' }],
-                    autoNightDeduction: true,
+                    autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
                     numberOfGuests: 1,
                     mealPlan: 'Bed & Breakfast',
                     breakfastEntitlement: 'Standard Breakfast Included',
@@ -4884,27 +4884,6 @@ export function FrontDesk() {
                 </div>
               </div>
 
-              <div className="p-4 bg-zinc-900/50 border border-zinc-800 rounded-xl space-y-4">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h4 className="text-sm font-bold text-zinc-50">Auto Night Deduction</h4>
-                    <p className="text-[10px] text-zinc-500">Automatically charge room rate every night at midnight</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setNewBooking({ ...newBooking, autoNightDeduction: !newBooking.autoNightDeduction })}
-                    className={cn(
-                      "w-12 h-6 rounded-full transition-all relative",
-                      newBooking.autoNightDeduction ? "bg-emerald-500" : "bg-zinc-700"
-                    )}
-                  >
-                    <div className={cn(
-                      "absolute top-1 w-4 h-4 bg-white rounded-full transition-all",
-                      newBooking.autoNightDeduction ? "right-1" : "left-1"
-                    )} />
-                  </button>
-                </div>
-              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1">
                   <label className="block text-xs font-semibold text-zinc-500 uppercase mb-1">Check In</label>

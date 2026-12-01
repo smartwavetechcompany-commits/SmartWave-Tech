@@ -65,7 +65,8 @@ import {
   X,
   Sparkles,
   Loader2,
-  Wallet
+  Wallet,
+  Lock
 } from 'lucide-react';
 import { cn, formatCurrency, safeStringify, escapeCsvCell, downloadCsvContent } from '../utils';
 import { format, addDays, startOfDay, isAfter, parseISO, differenceInDays } from 'date-fns';
@@ -338,8 +339,14 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     }
   };
 
+  const isAdminUser = profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin';
+
   const handleToggleAutoNightDeduction = async () => {
     if (!hotel?.id || !currentReservation?.id) return;
+    if (!isAdminUser) {
+      toast.error('Only an Admin can change Auto Night Deduction.');
+      return;
+    }
     const currentVal = currentReservation.autoNightDeduction !== false;
     const newVal = !currentVal;
 
@@ -2312,10 +2319,15 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                           )}
                         </div>
 
-                        {/* Auto Night Deduction Toggle */}
+                        {/* Auto Night Deduction Toggle (Admin Only) */}
                         <div className="p-2.5 bg-zinc-900/40 rounded-xl border border-zinc-800/80 flex items-center justify-between">
                           <div className="space-y-0.5">
-                            <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Auto Night Deduction</span>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Auto Night Deduction</span>
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-[9px] font-bold uppercase tracking-wider text-amber-400">
+                                <Lock size={9} /> Admin Only
+                              </span>
+                            </div>
                             <p className="text-[10px] text-zinc-500">
                               {currentReservation.autoNightDeduction !== false 
                                 ? 'Nightly & overstay fees post automatically' 
@@ -2324,14 +2336,20 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                           </div>
                           <button
                             type="button"
+                            disabled={!isAdminUser}
+                            title={!isAdminUser ? 'Only an Admin can change Auto Night Deduction' : undefined}
                             onClick={handleToggleAutoNightDeduction}
                             className={cn(
-                              "px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all border",
+                              "px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all border inline-flex items-center gap-1",
                               currentReservation.autoNightDeduction !== false
-                                ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/20"
-                                : "bg-zinc-800 text-zinc-400 border-zinc-700 hover:bg-zinc-700 hover:text-zinc-200"
+                                ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
+                                : "bg-zinc-800 text-zinc-400 border-zinc-700",
+                              isAdminUser
+                                ? (currentReservation.autoNightDeduction !== false ? "hover:bg-emerald-500/20" : "hover:bg-zinc-700 hover:text-zinc-200")
+                                : "opacity-60 cursor-not-allowed"
                             )}
                           >
+                            {!isAdminUser && <Lock size={10} />}
                             {currentReservation.autoNightDeduction !== false ? 'Active' : 'Paused'}
                           </button>
                         </div>

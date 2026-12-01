@@ -75,6 +75,7 @@ export const DEFAULT_SETTINGS: HotelSettings = {
     autoReleaseNoShow: true,
     autoCancelUnpaidTimeMinutes: 60,
     allowWalkIn: true,
+    autoNightDeduction: true,
     enableNoShowPenalty: false,
     noShowPenaltyType: 'fixed',
     noShowPenaltyAmount: 0,

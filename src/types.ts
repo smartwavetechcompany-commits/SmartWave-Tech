@@ -267,6 +267,7 @@ export interface HotelSettings {
     autoReleaseNoShow: boolean;
     autoCancelUnpaidTimeMinutes: number;
     allowWalkIn: boolean;
+    autoNightDeduction?: boolean;
     enableNoShowPenalty?: boolean;
     noShowPenaltyType?: 'fixed' | 'percentage';
     noShowPenaltyAmount?: number;

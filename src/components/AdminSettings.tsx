@@ -57,10 +57,10 @@ export function AdminSettings() {
   const [isSaving, setIsSaving] = useState(false);
   const [hasChanges, setHasChanges] = useState(false);
 
+  const isAdmin = profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin';
   const canEdit = hasPermission(profile, 'edit_settings', customRoles) || 
                   hasPermission(profile, 'edit_hotel_settings', customRoles) || 
-                  profile?.role === 'hotelAdmin' || 
-                  profile?.role === 'superAdmin';
+                  isAdmin;
 
   const [newSourceName, setNewSourceName] = useState('');
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
@@ -92,16 +92,34 @@ export function AdminSettings() {
       toast.error('Permission denied: Modifying hotel settings requires edit_settings permission.');
       return;
     }
+    if (group === 'reservations' && key === 'autoNightDeduction' && !isAdmin) {
+      toast.error('Permission denied: Only an Admin can change Auto Night Deduction.');
+      return;
+    }
     setIsSaving(true);
     try {
+      // Preserve admin-only autoNightDeduction value if a non-admin staff member saves other settings
+      const safeUpdatedSettings: HotelSettings = !isAdmin
+        ? {
+            ...updatedSettings,
+            reservations: {
+              ...updatedSettings.reservations,
+              autoNightDeduction:
+                settings?.reservations?.autoNightDeduction ??
+                DEFAULT_SETTINGS_LOCAL.reservations.autoNightDeduction ??
+                true,
+            },
+          }
+        : updatedSettings;
+
       // Use Firestore dot notation to update nesting safely without overwriting other groups
       const updateData: any = {};
       if (group && key) {
-        updateData[`settings.${group}.${key}`] = (updatedSettings[group] as any)[key];
+        updateData[`settings.${group}.${key}`] = (safeUpdatedSettings[group] as any)[key];
       } else if (group) {
-        updateData[`settings.${group}`] = updatedSettings[group];
+        updateData[`settings.${group}`] = safeUpdatedSettings[group];
       } else {
-        updateData.settings = updatedSettings;
+        updateData.settings = safeUpdatedSettings;
       }
 
       await database.safeUpdate(doc(db, 'hotels', hotel.id), updateData, {
@@ -112,10 +130,10 @@ export function AdminSettings() {
         metadata: {
           group,
           key,
-          value: group && key ? (updatedSettings[group] as any)[key] : undefined
+          value: group && key ? (safeUpdatedSettings[group] as any)[key] : undefined
         }
       });
-      setSettings(updatedSettings);
+      setSettings(safeUpdatedSettings);
       toast.success('Settings updated in real-time');
       setHasChanges(false);
     } catch (err: any) {
@@ -127,6 +145,10 @@ export function AdminSettings() {
   };
 
   const handleToggle = (group: keyof HotelSettings, key: string) => {
+    if (group === 'reservations' && key === 'autoNightDeduction' && !isAdmin) {
+      toast.error('Permission denied: Only an Admin can change Auto Night Deduction.');
+      return;
+    }
     if (!canEdit) {
       toast.error('Permission denied: Modifying operational controls requires edit_settings permission.');
       return;
@@ -435,21 +457,36 @@ export function AdminSettings() {
     { id: 'security', label: 'Security', icon: ShieldCheck, color: 'text-rose-500' },
   ];
 
-  const renderToggle = (group: keyof HotelSettings, key: string, label: string, description?: string) => {
+  const renderToggle = (
+    group: keyof HotelSettings,
+    key: string,
+    label: string,
+    description?: string,
+    options?: { adminOnly?: boolean }
+  ) => {
     const isEnabled = (localSettings?.[group] as any)?.[key] ?? (DEFAULT_SETTINGS_LOCAL?.[group] as any)?.[key] ?? false;
+    const isToggleEditable = options?.adminOnly ? isAdmin : canEdit;
     return (
       <div className="flex items-start justify-between p-4 bg-zinc-950 border border-zinc-800 rounded-xl hover:bg-zinc-900/50 transition-colors">
         <div className="space-y-1">
-          <p className="text-sm font-semibold text-zinc-50">{label}</p>
+          <div className="flex items-center gap-2">
+            <p className="text-sm font-semibold text-zinc-50">{label}</p>
+            {options?.adminOnly && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-[10px] font-bold uppercase tracking-wider text-amber-400">
+                <Lock size={10} /> Admin Only
+              </span>
+            )}
+          </div>
           {description && <p className="text-xs text-zinc-500 max-w-md">{description}</p>}
         </div>
         <button
           onClick={() => handleToggle(group, key)}
-          disabled={!canEdit}
+          disabled={!isToggleEditable}
+          title={options?.adminOnly && !isAdmin ? 'Only an Admin can change this setting' : undefined}
           className={cn(
             "relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none",
             isEnabled ? "bg-emerald-500" : "bg-zinc-800",
-            !canEdit && "opacity-40 cursor-not-allowed"
+            !isToggleEditable && "opacity-40 cursor-not-allowed"
           )}
         >
           <span
@@ -598,6 +635,13 @@ export function AdminSettings() {
                 {renderToggle('reservations', 'autoReleaseNoShow', 'Auto-release No-shows', 'Automatically free up blocked inventory for missed arrivals.')}
                 {renderInput('reservations', 'autoCancelUnpaidTimeMinutes', 'Unpaid Auto-cancel Buffer (Mins)', 'Time after which an unpaid reservation is automatically cancelled.')}
                 {renderToggle('reservations', 'allowWalkIn', 'Allow Walk-in Bookings', 'Enable instant same-day bookings via the front desk.')}
+                {renderToggle(
+                  'reservations',
+                  'autoNightDeduction',
+                  'Auto Night Deduction',
+                  'Automatically charge room rate every night at midnight. Controlled exclusively by Admin.',
+                  { adminOnly: true }
+                )}
 
                 {/* No-Show & Cancellation Financial Policy Controls (Single Source of Truth) */}
                 <div className="pt-6 border-t border-zinc-800 space-y-4">

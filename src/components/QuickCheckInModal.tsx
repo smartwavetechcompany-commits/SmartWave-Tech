@@ -750,7 +750,7 @@ export function QuickCheckInModal({
         source: 'Walk-in',
         mealPlan: 'Bed & Breakfast',
         breakfastEntitlement: 'Standard Breakfast Included',
-        autoNightDeduction: true,
+        autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
         ledgerBalance: Math.max(0, walkInTotalAmount - initialPaid),
         bookedBy: profile.uid || 'system',
         bookedByName: staffName,
