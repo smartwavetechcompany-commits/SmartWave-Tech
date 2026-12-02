@@ -27,7 +27,7 @@ export interface PDFExportOptions {
 export interface GeneratePdfExportOptions {
   filename?: string;
   title?: string;
-  pageSize?: 'a4' | 'letter';
+  pageSize?: 'a4' | 'letter' | '80mm';
   orientation?: 'portrait' | 'landscape';
   margin?: number; // mm
   scale?: number;
@@ -224,6 +224,7 @@ export async function generatePdfExport(
       '#bulk-settle-invoice',
       '#superadmin-subscription-receipt',
       '#staff-handover-slip',
+      '#fandb-printable-document',
       '#fandb-kitchen-docket',
       '#breakfast-manifest-print-container',
       '#dss-guest-report-print-container',
@@ -252,11 +253,13 @@ export async function generatePdfExport(
     title = 'Document',
     pageSize = 'a4',
     orientation = 'portrait',
-    margin = 8,
+    margin = pageSize === '80mm' ? 3 : 8,
     scale = 2,
     backgroundColor = '#ffffff',
     autoSave = true
   } = resolvedOptions;
+
+  const isThermal80 = pageSize === '80mm';
 
   const toastId = toast.loading('Generating high-resolution PDF...');
 
@@ -279,6 +282,11 @@ export async function generatePdfExport(
         clonedEl.style.margin = '0';
         clonedEl.style.boxSizing = 'border-box';
         clonedEl.style.backgroundColor = '#ffffff';
+        if (isThermal80) {
+          clonedEl.style.width = '80mm';
+          clonedEl.style.maxWidth = '80mm';
+          clonedEl.style.color = '#000000';
+        }
       },
       ignoreElements: (element: Element) => {
         const classNames = element.className || '';
@@ -302,75 +310,93 @@ export async function generatePdfExport(
       }
     });
 
-    const pdf = new jsPDF({
-      orientation,
-      unit: 'mm',
-      format: pageSize
-    });
-
-    const pageWidth = pdf.internal.pageSize.getWidth();
-    const pageHeight = pdf.internal.pageSize.getHeight();
-    const marginMm = margin;
-    const contentWidthMm = pageWidth - marginMm * 2;
-    const contentHeightMm = pageHeight - marginMm * 2;
-
     const canvasWidth = canvas.width;
     const canvasHeight = canvas.height;
-    const pxPerMm = canvasWidth / contentWidthMm;
-    const pageHeightPx = contentHeightMm * pxPerMm;
+    const marginMm = margin;
 
-    let renderedHeightPx = 0;
-    let pageNum = 0;
+    let pdf: jsPDF;
+    if (isThermal80) {
+      const thermalWidthMm = 80;
+      const contentWidthMm = thermalWidthMm - marginMm * 2;
+      const renderedHeightMm = (canvasHeight * contentWidthMm) / canvasWidth;
+      const rollHeightMm = Math.max(80, renderedHeightMm + marginMm * 2);
 
-    // Slice canvas page by page for clean multi-page documents
-    while (renderedHeightPx < canvasHeight) {
-      if (pageNum > 0) {
-        pdf.addPage(pageSize, orientation);
+      pdf = new jsPDF({
+        orientation: 'portrait',
+        unit: 'mm',
+        format: [thermalWidthMm, rollHeightMm]
+      });
+
+      const fullDataUrl = canvas.toDataURL('image/jpeg', 0.95);
+      pdf.addImage(fullDataUrl, 'JPEG', marginMm, marginMm, contentWidthMm, renderedHeightMm);
+    } else {
+      pdf = new jsPDF({
+        orientation,
+        unit: 'mm',
+        format: pageSize
+      });
+
+      const pageWidth = pdf.internal.pageSize.getWidth();
+      const pageHeight = pdf.internal.pageSize.getHeight();
+      const contentWidthMm = pageWidth - marginMm * 2;
+      const contentHeightMm = pageHeight - marginMm * 2;
+
+      const pxPerMm = canvasWidth / contentWidthMm;
+      const pageHeightPx = contentHeightMm * pxPerMm;
+
+      let renderedHeightPx = 0;
+      let pageNum = 0;
+
+      // Slice canvas page by page for clean multi-page documents
+      while (renderedHeightPx < canvasHeight) {
+        if (pageNum > 0) {
+          pdf.addPage(pageSize, orientation);
+        }
+
+        const sliceHeightPx = Math.min(pageHeightPx, canvasHeight - renderedHeightPx);
+        const pageCanvas = document.createElement('canvas');
+        pageCanvas.width = canvasWidth;
+        pageCanvas.height = sliceHeightPx;
+        const ctx = pageCanvas.getContext('2d');
+
+        if (ctx) {
+          ctx.fillStyle = backgroundColor;
+          ctx.fillRect(0, 0, canvasWidth, sliceHeightPx);
+          ctx.drawImage(
+            canvas,
+            0, renderedHeightPx, canvasWidth, sliceHeightPx,
+            0, 0, canvasWidth, sliceHeightPx
+          );
+
+          const sliceDataUrl = pageCanvas.toDataURL('image/jpeg', 0.95);
+          const sliceHeightMm = sliceHeightPx / pxPerMm;
+          pdf.addImage(sliceDataUrl, 'JPEG', marginMm, marginMm, contentWidthMm, sliceHeightMm);
+        }
+
+        renderedHeightPx += sliceHeightPx;
+        pageNum++;
       }
 
-      const sliceHeightPx = Math.min(pageHeightPx, canvasHeight - renderedHeightPx);
-      const pageCanvas = document.createElement('canvas');
-      pageCanvas.width = canvasWidth;
-      pageCanvas.height = sliceHeightPx;
-      const ctx = pageCanvas.getContext('2d');
+      // Add clean running footers
+      const totalPages = (pdf as any).internal.getNumberOfPages();
+      for (let i = 1; i <= totalPages; i++) {
+        pdf.setPage(i);
+        pdf.setFontSize(7.5);
+        pdf.setFont('helvetica', 'normal');
+        pdf.setTextColor(148, 163, 184);
 
-      if (ctx) {
-        ctx.fillStyle = backgroundColor;
-        ctx.fillRect(0, 0, canvasWidth, sliceHeightPx);
-        ctx.drawImage(
-          canvas,
-          0, renderedHeightPx, canvasWidth, sliceHeightPx,
-          0, 0, canvasWidth, sliceHeightPx
+        pdf.text(
+          `Official Guest Document  •  Generated on ${format(new Date(), 'yyyy-MM-dd HH:mm')}`,
+          marginMm,
+          pageHeight - 4
         );
-
-        const sliceDataUrl = pageCanvas.toDataURL('image/jpeg', 0.95);
-        const sliceHeightMm = sliceHeightPx / pxPerMm;
-        pdf.addImage(sliceDataUrl, 'JPEG', marginMm, marginMm, contentWidthMm, sliceHeightMm);
+        pdf.text(
+          `Page ${i} of ${totalPages}`,
+          pageWidth - marginMm,
+          pageHeight - 4,
+          { align: 'right' }
+        );
       }
-
-      renderedHeightPx += sliceHeightPx;
-      pageNum++;
-    }
-
-    // Add clean running footers
-    const totalPages = (pdf as any).internal.getNumberOfPages();
-    for (let i = 1; i <= totalPages; i++) {
-      pdf.setPage(i);
-      pdf.setFontSize(7.5);
-      pdf.setFont('helvetica', 'normal');
-      pdf.setTextColor(148, 163, 184);
-
-      pdf.text(
-        `Official Guest Document  •  Generated on ${format(new Date(), 'yyyy-MM-dd HH:mm')}`,
-        marginMm,
-        pageHeight - 4
-      );
-      pdf.text(
-        `Page ${i} of ${totalPages}`,
-        pageWidth - marginMm,
-        pageHeight - 4,
-        { align: 'right' }
-      );
     }
 
     const defaultFilename = `${title.toLowerCase().replace(/[^a-z0-9]/g, '-')}-${format(new Date(), 'yyyyMMdd-HHmm')}.pdf`;

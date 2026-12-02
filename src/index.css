@@ -643,6 +643,31 @@
     overflow: visible !important;
   }
 
+  /* 80mm Thermal F&B Docket / Receipt / Voucher / KOT container */
+  #fandb-printable-document,
+  .fandb-docket {
+    display: block !important;
+    width: 80mm !important;
+    max-width: 80mm !important;
+    box-sizing: border-box !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    padding: 3mm 4mm !important;
+    margin: 0 auto !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    overflow-wrap: break-word !important;
+    word-break: break-word !important;
+  }
+
+  #fandb-printable-document *,
+  .fandb-docket * {
+    color: #000000 !important;
+    border-color: #000000 !important;
+  }
+
   /* Prevent page-break splitting inside key document blocks */
   .break-inside-avoid,
   .page-break-inside-avoid,

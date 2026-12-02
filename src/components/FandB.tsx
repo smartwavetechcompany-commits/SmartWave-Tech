@@ -17,7 +17,9 @@ import {
 } from '../utils/restaurantPostingGuard';
 import { createNotification } from './Notifications';
 import { notifyPlatformEvent } from '../services/transactionalEmailClient';
-import { printDocument } from '../utils/printUtils';
+import { printDocument, generatePdfExport } from '../utils/printUtils';
+import { getTransferInfoForReservation } from '../utils/fnbRoomTransferPresentation';
+import { RoomTransferActivityLogItem } from '../utils/receiptRoomTransferPresentation';
 import { 
   ChefHat, 
   Clock, 
@@ -53,7 +55,8 @@ import {
   Building2,
   FileText,
   BedDouble,
-  Wallet
+  Wallet,
+  ArrowLeftRight
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatCurrency, exportToCSV, safeStringify } from '../utils';
@@ -67,6 +70,9 @@ export function FandB() {
   const { hotel, profile, currency, exchangeRate, customRoles } = useAuth();
   const [orders, setOrders] = useState<KitchenOrder[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
+  const [allReservationsForTransfer, setAllReservationsForTransfer] = useState<Reservation[]>([]);
+  const [roomTransferLogs, setRoomTransferLogs] = useState<RoomTransferActivityLogItem[]>([]);
+  const [roomTransferLedgerEntries, setRoomTransferLedgerEntries] = useState<any[]>([]);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [guests, setGuests] = useState<Guest[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
@@ -267,6 +273,31 @@ export function FandB() {
       }
     );
 
+    // Read-only listeners solely for informational "Guest Transferred" presentation badges
+    const unsubAllReservationsForTransfer = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'reservations'),
+      (snap) => {
+        setAllReservationsForTransfer(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Reservation)));
+      },
+      () => {}
+    );
+
+    const unsubRoomTransferLogs = onSnapshot(
+      query(collection(db, 'hotels', hotel.id, 'activityLogs'), where('action', 'in', ['ROOM_CHANGED', 'ROOM_TRANSFER'])),
+      (snap) => {
+        setRoomTransferLogs(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as RoomTransferActivityLogItem)));
+      },
+      () => {}
+    );
+
+    const unsubRoomTransferLedger = onSnapshot(
+      query(collection(db, 'hotels', hotel.id, 'ledger'), where('category', 'in', ['room', 'rate_adjustment', 'adjustment'])),
+      (snap) => {
+        setRoomTransferLedgerEntries(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      },
+      () => {}
+    );
+
     return () => {
       unsubOrders();
       unsubReservations();
@@ -275,8 +306,21 @@ export function FandB() {
       unsubCategories();
       unsubTables();
       unsubRooms();
+      unsubAllReservationsForTransfer();
+      unsubRoomTransferLogs();
+      unsubRoomTransferLedger();
     };
   }, [hotel?.id, profile?.uid, hasPermissionError]);
+
+  const resolveTransferInfo = React.useCallback(
+    (params: { reservationId?: string | null; orderRoomNumber?: string | null; orderTimestamp?: any }) =>
+      getTransferInfoForReservation(params, {
+        reservations: allReservationsForTransfer.length > 0 ? allReservationsForTransfer : reservations,
+        activityLogs: roomTransferLogs,
+        ledgerEntries: roomTransferLedgerEntries,
+      }),
+    [allReservationsForTransfer, reservations, roomTransferLogs, roomTransferLedgerEntries]
+  );
 
   const [customItem, setCustomItem] = useState({ name: '', price: 0 });
 
@@ -2427,6 +2471,11 @@ export function FandB() {
                   const totalAccounted = outletDirectPaid + roomCharged + frontDeskSettled;
                   const unsettledBalance = isCompletelySettled ? 0 : Math.max(0, orderTotal - (outletDirectPaid + frontDeskSettled));
                   const balanceOwing = isCompletelySettled || unsettledBalance <= 0.01 ? 0 : Math.max(0, orderTotal - totalAccounted);
+                  const orderTransferInfo = resolveTransferInfo({
+                    reservationId: order.reservationId,
+                    orderRoomNumber: order.roomNumber,
+                    orderTimestamp: order.timestamp,
+                  });
 
                   return (
                     <motion.div
@@ -2444,7 +2493,7 @@ export function FandB() {
                             {order.roomNumber === 'Walk-in' ? 'W' : order.roomNumber}
                           </div>
                           <div>
-                            <div className="text-xs text-zinc-500 font-medium uppercase tracking-wider flex items-center gap-1.5">
+                            <div className="text-xs text-zinc-500 font-medium uppercase tracking-wider flex items-center gap-1.5 flex-wrap">
                               <span>{order.roomNumber === 'Walk-in' ? (order.tableNumber ? `Table ${order.tableNumber}` : 'Walk-in') : `Room ${order.roomNumber}`}</span>
                               {order.billNumber && (
                                 <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[9px] font-mono font-bold text-zinc-300">
@@ -2452,6 +2501,20 @@ export function FandB() {
                                 </span>
                               )}
                             </div>
+                            {orderTransferInfo && (
+                              <div
+                                className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9px] font-bold"
+                                title={orderTransferInfo.detailText}
+                              >
+                                <ArrowLeftRight size={10} className="shrink-0" />
+                                <span>{orderTransferInfo.badgeText}</span>
+                              </div>
+                            )}
+                            {orderTransferInfo?.isOrderOnFormerRoom && (
+                              <div className="text-[9px] text-amber-300/80 font-medium mt-0.5">
+                                Guest now in Room {orderTransferInfo.currentRoomNumber}
+                              </div>
+                            )}
                             <div className="text-[10px] text-zinc-300 font-bold flex items-center gap-1">
                               <span>{order.guestName}</span>
                               {order.outletName && (
@@ -3034,6 +3097,11 @@ export function FandB() {
                         </tr>
                       ) : pagedMyTx.map(order => {
                         const { orderTotal, directPaid, roomCharged } = getOrderPaymentBreakdown(order);
+                        const txTransferInfo = resolveTransferInfo({
+                          reservationId: order.reservationId,
+                          orderRoomNumber: order.roomNumber,
+                          orderTimestamp: order.timestamp,
+                        });
                         return (
                           <tr key={order.id} className="hover:bg-zinc-800/40 transition-colors">
                             <td className="p-4 text-zinc-400 whitespace-nowrap">{format(new Date(order.timestamp), 'HH:mm')}</td>
@@ -3042,6 +3110,15 @@ export function FandB() {
                             <td className="p-4">
                               <div className="font-bold text-zinc-100">{order.guestName || 'Walk-in'}</div>
                               <div className="text-[10px] text-zinc-500">{order.roomNumber === 'Walk-in' ? 'Walk-in' : `Room ${order.roomNumber}`}</div>
+                              {txTransferInfo && (
+                                <div
+                                  className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9px] font-bold"
+                                  title={txTransferInfo.detailText}
+                                >
+                                  <ArrowLeftRight size={9} />
+                                  <span>{txTransferInfo.badgeText}</span>
+                                </div>
+                              )}
                             </td>
                             <td className="p-4 text-zinc-400 max-w-xs truncate">{order.items}</td>
                             <td className="p-4 text-right font-bold text-emerald-400">{formatCurrency(directPaid, currency, exchangeRate)}</td>
@@ -3677,13 +3754,28 @@ export function FandB() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-zinc-800 text-zinc-300">
-                      {pagedRoomOrders.map(order => (
+                      {pagedRoomOrders.map(order => {
+                        const auditTransferInfo = resolveTransferInfo({
+                          reservationId: order.reservationId,
+                          orderRoomNumber: order.roomNumber,
+                          orderTimestamp: order.timestamp,
+                        });
+                        return (
                         <tr key={order.id} className="hover:bg-zinc-800/40 transition-colors">
                           <td className="p-4 text-zinc-400">{new Date(order.timestamp).toLocaleString()}</td>
                           <td className="p-4 font-mono font-bold text-zinc-200">{order.billNumber || '#' + order.id.slice(-6)}</td>
                           <td className="p-4">
                             <div className="font-bold text-zinc-100">Room {order.roomNumber}</div>
                             <div className="text-[10px] text-zinc-400">{order.guestName}</div>
+                            {auditTransferInfo && (
+                              <div
+                                className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9px] font-bold"
+                                title={auditTransferInfo.detailText}
+                              >
+                                <ArrowLeftRight size={9} />
+                                <span>{auditTransferInfo.badgeText}</span>
+                              </div>
+                            )}
                           </td>
                           <td className="p-4 text-zinc-300 font-medium">{order.outletName || 'Restaurant'}</td>
                           <td className="p-4 text-zinc-400 max-w-xs truncate">{order.items}</td>
@@ -3704,7 +3796,8 @@ export function FandB() {
                             </span>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -3828,9 +3921,18 @@ export function FandB() {
       )}
 
       {/* Print Documents Modal */}
-      {printingOrder && (
+      {printingOrder && (() => {
+        const printingTransferInfo = resolveTransferInfo({
+          reservationId: printingOrder.reservationId,
+          orderRoomNumber: printingOrder.roomNumber,
+          orderTimestamp: printingOrder.timestamp,
+        });
+        const docketDocNumber = printingOrder.billNumber || '#' + printingOrder.id.slice(-6).toUpperCase();
+        const docketExportName = `FB-${receiptViewMode.toUpperCase()}-${(printingOrder.billNumber || printingOrder.id.slice(-6)).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+        return (
         <div className="fixed inset-0 bg-black/90 backdrop-blur-md z-[70] flex items-center justify-center p-4 overflow-y-auto">
-          <div className="relative w-full max-w-lg my-8">
+          <div className="relative w-full max-w-md my-8">
             <button 
               onClick={() => setPrintingOrder(null)}
               className="absolute -top-12 right-0 p-2 bg-zinc-900/90 hover:bg-zinc-800 text-zinc-50 border border-zinc-700 rounded-full transition-all shadow-lg print:hidden"
@@ -3878,62 +3980,73 @@ export function FandB() {
               </button>
             </div>
             
-            {/* Printable Document Container */}
+            {/* Printable Document Container — 80mm Thermal Roll */}
             <div 
               id="fandb-printable-document"
-              className="bg-white text-black p-8 font-mono shadow-2xl print:shadow-none print:p-0 rounded-2xl print:rounded-none"
+              className="fandb-docket docket-container w-[80mm] max-w-[80mm] mx-auto bg-white text-black p-[4mm] font-mono text-[11px] leading-snug shadow-2xl print:shadow-none print:p-0 rounded-xl print:rounded-none box-border break-words"
             >
               {receiptViewMode === 'room_voucher' ? (
-                /* Room Charge Voucher */
-                <div>
-                  <div className="text-center border-b-2 border-black pb-4 mb-4">
-                    <h2 className="text-lg font-black uppercase tracking-tight">ROOM CHARGE VOUCHER</h2>
-                    <p className="text-xs font-bold mt-0.5">{hotel?.name}</p>
-                    <p className="text-[10px] text-zinc-600">{(hotel as any)?.address || ''}</p>
-                    <p className="text-[10px] text-zinc-500 mt-1">{new Date(printingOrder.timestamp).toLocaleString()}</p>
+                /* Room Charge Voucher (80mm Monochrome) */
+                <div className="text-black">
+                  <div className="text-center border-b-2 border-black pb-2.5 mb-2.5">
+                    <h2 className="text-sm font-black uppercase tracking-tight">ROOM CHARGE VOUCHER</h2>
+                    <p className="text-[11px] font-bold mt-0.5">{hotel?.name}</p>
+                    {((hotel as any)?.address || hotel?.branding?.address) && (
+                      <p className="text-[10px]">{(hotel as any)?.address || hotel?.branding?.address}</p>
+                    )}
+                    <p className="text-[10px] mt-0.5">{new Date(printingOrder.timestamp).toLocaleString()}</p>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 text-xs border-b border-black pb-3 mb-3">
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px] border-b border-black pb-2 mb-2.5">
                     <div>
-                      <p className="text-[9px] uppercase font-bold text-zinc-500">Guest Name</p>
-                      <p className="font-black text-sm">{printingOrder.guestName || 'In-House Guest'}</p>
+                      <p className="text-[9px] uppercase font-bold">Guest Name</p>
+                      <p className="font-black text-xs break-words">{printingOrder.guestName || 'In-House Guest'}</p>
                     </div>
                     <div className="text-right">
-                      <p className="text-[9px] uppercase font-bold text-zinc-500">Room Number</p>
-                      <p className="font-black text-lg">Room {printingOrder.roomNumber}</p>
+                      <p className="text-[9px] uppercase font-bold">Room Number</p>
+                      <p className="font-black text-sm">Room {printingOrder.roomNumber}</p>
                     </div>
                     <div>
-                      <p className="text-[9px] uppercase font-bold text-zinc-500">Bill Number</p>
-                      <p className="font-bold text-[11px]">{printingOrder.billNumber || '#' + printingOrder.id.slice(-6).toUpperCase()}</p>
+                      <p className="text-[9px] uppercase font-bold">Bill Number</p>
+                      <p className="font-bold text-[10px]">{docketDocNumber}</p>
                     </div>
                     <div className="text-right">
-                      <p className="text-[9px] uppercase font-bold text-zinc-500">Outlet</p>
-                      <p className="font-bold text-[11px]">{printingOrder.outletName || 'Restaurant & Bar'}</p>
+                      <p className="text-[9px] uppercase font-bold">Outlet</p>
+                      <p className="font-bold text-[10px] break-words">{printingOrder.outletName || 'Restaurant & Bar'}</p>
                     </div>
                   </div>
 
-                  <div className="mb-4">
-                    <p className="text-[10px] font-bold uppercase border-b border-black pb-1 mb-2">Itemized Charges</p>
+                  {printingTransferInfo && (
+                    <div className="border border-black bg-white p-1.5 mb-2.5 text-[10px] leading-tight">
+                      <p className="font-black uppercase">{printingTransferInfo.docketLine}</p>
+                      {printingTransferInfo.docketSubLine && (
+                        <p className="mt-0.5">{printingTransferInfo.docketSubLine}</p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="mb-3">
+                    <p className="text-[10px] font-bold uppercase border-b border-black pb-1 mb-1.5">Itemized Charges</p>
                     {printingOrder.itemsList && printingOrder.itemsList.length > 0 ? (
                       <div className="space-y-1">
                         {printingOrder.itemsList.map((item, idx) => (
-                          <div key={idx} className="flex justify-between text-xs font-semibold">
-                            <span>{item.quantity}x {item.name}</span>
-                            <span>{formatCurrency(item.price * item.quantity, currency, exchangeRate)}</span>
+                          <div key={idx} className="flex justify-between gap-2 text-[11px] font-semibold">
+                            <span className="break-words">{item.quantity}x {item.name}</span>
+                            <span className="shrink-0">{formatCurrency(item.price * item.quantity, currency, exchangeRate)}</span>
                           </div>
                         ))}
                       </div>
                     ) : (
-                      <p className="text-xs leading-relaxed">{printingOrder.items}</p>
+                      <p className="text-[11px] leading-relaxed">{printingOrder.items}</p>
                     )}
 
-                    <div className="border-t border-black pt-2 mt-3 space-y-1 text-xs">
+                    <div className="border-t border-black pt-1.5 mt-2 space-y-1 text-[11px]">
                       <div className="flex justify-between">
                         <span>Subtotal:</span>
                         <span>{formatCurrency(printingOrder.price, currency, exchangeRate)}</span>
                       </div>
                       {printingOrder.serviceChargeAmount && printingOrder.serviceChargeAmount > 0 ? (
-                        <div className="flex justify-between text-[11px]">
+                        <div className="flex justify-between text-[10px]">
                           <span>Service Charge ({printingOrder.serviceChargePercentage || 10}%):</span>
                           <span>+{formatCurrency(printingOrder.serviceChargeAmount, currency, exchangeRate)}</span>
                         </div>
@@ -3944,86 +4057,100 @@ export function FandB() {
                           <span>{tax.isInclusive ? '' : '+'}{formatCurrency(tax.amount, currency, exchangeRate)}</span>
                         </div>
                       ))}
-                      <div className="flex justify-between font-black text-sm pt-1 border-t border-black">
+                      <div className="flex justify-between font-black text-xs pt-1 border-t border-black">
                         <span>Total Bill:</span>
                         <span>{formatCurrency(printingOrder.totalAmount || printingOrder.price, currency, exchangeRate)}</span>
                       </div>
                       {printingOrder.directPaidAmount && printingOrder.directPaidAmount > 0 ? (
-                        <div className="flex justify-between font-bold text-xs text-zinc-700">
+                        <div className="flex justify-between font-bold text-[11px]">
                           <span>Paid at Outlet (Direct):</span>
                           <span>-{formatCurrency(printingOrder.directPaidAmount, currency, exchangeRate)}</span>
                         </div>
                       ) : null}
-                      <div className="flex justify-between font-black text-base pt-1 border-t-2 border-black">
-                        <span>CHARGED TO ROOM FOLIO:</span>
+                      <div className="flex justify-between font-black text-xs pt-1 border-t-2 border-black">
+                        <span>CHARGED TO FOLIO:</span>
                         <span>{formatCurrency(printingOrder.roomChargedAmount || printingOrder.totalAmount || printingOrder.price, currency, exchangeRate)}</span>
                       </div>
                     </div>
                   </div>
 
                   {/* Legal Notice */}
-                  <div className="bg-zinc-100 p-3 border border-black/40 text-[10px] leading-relaxed mb-6 font-sans">
+                  <div className="bg-white p-2 border border-black text-[9px] leading-snug mb-4">
                     <p className="font-bold text-center uppercase tracking-wide">Important Notice</p>
-                    <p className="mt-1 text-justify">
-                      This transaction has been charged to the guest's hotel account and is not a payment receipt. Final settlement will occur at checkout.
+                    <p className="mt-0.5 text-justify">
+                      This transaction has been charged to the guest&apos;s hotel account and is not a payment receipt. Final settlement will occur at checkout.
                     </p>
                   </div>
 
                   {/* Signatures */}
-                  <div className="grid grid-cols-2 gap-6 pt-4 border-t border-dashed border-black text-center text-xs">
+                  <div className="grid grid-cols-2 gap-4 pt-3 border-t border-dashed border-black text-center text-[10px]">
                     <div>
-                      <div className="h-10 border-b border-black"></div>
-                      <p className="font-bold mt-1 text-[10px] uppercase">Guest Signature</p>
+                      <div className="h-8 border-b border-black"></div>
+                      <p className="font-bold mt-1 text-[9px] uppercase">Guest Signature</p>
                     </div>
                     <div>
-                      <div className="h-10 border-b border-black"></div>
-                      <p className="font-bold mt-1 text-[10px] uppercase">Staff Signature ({printingOrder.cashierName || 'Cashier'})</p>
+                      <div className="h-8 border-b border-black"></div>
+                      <p className="font-bold mt-1 text-[9px] uppercase">Staff ({printingOrder.cashierName || 'Cashier'})</p>
                     </div>
                   </div>
                 </div>
               ) : receiptViewMode === 'receipt' ? (
-                /* Direct F&B Receipt */
-                <div>
-                  <div className="text-center border-b-2 border-black pb-4 mb-4">
-                    <h2 className="text-xl font-black uppercase tracking-tight">F & B RECEIPT</h2>
-                    <p className="text-xs font-bold mt-0.5">{hotel?.name}</p>
-                    <p className="text-[10px] text-zinc-600">{(hotel as any)?.address || hotel?.branding?.address || ''}</p>
-                    <p className="text-[10px] text-zinc-500 mt-1">{new Date(printingOrder.timestamp).toLocaleString()}</p>
+                /* Direct F&B Receipt (80mm Monochrome) */
+                <div className="text-black">
+                  <div className="text-center border-b-2 border-black pb-2.5 mb-2.5">
+                    <h2 className="text-sm font-black uppercase tracking-tight">F &amp; B RECEIPT</h2>
+                    <p className="text-[11px] font-bold mt-0.5">{hotel?.name}</p>
+                    {((hotel as any)?.address || hotel?.branding?.address) && (
+                      <p className="text-[10px]">{(hotel as any)?.address || hotel?.branding?.address}</p>
+                    )}
+                    <p className="text-[10px] mt-0.5">{new Date(printingOrder.timestamp).toLocaleString()}</p>
                   </div>
 
-                  <div className="flex justify-between text-xs border-b border-black pb-2 mb-3">
+                  <div className="flex justify-between gap-2 text-[11px] border-b border-black pb-2 mb-2.5">
                     <div>
-                      <p className="text-[10px] font-bold uppercase">Customer</p>
-                      <p className="font-black">{printingOrder.guestName || (printingOrder.roomNumber === 'Walk-in' ? 'Walk-in Guest' : `Room ${printingOrder.roomNumber}`)}</p>
+                      <p className="text-[9px] font-bold uppercase">Customer</p>
+                      <p className="font-black break-words">{printingOrder.guestName || (printingOrder.roomNumber === 'Walk-in' ? 'Walk-in Guest' : `Room ${printingOrder.roomNumber}`)}</p>
+                      {printingOrder.roomNumber && printingOrder.roomNumber !== 'Walk-in' && (
+                        <p className="text-[10px] font-bold">Room {printingOrder.roomNumber}</p>
+                      )}
                     </div>
-                    <div className="text-right">
-                      <p className="text-[10px] font-bold uppercase">Bill #</p>
-                      <p className="font-bold text-[11px]">{printingOrder.billNumber || '#' + printingOrder.id.slice(-6).toUpperCase()}</p>
+                    <div className="text-right shrink-0">
+                      <p className="text-[9px] font-bold uppercase">Bill #</p>
+                      <p className="font-bold text-[10px]">{docketDocNumber}</p>
                     </div>
                   </div>
 
-                  <div className="mb-4">
-                    <p className="text-[10px] font-bold uppercase border-b border-black pb-1 mb-2">Order Items</p>
+                  {printingTransferInfo && (
+                    <div className="border border-black bg-white p-1.5 mb-2.5 text-[10px] leading-tight">
+                      <p className="font-black uppercase">{printingTransferInfo.docketLine}</p>
+                      {printingTransferInfo.docketSubLine && (
+                        <p className="mt-0.5">{printingTransferInfo.docketSubLine}</p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="mb-3">
+                    <p className="text-[10px] font-bold uppercase border-b border-black pb-1 mb-1.5">Order Items</p>
                     {printingOrder.itemsList ? (
                       <div className="space-y-1">
                         {printingOrder.itemsList.map((item, idx) => (
-                          <div key={idx} className="flex justify-between text-xs font-bold">
-                            <span>{item.quantity}x {item.name}</span>
-                            <span>{formatCurrency(item.price * item.quantity, currency, exchangeRate)}</span>
+                          <div key={idx} className="flex justify-between gap-2 text-[11px] font-bold">
+                            <span className="break-words">{item.quantity}x {item.name}</span>
+                            <span className="shrink-0">{formatCurrency(item.price * item.quantity, currency, exchangeRate)}</span>
                           </div>
                         ))}
                       </div>
                     ) : (
-                      <p className="text-xs leading-relaxed">{printingOrder.items}</p>
+                      <p className="text-[11px] leading-relaxed">{printingOrder.items}</p>
                     )}
 
-                    <div className="border-t border-black pt-2 mt-3 space-y-1 text-xs">
+                    <div className="border-t border-black pt-1.5 mt-2 space-y-1 text-[11px]">
                       <div className="flex justify-between">
                         <span>Subtotal:</span>
                         <span>{formatCurrency(printingOrder.price, currency, exchangeRate)}</span>
                       </div>
                       {printingOrder.serviceChargeAmount && printingOrder.serviceChargeAmount > 0 ? (
-                        <div className="flex justify-between text-[11px]">
+                        <div className="flex justify-between text-[10px]">
                           <span>Service Charge ({printingOrder.serviceChargePercentage || 10}%):</span>
                           <span>+{formatCurrency(printingOrder.serviceChargeAmount, currency, exchangeRate)}</span>
                         </div>
@@ -4034,7 +4161,7 @@ export function FandB() {
                           <span>{tax.isInclusive ? '' : '+'}{formatCurrency(tax.amount, currency, exchangeRate)}</span>
                         </div>
                       ))}
-                      <div className="flex justify-between font-black text-sm pt-1 border-t border-black">
+                      <div className="flex justify-between font-black text-xs pt-1 border-t border-black">
                         <span>GRAND TOTAL:</span>
                         <span>{formatCurrency(printingOrder.totalAmount || printingOrder.price, currency, exchangeRate)}</span>
                       </div>
@@ -4062,29 +4189,29 @@ export function FandB() {
                         const isSettled = (pOutletPaid + pFrontDeskSettled >= pTotal - 0.01) || printingOrder.financialStatus === 'paid';
 
                         return (
-                          <div className="pt-2 border-t border-black space-y-1">
+                          <div className="pt-1.5 border-t border-black space-y-1 text-black">
                             {pOutletPayments.map((pay, idx) => (
-                              <div key={idx} className="flex justify-between font-bold text-xs">
+                              <div key={idx} className="flex justify-between font-bold text-[10px]">
                                 <span className="uppercase">PAID ({pay.method} - OUTLET):</span>
                                 <span>{formatCurrency(pay.amount, currency, exchangeRate)}</span>
                               </div>
                             ))}
                             {pFrontDeskPayments.map((pay, idx) => (
-                              <div key={`fd-${idx}`} className="flex justify-between font-bold text-xs text-blue-900">
+                              <div key={`fd-${idx}`} className="flex justify-between font-bold text-[10px]">
                                 <span className="uppercase">SETTLED (FRONT DESK):</span>
                                 <span>{formatCurrency(pay.amount, currency, exchangeRate)}</span>
                               </div>
                             ))}
                             {pRoomCharged > 0 && !isSettled && (
-                              <div className="flex justify-between font-bold text-xs text-amber-800">
+                              <div className="flex justify-between font-bold text-[10px]">
                                 <span>ROOM CHARGE (FOLIO):</span>
                                 <span>{formatCurrency(pRoomCharged, currency, exchangeRate)}</span>
                               </div>
                             )}
-                            <div className="pt-2 text-center font-black text-xs uppercase tracking-widest text-emerald-800">
-                              ✓ {isSettled 
-                                  ? (pFrontDeskSettled > 0 ? 'SETTLED VIA FRONT DESK FOLIO' : 'PAID IN FULL') 
-                                  : (pRoomCharged > 0 && pOutletPaid > 0 ? 'PARTIAL OUTLET PAYMENT - BALANCE ON FOLIO' : 'CHARGED TO ROOM FOLIO')}
+                            <div className="pt-1.5 text-center font-black text-[10px] uppercase tracking-wider">
+                              {isSettled 
+                                ? (pFrontDeskSettled > 0 ? '[SETTLED VIA FRONT DESK FOLIO]' : '[PAID IN FULL]') 
+                                : (pRoomCharged > 0 && pOutletPaid > 0 ? '[PARTIAL OUTLET - BALANCE ON FOLIO]' : '[CHARGED TO ROOM FOLIO]')}
                             </div>
                           </div>
                         );
@@ -4092,50 +4219,59 @@ export function FandB() {
                     </div>
                   </div>
 
-                  <div className="text-center border-t-2 border-dashed border-black pt-3">
+                  <div className="text-center border-t-2 border-dashed border-black pt-2">
                     <p className="text-[10px] font-bold uppercase tracking-wider">Thank You For Your Patronage!</p>
-                    <p className="text-[8px] mt-1 text-zinc-500">Cashier: {printingOrder.cashierName || 'Staff'}</p>
+                    <p className="text-[9px] mt-0.5">Cashier: {printingOrder.cashierName || 'Staff'}</p>
                   </div>
                 </div>
               ) : (
-                /* Kitchen Docket (KOT) */
-                <div>
-                  <div className="text-center border-b-2 border-black pb-3 mb-3">
-                    <h2 className="text-xl font-black uppercase tracking-tighter">KITCHEN TICKET (KOT)</h2>
-                    <p className="text-xs font-bold">{hotel?.name}</p>
+                /* Kitchen Docket (KOT) — 80mm Monochrome */
+                <div className="text-black">
+                  <div className="text-center border-b-2 border-black pb-2 mb-2">
+                    <h2 className="text-sm font-black uppercase tracking-tight">KITCHEN TICKET (KOT)</h2>
+                    <p className="text-[11px] font-bold">{hotel?.name}</p>
                     <p className="text-[10px]">{new Date(printingOrder.timestamp).toLocaleTimeString()} • {new Date(printingOrder.timestamp).toLocaleDateString()}</p>
                   </div>
 
-                  <div className="flex justify-between border-b-2 border-black pb-2 mb-3">
+                  <div className="flex justify-between gap-2 border-b-2 border-black pb-2 mb-2.5">
                     <div>
-                      <p className="text-[10px] font-bold uppercase">Destination</p>
-                      <p className="text-lg font-black">{printingOrder.roomNumber === 'Walk-in' ? (printingOrder.tableNumber ? `Table ${printingOrder.tableNumber}` : 'Walk-in') : `Room ${printingOrder.roomNumber}`}</p>
+                      <p className="text-[9px] font-bold uppercase">Destination</p>
+                      <p className="text-sm font-black">{printingOrder.roomNumber === 'Walk-in' ? (printingOrder.tableNumber ? `Table ${printingOrder.tableNumber}` : 'Walk-in') : `Room ${printingOrder.roomNumber}`}</p>
                     </div>
-                    <div className="text-right">
-                      <p className="text-[10px] font-bold uppercase">Ticket ID</p>
-                      <p className="text-sm font-bold font-mono">#{(printingOrder.id || '').slice(-6).toUpperCase()}</p>
+                    <div className="text-right shrink-0">
+                      <p className="text-[9px] font-bold uppercase">Ticket ID</p>
+                      <p className="text-xs font-bold font-mono">#{(printingOrder.id || '').slice(-6).toUpperCase()}</p>
                     </div>
                   </div>
 
-                  <div className="mb-4">
-                    <p className="text-[10px] font-bold uppercase border-b border-black mb-2">Preparation List</p>
+                  {printingTransferInfo && (
+                    <div className="border-2 border-black bg-white p-1.5 mb-2.5 text-[10px] leading-tight">
+                      <p className="font-black uppercase">{printingTransferInfo.docketLine}</p>
+                      {printingTransferInfo.docketSubLine && (
+                        <p className="mt-0.5 font-bold">{printingTransferInfo.docketSubLine}</p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="mb-3">
+                    <p className="text-[10px] font-bold uppercase border-b border-black pb-1 mb-1.5">Preparation List</p>
                     {printingOrder.itemsList ? (
-                      <div className="space-y-2">
+                      <div className="space-y-1.5">
                         {printingOrder.itemsList.map((item, idx) => (
-                          <div key={idx} className="flex justify-between text-sm font-black">
-                            <span>{item.quantity}x {item.name}</span>
+                          <div key={idx} className="flex justify-between text-xs font-black">
+                            <span className="break-words">{item.quantity}x {item.name}</span>
                           </div>
                         ))}
                       </div>
                     ) : (
-                      <p className="text-sm font-bold leading-relaxed">{printingOrder.items}</p>
+                      <p className="text-xs font-bold leading-relaxed">{printingOrder.items}</p>
                     )}
                   </div>
 
                   {printingOrder.notes && (
-                    <div className="mb-4 bg-zinc-100 p-2.5 border-l-4 border-black">
-                      <p className="text-[10px] font-bold uppercase">Special Instructions:</p>
-                      <p className="text-xs italic font-bold mt-0.5">{printingOrder.notes}</p>
+                    <div className="mb-3 bg-white pl-2 py-1 border-l-2 border-black">
+                      <p className="text-[9px] font-bold uppercase">Special Instructions:</p>
+                      <p className="text-[11px] italic font-bold mt-0.5">{printingOrder.notes}</p>
                     </div>
                   )}
 
@@ -4144,26 +4280,43 @@ export function FandB() {
                   </div>
                 </div>
               )}
+            </div>
 
-              <div className="mt-6 flex justify-center print:hidden">
-                <button 
-                  onClick={() => {
-                    printDocument(document.getElementById('fandb-printable-document'), {
-                      title: `FB-${receiptViewMode.toUpperCase()}-${printingOrder.billNumber || printingOrder.id.slice(-6)}`,
-                      pageSize: '80mm auto',
-                      pageMargin: '0'
-                    });
-                  }}
-                  className="bg-black text-zinc-50 px-8 py-3 rounded-xl text-sm font-bold hover:bg-zinc-800 transition-all active:scale-95 flex items-center gap-2"
-                >
-                  <Printer size={18} />
-                  Print Document
-                </button>
-              </div>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5 print:hidden">
+              <button 
+                type="button"
+                onClick={() => {
+                  printDocument(document.getElementById('fandb-printable-document'), {
+                    title: docketExportName,
+                    pageSize: '80mm auto',
+                    pageMargin: '0'
+                  });
+                }}
+                className="bg-black text-zinc-50 border border-zinc-700 px-5 py-2.5 rounded-xl text-xs font-bold hover:bg-zinc-800 transition-all active:scale-95 flex items-center gap-2"
+              >
+                <Printer size={16} />
+                Print 80mm Docket
+              </button>
+              <button 
+                type="button"
+                onClick={() => {
+                  generatePdfExport(document.getElementById('fandb-printable-document'), {
+                    title: docketExportName,
+                    filename: `${docketExportName}.pdf`,
+                    pageSize: '80mm',
+                    margin: 3
+                  });
+                }}
+                className="bg-zinc-900 text-zinc-100 border border-zinc-700 px-5 py-2.5 rounded-xl text-xs font-bold hover:bg-zinc-800 transition-all active:scale-95 flex items-center gap-2"
+              >
+                <Download size={16} />
+                Download 80mm PDF
+              </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Add Order Modal (POS) */}
       {showAddModal && (
@@ -4410,9 +4563,13 @@ export function FandB() {
                       {reservations.map(res => {
                         const resRoom = findTargetRoomForOrder(rooms, { roomId: res.roomId, roomNumber: res.roomNumber, reservation: res });
                         const isResBlocked = isRoomRestaurantPostingBlocked(resRoom);
+                        const resTransferInfo = resolveTransferInfo({
+                          reservationId: res.id,
+                          orderRoomNumber: res.roomNumber,
+                        });
                         return (
                           <option key={res.id} value={res.roomNumber}>
-                            Room {res.roomNumber} ({res.guestName}){isResBlocked ? ' [RESTAURANT BLOCKED]' : ''}
+                            Room {res.roomNumber} ({res.guestName}){resTransferInfo ? ` [Transferred from Rm ${resTransferInfo.originalRoomNumber}]` : ''}{isResBlocked ? ' [RESTAURANT BLOCKED]' : ''}
                           </option>
                         );
                       })}
@@ -4450,6 +4607,9 @@ export function FandB() {
                     const allowRoomCharge = selectedOutlet?.allowRoomCharge !== false;
                     const verifiedRoom = findTargetRoomForOrder(rooms, { roomId: verifiedRes?.roomId, roomNumber: newOrder.roomNumber, reservation: verifiedRes });
                     const isRestBlocked = isRoomRestaurantPostingBlocked(verifiedRoom);
+                    const verifiedTransferInfo = verifiedRes
+                      ? resolveTransferInfo({ reservationId: verifiedRes.id, orderRoomNumber: verifiedRes.roomNumber })
+                      : null;
 
                     if (verifiedRes) {
                       return (
@@ -4480,6 +4640,16 @@ export function FandB() {
                               </span>
                             )}
                           </div>
+                          {verifiedTransferInfo && (
+                            <div className="mt-1.5 p-2 bg-amber-500/10 border border-amber-500/25 rounded-lg text-[10px] text-amber-300 space-y-0.5">
+                              <div className="font-bold flex items-center gap-1 text-amber-200">
+                                <ArrowLeftRight size={11} className="shrink-0" />
+                                <span>{verifiedTransferInfo.badgeText}</span>
+                              </div>
+                              <p className="text-amber-300/90">{verifiedTransferInfo.detailText}</p>
+                              <p className="text-[9px] text-amber-400/80">Info only — charges post to active reservation folio.</p>
+                            </div>
+                          )}
                           {isRestBlocked && (
                             <div className="pt-1.5 text-[11px] text-red-300 font-semibold flex items-start gap-1.5">
                               <AlertCircle size={13} className="shrink-0 mt-0.5 text-red-400" />
@@ -4891,6 +5061,11 @@ export function FandB() {
 
             {(() => {
               const orderTotal = settleOrderModal.totalAmount || settleOrderModal.price || 0;
+              const settleTransferInfo = resolveTransferInfo({
+                reservationId: settleOrderModal.reservationId,
+                orderRoomNumber: settleOrderModal.roomNumber,
+                orderTimestamp: settleOrderModal.timestamp,
+              });
               let paymentsList: { amount: number; method: string }[] = [];
               if (Array.isArray(settleOrderModal.payments) && settleOrderModal.payments.length > 0) {
                 paymentsList = settleOrderModal.payments.filter(p => (p.amount || 0) > 0 && p.method !== 'room');
@@ -4903,6 +5078,15 @@ export function FandB() {
               return (
                 <form onSubmit={handleSettleOrderPayment} className="flex flex-col flex-1 min-h-0 overflow-hidden">
                   <div className="p-6 space-y-5 overflow-y-auto custom-scrollbar flex-1 min-h-0">
+                  {settleTransferInfo && (
+                    <div className="p-3 bg-amber-500/10 border border-amber-500/25 rounded-2xl text-xs text-amber-200 space-y-0.5">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <ArrowLeftRight size={13} className="text-amber-400 shrink-0" />
+                        <span>{settleTransferInfo.badgeText}</span>
+                      </div>
+                      <p className="text-[11px] text-amber-300/90">{settleTransferInfo.detailText}</p>
+                    </div>
+                  )}
                   {/* Order Financial Summary */}
                   <div className="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-4 space-y-2.5">
                     <div className="flex items-center justify-between text-xs">
@@ -5140,6 +5324,23 @@ export function FandB() {
                     {formatCurrency(addItemsOrderModal.totalAmount || addItemsOrderModal.price || 0, currency, exchangeRate)}
                   </span>
                 </p>
+                {(() => {
+                  const addItemsTransferInfo = resolveTransferInfo({
+                    reservationId: addItemsOrderModal.reservationId,
+                    orderRoomNumber: addItemsOrderModal.roomNumber,
+                    orderTimestamp: addItemsOrderModal.timestamp,
+                  });
+                  if (!addItemsTransferInfo) return null;
+                  return (
+                    <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] font-semibold">
+                      <ArrowLeftRight size={12} className="shrink-0" />
+                      <span>{addItemsTransferInfo.badgeText}</span>
+                      {addItemsTransferInfo.isOrderOnFormerRoom && (
+                        <span className="text-amber-200 font-bold">• Guest now in Room {addItemsTransferInfo.currentRoomNumber}</span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
               <button 
                 onClick={() => setAddItemsOrderModal(null)} 
@@ -5459,6 +5660,20 @@ export function FandB() {
                     {voidOrderModal.guestName} ({voidOrderModal.roomNumber === 'Walk-in' ? 'Walk-in' : `Room ${voidOrderModal.roomNumber}`})
                   </span>
                 </div>
+                {(() => {
+                  const voidTransferInfo = resolveTransferInfo({
+                    reservationId: voidOrderModal.reservationId,
+                    orderRoomNumber: voidOrderModal.roomNumber,
+                    orderTimestamp: voidOrderModal.timestamp,
+                  });
+                  if (!voidTransferInfo) return null;
+                  return (
+                    <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] flex items-center gap-1.5 font-semibold">
+                      <ArrowLeftRight size={12} className="shrink-0" />
+                      <span>{voidTransferInfo.badgeText}</span>
+                    </div>
+                  );
+                })()}
                 <div className="flex justify-between text-zinc-400">
                   <span>Order Total:</span>
                   <span className="font-bold text-zinc-200">
