@@ -4,7 +4,7 @@ import { collection, getDocs, query, orderBy, addDoc, updateDoc, doc, deleteDoc,
 import { db, handleFirestoreError } from '../firebase';
 import { database } from '../utils/database';
 import { useAuth } from '../contexts/AuthContext';
-import { Guest, OperationType, Reservation, CorporateAccount, LedgerEntry, GuestFeedbackNote, LoyaltyAccount, LoyaltyTransaction } from '../types';
+import { Guest, OperationType, Reservation, CorporateAccount, CorporateRate, LedgerEntry, GuestFeedbackNote, LoyaltyAccount, LoyaltyTransaction, Room, RoomType } from '../types';
 import { calculateBilling, getReservationLiveBalance } from '../utils/billingEngine';
 import { calculateStayDuration, formatStayDuration, StayDurationDisplay, safeFormatDate, parseTimestampToDate } from '../utils/dateUtils';
 import { calculateGuestAccount, calculateReservationAccount } from '../utils/financialUtils';
@@ -289,6 +289,23 @@ export function GuestManagement() {
     );
   }, [tagInput, allExistingTags, newGuest.tags]);
 
+  const [catalogRooms, setCatalogRooms] = useState<Room[]>([]);
+  const [catalogRoomTypes, setCatalogRoomTypes] = useState<RoomType[]>([]);
+  const [catalogCorporateRates, setCatalogCorporateRates] = useState<CorporateRate[]>([]);
+
+  const hotelWithCatalog = useMemo(
+    () =>
+      hotel
+        ? ({
+            ...hotel,
+            rooms: catalogRooms,
+            roomTypes: catalogRoomTypes,
+            corporateRates: catalogCorporateRates,
+          } as any)
+        : null,
+    [hotel, catalogRooms, catalogRoomTypes, catalogCorporateRates]
+  );
+
   const guestLiveBalances = useMemo(() => {
     const balanceMap: Record<string, number> = {};
     if (!guests.length) return balanceMap;
@@ -300,22 +317,22 @@ export function GuestManagement() {
       );
 
       if (guestResList.length > 0) {
-        const position = calculateGuestFinancialPosition(guest, guestResList, hotel, allLedgerEntries);
+        const position = calculateGuestFinancialPosition(guest, guestResList, hotelWithCatalog, allLedgerEntries);
         balanceMap[guest.id] = position.outstandingBalance;
       } else {
-        balanceMap[guest.id] = calculateGuestFinancialPosition(guest, [], hotel, allLedgerEntries).outstandingBalance;
+        balanceMap[guest.id] = calculateGuestFinancialPosition(guest, [], hotelWithCatalog, allLedgerEntries).outstandingBalance;
       }
     });
 
     return balanceMap;
-  }, [guests, allReservations, hotel, allLedgerEntries]);
+  }, [guests, allReservations, hotelWithCatalog, allLedgerEntries]);
 
   const getGuestLiveBalance = useCallback((guest: Guest) => {
     if (guestLiveBalances[guest.id] !== undefined) {
       return guestLiveBalances[guest.id];
     }
-    return calculateGuestFinancialPosition(guest, allReservations, hotel, allLedgerEntries).outstandingBalance;
-  }, [guestLiveBalances, allReservations, hotel, allLedgerEntries]);
+    return calculateGuestFinancialPosition(guest, allReservations, hotelWithCatalog, allLedgerEntries).outstandingBalance;
+  }, [guestLiveBalances, allReservations, hotelWithCatalog, allLedgerEntries]);
 
   // Precompute stats map for each guest to avoid complex O(M * N) calculations during rendering and sorting
   const guestStatsMap = useMemo(() => {
@@ -367,7 +384,7 @@ export function GuestManagement() {
       const activeCount = guestRes.filter(r => r.status === 'checked_in').length;
       const visitsCount = completedCount + activeCount;
 
-      const position = calculateGuestFinancialPosition(g, guestRes, hotel, allLedgerEntries);
+      const position = calculateGuestFinancialPosition(g, guestRes, hotelWithCatalog, allLedgerEntries);
       const calculatedNights = position.totalNights;
       const bookingNights = position.bookingNights !== undefined ? position.bookingNights : calculatedNights;
       const overstayNights = position.overstayNights || 0;
@@ -396,7 +413,7 @@ export function GuestManagement() {
     });
 
     return statsMap;
-  }, [guests, allReservations, hotel, allLedgerEntries, allOutstandingDebts]);
+  }, [guests, allReservations, hotelWithCatalog, allLedgerEntries, allOutstandingDebts]);
 
   // Reset pagination on filter changes
   useEffect(() => {
@@ -609,7 +626,24 @@ export function GuestManagement() {
       setCorporateAccounts(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as CorporateAccount)));
     });
 
-    return () => unsub();
+    const unsubRooms = onSnapshot(collection(db, 'hotels', hotel.id, 'rooms'), (snap) => {
+      setCatalogRooms(snap.docs.map(d => ({ id: d.id, ...d.data() } as Room)));
+    }, () => {});
+
+    const unsubRoomTypes = onSnapshot(collection(db, 'hotels', hotel.id, 'room_types'), (snap) => {
+      setCatalogRoomTypes(snap.docs.map(d => ({ id: d.id, ...d.data() } as RoomType)));
+    }, () => {});
+
+    const unsubCorpRates = onSnapshot(collection(db, 'hotels', hotel.id, 'corporate_rates'), (snap) => {
+      setCatalogCorporateRates(snap.docs.map(d => ({ id: d.id, ...d.data() } as CorporateRate)));
+    }, () => {});
+
+    return () => {
+      unsub();
+      unsubRooms();
+      unsubRoomTypes();
+      unsubCorpRates();
+    };
   }, [hotel?.id, profile?.uid]);
 
   const handleSaveGuest = async (e: React.FormEvent) => {
@@ -2642,7 +2676,7 @@ export function GuestManagement() {
                 const noshowCount = guestRes.filter(r => r.status === 'no_show').length;
                 const visitsCount = completedCount + activeCount;
                 
-                const pos = calculateGuestFinancialPosition(viewingHistory, guestRes, hotel, guestLedger.length > 0 ? guestLedger : allLedgerEntries);
+                const pos = calculateGuestFinancialPosition(viewingHistory, guestRes, hotelWithCatalog, guestLedger.length > 0 ? guestLedger : allLedgerEntries);
                 const totalSpentVal = Math.max(0, pos.totalPayments - pos.totalRefunds);
                 const totalRevenueVal = pos.totalCharges;
 
@@ -2849,6 +2883,8 @@ export function GuestManagement() {
                                   checkOut={res.checkOut} 
                                   overstayNights={res.overstayNights}
                                   status={res.status}
+                                  hotel={hotel}
+                                  res={res}
                                   className="text-[9px] font-black text-emerald-500 bg-emerald-500/10 px-1 rounded inline-block"
                                 />
                               </div>
@@ -3038,7 +3074,7 @@ export function GuestManagement() {
             </button>
             <div className="bg-white rounded-2xl overflow-hidden print:rounded-none print:shadow-none print:border-0 print:overflow-visible print:w-full">
               <ReceiptGenerator 
-                hotel={hotel} 
+                hotel={hotelWithCatalog || hotel} 
                 reservation={allReservations.find(r => r.id === showReceipt.res.id) || showReceipt.res} 
                 type={showReceipt.type}
                 ledgerEntries={[]} // Ledger entries should be fetched from collection, this is legacy path

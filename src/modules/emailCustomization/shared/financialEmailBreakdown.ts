@@ -7,7 +7,7 @@
  * - Delegates ledger-backed calculations to the single source of truth `computeFolioSummary`
  *   so emails, receipts, folios, booking rows, and guest profiles always agree identically.
  */
-import { computeFolioSummary } from "../../shared/folioSummary.ts";
+import { computeFolioSummary, isRateAdjustmentEntry } from "../../shared/folioSummary.ts";
 
 export type EmailPaymentStatusLabel =
   | "Fully Settled"
@@ -42,6 +42,8 @@ export interface EmailFinancialBreakdownInput {
    * be posted to the ledger. Never used for room transfers or regular ledger-backed emails.
    */
   allowUnpostedStayExtensionProjection?: boolean;
+  /** Optional deterministic clock override for tests */
+  currentTime?: Date;
 }
 
 export interface EmailFinancialBreakdown {
@@ -127,18 +129,245 @@ function computeBookedNightsFromReservation(res: Record<string, any>): number {
   return 1;
 }
 
-/**
- * Pure read-only resolver for a reservation's full booked room stay total (including extensions)
- * directly from `reservation.rateSnapshot.nightlyRates` and hotel exclusive room taxes.
- *
- * Ensures that even when `recalculateReservationAccountFromLedger` has overwritten
- * `reservation.totalAmount` to posted ledger debits only (e.g. ₦151,500), emails still read
- * the full authoritative booked + extended stay total (e.g. ₦288,000), matching PMS UI/Folio/Receipt.
- */
-function resolveBookedStayRoomTotalWithExclusiveTax(
+function extractEmailDateYMD(val: unknown): { y: number; m: number; d: number } | null {
+  if (!val) return null;
+  if (typeof val === "string") {
+    const clean = val.trim().split("T")[0];
+    const parts = clean.split("-").map(Number);
+    if (parts.length === 3 && !parts.some(Number.isNaN) && parts[0] > 1900) {
+      return { y: parts[0], m: parts[1], d: parts[2] };
+    }
+    const parsed = new Date(val);
+    if (!Number.isNaN(parsed.getTime())) {
+      return { y: parsed.getFullYear(), m: parsed.getMonth() + 1, d: parsed.getDate() };
+    }
+    return null;
+  }
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) return null;
+    return { y: val.getFullYear(), m: val.getMonth() + 1, d: val.getDate() };
+  }
+  if (typeof val === "object") {
+    const obj = val as Record<string, any>;
+    if (typeof obj.toDate === "function") {
+      const dt = obj.toDate();
+      if (dt instanceof Date && !Number.isNaN(dt.getTime())) {
+        return { y: dt.getFullYear(), m: dt.getMonth() + 1, d: dt.getDate() };
+      }
+    }
+    const sec = toFiniteNumber(obj.seconds ?? obj._seconds);
+    if (sec !== undefined) {
+      const dt = new Date(sec * 1000);
+      return { y: dt.getFullYear(), m: dt.getMonth() + 1, d: dt.getDate() };
+    }
+  }
+  return null;
+}
+
+function computeEmailOverstayNights(
   res: Record<string, any>,
-  hotel?: Record<string, any> | null
+  hotel?: Record<string, any> | null,
+  currentTime?: Date
 ): number {
+  if (!res || res.autoNightDeduction === false) return 0;
+  const status = String(res.status || "").toLowerCase();
+  const manualOverstay = Math.max(0, Math.round(toFiniteNumber(res.overstayNights) ?? 0));
+  if (status === "checked_out") return manualOverstay;
+  if (status !== "checked_in") return manualOverstay;
+  if (!res.checkOut) return manualOverstay;
+
+  const ymd = extractEmailDateYMD(res.checkOut);
+  if (!ymd) return manualOverstay;
+
+  const standardTime =
+    res.checkOutTime ||
+    hotel?.defaultCheckOutTime ||
+    hotel?.settings?.checkout?.defaultTime ||
+    "12:00";
+  const effectiveBaseTime = res.approvedLateCheckoutTime || standardTime || "12:00";
+  const [rawH, rawM] = String(effectiveBaseTime).split(":").map(Number);
+  const baseHours = Number.isFinite(rawH) ? rawH : 12;
+  const baseMins = Number.isFinite(rawM) ? rawM : 0;
+
+  const scheduledCheckoutMs = new Date(ymd.y, ymd.m - 1, ymd.d, baseHours, baseMins, 0, 0).getTime();
+  const hotelGraceRaw = hotel?.settings?.checkout?.gracePeriod;
+  const hotelGraceMinutes =
+    hotelGraceRaw !== undefined && hotelGraceRaw !== null
+      ? Number(hotelGraceRaw)
+      : hotel?.overstayGraceHours !== undefined && hotel?.overstayGraceHours !== null
+        ? Number(hotel.overstayGraceHours) * 60
+        : 120;
+  const customGraceMinutes = Number(res.customGracePeriodMinutes || 0);
+  const totalGraceMs = Math.max(0, hotelGraceMinutes + customGraceMinutes) * 60 * 1000;
+
+  const nowMs = (currentTime instanceof Date ? currentTime : new Date()).getTime();
+  if (nowMs <= scheduledCheckoutMs + totalGraceMs) {
+    return manualOverstay;
+  }
+
+  let liveOverstay = 0;
+  for (let k = 1; k <= 365; k++) {
+    const deadlineMs = scheduledCheckoutMs + (k - 1) * 86_400_000 + totalGraceMs;
+    if (nowMs > deadlineMs) {
+      liveOverstay = k;
+    } else {
+      break;
+    }
+  }
+  return Math.max(manualOverstay, Math.min(365, liveOverstay));
+}
+
+function isTransferLedgerRecordForEmail(
+  entry: Record<string, any> | null | undefined,
+  reservationId?: string
+): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.voided === true || String(entry.status || "").toLowerCase() === "voided") return false;
+  if (reservationId && entry.reservationId && entry.reservationId !== reservationId) return false;
+  const cat = String(entry.category || "").toLowerCase().trim();
+  const desc = String(entry.description || "").toLowerCase();
+  if (
+    desc.startsWith("reversal") ||
+    desc.includes("reversal:") ||
+    desc.includes("discount") ||
+    desc.includes("promo") ||
+    cat === "reversal" ||
+    cat === "payment" ||
+    cat === "discount" ||
+    cat === "refund"
+  ) {
+    return false;
+  }
+  const isTransferText =
+    desc.includes("room transfer") ||
+    desc.includes("transferred from room") ||
+    (/\bfrom\s+(?:room\s+)?[a-z0-9-]+\s+to\s+(?:room\s+)?[a-z0-9-]+\b/i.test(desc) &&
+      (cat === "room" || cat === "rate_adjustment" || cat === "adjustment"));
+  if (!isTransferText) return false;
+  return cat === "room" || cat === "rate_adjustment" || cat === "adjustment" || desc.includes("room transfer");
+}
+
+function hasEmailRoomTransfer(
+  res: Record<string, any>,
+  hotel?: Record<string, any> | null,
+  ledgerEntries?: Array<Record<string, any>>
+): boolean {
+  if (Array.isArray(ledgerEntries) && ledgerEntries.some((e) => isTransferLedgerRecordForEmail(e, res?.id))) {
+    return true;
+  }
+  const logs = hotel?.activityLogs;
+  if (Array.isArray(logs)) {
+    return logs.some((log: any) => {
+      if (!log) return false;
+      if (log.reservationId && res?.id && log.reservationId !== res.id) return false;
+      const act = String(log.action || "").toUpperCase();
+      return act === "ROOM_CHANGED" || act === "ROOM_TRANSFER";
+    });
+  }
+  return false;
+}
+
+function resolveEmailOverstayNightlyRate(
+  res: Record<string, any>,
+  hotel: Record<string, any> | null | undefined,
+  ledgerEntries: Array<Record<string, any>> | undefined,
+  fallbackRate: number
+): number {
+  if (!hasEmailRoomTransfer(res, hotel, ledgerEntries)) {
+    return fallbackRate;
+  }
+
+  const rooms = Array.isArray(hotel?.rooms) ? hotel!.rooms : [];
+  const roomTypes = Array.isArray(hotel?.roomTypes) ? hotel!.roomTypes : [];
+  const corporateRates = Array.isArray(hotel?.corporateRates)
+    ? hotel!.corporateRates
+    : Array.isArray(hotel?.activeCorporateRates)
+      ? hotel!.activeCorporateRates
+      : [];
+
+  const normalizedRoomNum = String(res.roomNumber || "").trim().toLowerCase();
+  const currentRoom =
+    (res.roomId ? rooms.find((r: any) => r?.id === res.roomId) : undefined) ||
+    (normalizedRoomNum
+      ? rooms.find((r: any) => String(r?.roomNumber || "").trim().toLowerCase() === normalizedRoomNum)
+      : undefined);
+
+  const normalizedRoomType = String(currentRoom?.type || "").trim().toLowerCase();
+  const currentRoomType =
+    (currentRoom?.roomTypeId ? roomTypes.find((rt: any) => rt?.id === currentRoom.roomTypeId) : undefined) ||
+    (normalizedRoomType
+      ? roomTypes.find((rt: any) => String(rt?.name || "").trim().toLowerCase() === normalizedRoomType)
+      : undefined);
+
+  if (res.corporateId && corporateRates.length > 0 && (currentRoom || currentRoomType)) {
+    const activeCorpRate = corporateRates.find((r: any) => {
+      if (r?.status && String(r.status).toLowerCase() !== "active") return false;
+      if (r?.corporateId && r.corporateId !== res.corporateId) return false;
+      const matchesById =
+        Boolean(currentRoomType?.id && r?.roomTypeId === currentRoomType.id) ||
+        Boolean(currentRoom?.roomTypeId && r?.roomTypeId === currentRoom.roomTypeId);
+      const matchesByName =
+        Boolean(
+          currentRoomType?.name &&
+            r?.roomType &&
+            String(r.roomType).trim().toLowerCase() === String(currentRoomType.name).trim().toLowerCase()
+        ) ||
+        Boolean(
+          normalizedRoomType &&
+            r?.roomType &&
+            String(r.roomType).trim().toLowerCase() === normalizedRoomType
+        );
+      return matchesById || matchesByName;
+    });
+    if (activeCorpRate && Number(activeCorpRate.rate) > 0) {
+      return round2(Number(activeCorpRate.rate));
+    }
+  }
+
+  if (currentRoomType?.basePrice !== undefined && Number(currentRoomType.basePrice) > 0) {
+    return round2(Number(currentRoomType.basePrice));
+  }
+  if (currentRoom?.price !== undefined && Number(currentRoom.price) > 0) {
+    return round2(Number(currentRoom.price));
+  }
+  return fallbackRate;
+}
+
+function computeEmailExclusiveRoomTax(amount: number, hotel?: Record<string, any> | null): number {
+  if (amount <= 0) return 0;
+  const activeExclusiveRoomTaxes = Array.isArray(hotel?.taxes)
+    ? hotel!.taxes.filter((t: any) => {
+        const status = String(t?.status || "").toLowerCase().trim();
+        const category = String(t?.category || "").toLowerCase().trim();
+        return (
+          status === "active" &&
+          category !== "restaurant" &&
+          category !== "f & b" &&
+          category !== "food" &&
+          t?.isInclusive === false
+        );
+      })
+    : [];
+  let exclusiveTaxTotal = 0;
+  for (const tax of activeExclusiveRoomTaxes) {
+    const pct = toFiniteNumber(tax?.percentage) ?? 0;
+    if (pct > 0) {
+      exclusiveTaxTotal += amount * (pct / 100);
+    }
+  }
+  return round2(exclusiveTaxTotal);
+}
+
+/**
+ * Pure read-only resolver for a reservation's booked room stay total (including extensions)
+ * and unposted overstay charges, returning separated and combined figures with exclusive room taxes.
+ */
+function resolveBookedStayBreakdownWithExclusiveTax(
+  res: Record<string, any>,
+  hotel?: Record<string, any> | null,
+  ledgerEntries?: Array<Record<string, any>>,
+  currentTime?: Date
+): { bookedTotalWithExclTax: number; overstayTotalWithExclTax: number; totalWithExclTax: number; fallbackNightly: number } {
   const bookedNights = computeBookedNightsFromReservation(res);
   const snapshot = res.rateSnapshot && typeof res.rateSnapshot === "object" ? res.rateSnapshot : null;
   let roomTotal = 0;
@@ -170,36 +399,33 @@ function resolveBookedStayRoomTotalWithExclusiveTax(
     }
   }
 
-  const overstayNights = Math.max(0, Math.round(toFiniteNumber(res.overstayNights) ?? 0));
+  const fallbackNightly =
+    toFiniteNumber(snapshot?.originalNightlyRate) ??
+    toFiniteNumber(res.nightlyRate) ??
+    toFiniteNumber(res.originalNightlyRate) ??
+    toFiniteNumber(res.roomPrice) ??
+    (bookedNights > 0 && roomTotal > 0 ? roomTotal / bookedNights : 0);
+
+  const overstayNights = computeEmailOverstayNights(res, hotel, currentTime);
+  let overstayGross = 0;
   if (overstayNights > 0) {
-    const nightly =
-      toFiniteNumber(snapshot?.originalNightlyRate) ??
-      toFiniteNumber(res.nightlyRate) ??
-      toFiniteNumber(res.originalNightlyRate) ??
-      (bookedNights > 0 && roomTotal > 0 ? roomTotal / bookedNights : 0);
-    roomTotal += overstayNights * nightly;
-  }
-
-  if (roomTotal <= 0) return 0;
-
-  // Apply active exclusive room taxes if configured on the hotel
-  const activeExclusiveRoomTaxes = Array.isArray(hotel?.taxes)
-    ? hotel!.taxes.filter((t: any) => {
-        const status = String(t?.status || "").toLowerCase().trim();
-        const category = String(t?.category || "").toLowerCase().trim();
-        return status === "active" && category !== "restaurant" && t?.isInclusive === false;
-      })
-    : [];
-
-  let exclusiveTaxTotal = 0;
-  for (const tax of activeExclusiveRoomTaxes) {
-    const pct = toFiniteNumber(tax?.percentage) ?? 0;
-    if (pct > 0) {
-      exclusiveTaxTotal += roomTotal * (pct / 100);
+    const overstayRate = resolveEmailOverstayNightlyRate(res, hotel, ledgerEntries, fallbackNightly);
+    if (overstayRate > 0) {
+      overstayGross = round2(overstayNights * overstayRate);
     }
   }
 
-  return round2(roomTotal + exclusiveTaxTotal);
+  const bookedTotalWithExclTax =
+    roomTotal > 0 ? round2(roomTotal + computeEmailExclusiveRoomTax(roomTotal, hotel)) : 0;
+  const overstayTotalWithExclTax =
+    overstayGross > 0 ? round2(overstayGross + computeEmailExclusiveRoomTax(overstayGross, hotel)) : 0;
+
+  return {
+    bookedTotalWithExclTax,
+    overstayTotalWithExclTax,
+    totalWithExclTax: round2(bookedTotalWithExclTax + overstayTotalWithExclTax),
+    fallbackNightly,
+  };
 }
 
 /**
@@ -231,10 +457,11 @@ export function computeEmailFinancialBreakdown(
 
   // Authoritative full booked + extended stay room total from rateSnapshot (never understated
   // even when recalculateReservationAccountFromLedger overwrites reservation.totalAmount to posted debits)
-  const snapshotStayTotal =
+  const stayParts =
     res && !isNoShowOrCancelled
-      ? resolveBookedStayRoomTotalWithExclusiveTax(res, input.hotel)
-      : 0;
+      ? resolveBookedStayBreakdownWithExclusiveTax(res, input.hotel, entries, input.currentTime)
+      : { bookedTotalWithExclTax: 0, overstayTotalWithExclTax: 0, totalWithExclTax: 0, fallbackNightly: 0 };
+  const snapshotStayTotal = stayParts.totalWithExclTax;
 
   // 1. Authoritative single-source-of-truth ledger path via computeFolioSummary
   if (entries.length > 0) {
@@ -268,8 +495,8 @@ export function computeEmailFinancialBreakdown(
     if (input.allowUnpostedStayExtensionProjection && !isNoShowOrCancelled) {
       const postedRoomAndTax = summary.roomCharges + summary.taxes;
       const roomSnapshotDelta =
-        snapshotStayTotal > postedRoomAndTax + 0.01
-          ? snapshotStayTotal - postedRoomAndTax
+        stayParts.bookedTotalWithExclTax > postedRoomAndTax + 0.01
+          ? stayParts.bookedTotalWithExclTax - postedRoomAndTax
           : 0;
       const overrideDelta =
         overrideStayTotal !== undefined && overrideStayTotal > summary.netCharges + 0.01
@@ -278,7 +505,35 @@ export function computeEmailFinancialBreakdown(
       unpostedExtensionDelta = round2(Math.max(roomSnapshotDelta, overrideDelta));
     }
 
-    const originalAmount = round2(summary.grossTotal + unpostedExtensionDelta);
+    // Read-only unposted live overstay charges for active checked-in reservations past grace period
+    // (using post-transfer room rate if transferred, never double-counting already posted overstay debits).
+    let unpostedLiveOverstayDelta = 0;
+    if (!isNoShowOrCancelled && res && resStatus === "checked_in" && res.autoNightDeduction !== false) {
+      const postedOverstayCount = entries.filter(
+        (e) =>
+          e.type === "debit" &&
+          !isRateAdjustmentEntry(e) &&
+          (e.chargeType === "overstay" || String(e.description || "").toLowerCase().includes("overstay"))
+      ).length;
+      const liveOverstayNights = computeEmailOverstayNights(res, input.hotel, input.currentTime);
+      const unpostedOverstayNights = Math.max(0, liveOverstayNights - postedOverstayCount);
+      if (unpostedOverstayNights > 0) {
+        const overstayRate = resolveEmailOverstayNightlyRate(
+          res,
+          input.hotel,
+          entries,
+          stayParts.fallbackNightly
+        );
+        if (overstayRate > 0) {
+          const baseOverstay = round2(unpostedOverstayNights * overstayRate);
+          unpostedLiveOverstayDelta = round2(
+            baseOverstay + computeEmailExclusiveRoomTax(baseOverstay, input.hotel)
+          );
+        }
+      }
+    }
+
+    const originalAmount = round2(summary.grossTotal + unpostedExtensionDelta + unpostedLiveOverstayDelta);
     const rateAdjustments = Number(summary.rateAdjustments.toFixed(2));
     const explicitFallbackDiscount = toFiniteNumber(input.fallbackDiscountAmount);
     const extraFallbackDiscount =
@@ -291,9 +546,9 @@ export function computeEmailFinancialBreakdown(
         : 0;
     const discountAmount = round2(summary.discounts + extraFallbackDiscount);
 
-    // Net charges = grossTotal + signed rateAdjustments - discounts (+ unposted extension delta if applicable)
+    // Net charges = grossTotal + signed rateAdjustments - discounts (+ unposted extension/overstay deltas)
     const netPayableAmount = round2(
-      Math.max(0, summary.netCharges + unpostedExtensionDelta - extraFallbackDiscount)
+      Math.max(0, summary.netCharges + unpostedExtensionDelta + unpostedLiveOverstayDelta - extraFallbackDiscount)
     );
     const recordedNetPayments = summary.netPaymentsReceived;
     const amountPaid =
@@ -301,11 +556,12 @@ export function computeEmailFinancialBreakdown(
         ? round2(triggerPayment)
         : recordedNetPayments;
 
-    // Exact ledger running balance (with optional unposted extension delta & unposted discount)
+    // Exact ledger running balance (with optional unposted extension/overstay deltas & unposted discount)
     const signedBalance = Number(
       (
         summary.balanceDue +
-        unpostedExtensionDelta -
+        unpostedExtensionDelta +
+        unpostedLiveOverstayDelta -
         extraFallbackDiscount -
         (recordedNetPayments === 0 && triggerPayment !== undefined && triggerPayment > 0
           ? triggerPayment

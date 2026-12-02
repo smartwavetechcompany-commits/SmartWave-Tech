@@ -75,11 +75,12 @@ export function calculateReservationAccount(
           const cat = (e.category || '').toLowerCase();
           const desc = (e.description || '').toLowerCase();
           const isDiscount = cat === 'discount' || desc.includes('discount') || desc.includes('promo');
+          const isReversal = cat === 'reversal' || desc.startsWith('reversal') || desc.includes('reversal:');
 
           totalCredits += e.amount;
 
-          if (isRateAdjustmentEntry(e)) {
-            // Rate adjustment reduces debt via totalCredits, never counted as cash payment or money transfer
+          if (isRateAdjustmentEntry(e) || isReversal) {
+            // Rate adjustment / charge reversal reduces debt via totalCredits, never counted as cash payment or Total Spent
           } else if (cat === 'payment' && !isDiscount) {
             totalPayments += e.amount;
           } else if (isDiscount) {
@@ -168,13 +169,13 @@ export function calculateReservationAccount(
     });
     totalRateAdjustments = ledgerSummary.rateAdjustments;
     rateAdjustmentReductions = ledgerSummary.rateAdjustmentReductions;
-    const nightly = BillingEngine.getNightlyRate(res, hotel, ledgerEntries);
+    const overstayNightly = BillingEngine.getOverstayNightlyRate(res, hotel, ledgerEntries);
     const maxLegitimateGrossRoom = calculateBookedRoomTotal(
       res,
       Math.max(1, duration.bookedNights || res.nights || 1),
       hotel,
       ledgerEntries
-    ) + (Math.max(0, duration.overstayNights || 0) * nightly);
+    ) + (Math.max(0, duration.overstayNights || 0) * overstayNightly);
 
     // Separate debits by category and charge type
     const refundDebits: LedgerEntry[] = [];
@@ -207,6 +208,9 @@ export function calculateReservationAccount(
 
         if (cat === 'refund') {
           refundDebits.push(e);
+        } else if (isRateAdjustmentEntry(e)) {
+          // Room-transfer upgrade debit is excluded from postedRoomSum (prevents suppressing unposted overstay) and ancillarySum;
+          // still counted in ledgerDebitsSum to preserve existing debits/gross accounting.
         } else if (isAncillary) {
           ancillaryDebits.push(e);
         } else if (
@@ -226,11 +230,12 @@ export function calculateReservationAccount(
         const cat = (e.category || '').toLowerCase();
         const desc = (e.description || '').toLowerCase();
         const isDiscount = cat === 'discount' || desc.includes('discount') || desc.includes('promo');
+        const isReversal = cat === 'reversal' || desc.startsWith('reversal') || desc.includes('reversal:');
 
         totalCredits += e.amount;
 
-        if (isRateAdjustmentEntry(e)) {
-          // Rate adjustment (e.g. room transfer to a cheaper room) reduces balance via totalCredits
+        if (isRateAdjustmentEntry(e) || isReversal) {
+          // Rate adjustment / charge reversal reduces balance via totalCredits
           // but is NOT cash/payment and NOT a money transfer.
         } else if (cat === 'payment' && !isDiscount) {
           totalPayments += e.amount;
@@ -297,8 +302,8 @@ export function calculateReservationAccount(
     const overstayNights = Math.max(0, duration.overstayNights || 0);
     const baseRoom = calculateBookedRoomTotal(res, bookedNights, hotel, ledgerEntries);
     const overstayAmount = (res.status === 'checked_in' && res.autoNightDeduction !== false && overstayNights > 0)
-      ? overstayNights * nightly
-      : (overstayNights > 0 ? overstayNights * nightly : 0);
+      ? overstayNights * overstayNightly
+      : (overstayNights > 0 ? overstayNights * overstayNightly : 0);
 
     totalOverstayCharges = overstayAmount;
     totalRoomCharges = baseRoom + overstayAmount;
@@ -335,11 +340,11 @@ export function calculateReservationAccount(
     }
   } else {
     // Fallback: If no ledger entries exist yet, compute from reservation rate breakdown
-    const nightly = BillingEngine.getNightlyRate(res, hotel);
+    const overstayNightly = BillingEngine.getOverstayNightlyRate(res, hotel);
     const bookedNightsFallback = duration.bookedNights > 0 ? duration.bookedNights : (res.nights || 1);
     const baseRoom = calculateBookedRoomTotal(res, bookedNightsFallback, hotel);
     const overstayAmount = (res.autoNightDeduction !== false && duration.overstayNights > 0) 
-      ? nightly * duration.overstayNights 
+      ? overstayNightly * duration.overstayNights 
       : 0;
     totalOverstayCharges = overstayAmount;
     totalRoomCharges = baseRoom + overstayAmount;
@@ -475,6 +480,7 @@ export function calculateCorporateUnpostedStayBreakdown(
   const postedRoomDebits = reconstructed.filter(
     e =>
       e.type === 'debit' &&
+      !isRateAdjustmentEntry(e) &&
       (e.category === 'room' ||
         e.chargeType === 'room_rate' ||
         e.chargeType === 'overstay' ||
@@ -483,9 +489,9 @@ export function calculateCorporateUnpostedStayBreakdown(
   const postedRoomGross = postedRoomDebits.reduce((sum, e) => sum + (e.amount || 0), 0);
   const postedNightsCount = postedRoomDebits.length;
 
-  const nightly = BillingEngine.getNightlyRate(res, hotel, validResEntries);
+  const overstayNightly = BillingEngine.getOverstayNightlyRate(res, hotel, validResEntries);
   const expectedRoomGross =
-    calculateBookedRoomTotal(res, bookedNights, hotel, validResEntries) + overstayNights * nightly;
+    calculateBookedRoomTotal(res, bookedNights, hotel, validResEntries) + overstayNights * overstayNightly;
 
   const unpostedRoomBase = Math.max(0, Number((expectedRoomGross - postedRoomGross).toFixed(2)));
 
@@ -679,8 +685,9 @@ export function calculateGuestAccount(
           credits += e.amount;
           const cat = (e.category || '').toLowerCase();
           const desc = (e.description || '').toLowerCase();
-          if (isRateAdjustmentEntry(e)) {
-            // Rate adjustment reduces debt via credits, never counted as cash payment or transfer
+          const isReversal = cat === 'reversal' || desc.startsWith('reversal') || desc.includes('reversal:');
+          if (isRateAdjustmentEntry(e) || isReversal) {
+            // Rate adjustment / charge reversal reduces debt via credits, never counted as cash payment or transfer
           } else if (cat === 'discount' || desc.includes('discount') || desc.includes('promo')) {
             discounts += e.amount;
           } else if (cat === 'payment') {

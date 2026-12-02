@@ -298,7 +298,7 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
       escapeCsvCell((tx.paymentMethod || 'cash').toUpperCase()),
       escapeCsvCell(tx.roomNumber || 'N/A'),
       escapeCsvCell(tx.referenceCode || ''),
-      escapeCsvCell(tx.type === 'deposit' ? tx.amount : -tx.amount),
+      escapeCsvCell((tx.type === 'deposit' || tx.type === 'refund_credit') ? tx.amount : -tx.amount),
       escapeCsvCell(tx.balanceAfter),
       escapeCsvCell(tx.postedByName || 'Staff'),
     ]);
@@ -812,6 +812,8 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
                   <tbody className="divide-y divide-zinc-800/70">
                     {paginatedTransactions.map((tx) => {
                       const isDeposit = tx.type === 'deposit';
+                      const isRefundCredit = tx.type === 'refund_credit';
+                      const isPositiveCredit = isDeposit || isRefundCredit;
                       const isRefund = tx.type === 'refund';
                       return (
                         <tr key={tx.id} className="hover:bg-zinc-900/40 transition-colors">
@@ -824,12 +826,20 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
                                 'px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-wider',
                                 isDeposit
                                   ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                                  : isRefundCredit
+                                  ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
                                   : isRefund
                                   ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
                                   : 'bg-blue-500/15 text-blue-400 border border-blue-500/30'
                               )}
                             >
-                              {isDeposit ? 'Deposit' : isRefund ? 'Refund' : 'Charged / Applied'}
+                              {isDeposit
+                                ? 'Deposit'
+                                : isRefundCredit
+                                ? 'Refund to Guest Account'
+                                : isRefund
+                                ? 'Refund'
+                                : 'Charged / Applied'}
                             </span>
                           </td>
                           <td className="py-3 px-4 text-zinc-200 max-w-xs">
@@ -848,10 +858,10 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
                           <td
                             className={cn(
                               'py-3 px-4 text-right font-mono font-bold whitespace-nowrap',
-                              isDeposit ? 'text-emerald-400' : isRefund ? 'text-rose-400' : 'text-blue-400'
+                              isPositiveCredit ? 'text-emerald-400' : isRefund ? 'text-rose-400' : 'text-blue-400'
                             )}
                           >
-                            {isDeposit ? '+' : '-'}
+                            {isPositiveCredit ? '+' : '-'}
                             {formatCurrency(tx.amount, currency, exchangeRate)}
                           </td>
                           <td className="py-3 px-4 text-right font-mono font-bold text-zinc-100 whitespace-nowrap">
@@ -1035,12 +1045,12 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
                           {safeFormatDate(tx.timestamp, 'MMM d, yy HH:mm')}
                         </td>
                         <td className="py-2 px-2 uppercase font-bold text-[10px] text-zinc-700">
-                          {tx.type.replace('_', ' ')}
+                          {tx.type === 'refund_credit' ? 'REFUND TO GUEST ACCOUNT' : tx.type.replace('_', ' ')}
                         </td>
                         <td className="py-2 px-2 text-zinc-800">{tx.description}</td>
                         <td className="py-2 px-2 text-zinc-600">{tx.postedByName}</td>
                         <td className="py-2 px-2 text-right font-mono font-bold">
-                          {tx.type === 'deposit' ? '+' : '-'}
+                          {(tx.type === 'deposit' || tx.type === 'refund_credit') ? '+' : '-'}
                           {formatCurrency(tx.amount, currency, exchangeRate)}
                         </td>
                         <td className="py-2 pl-2 text-right font-mono font-bold">

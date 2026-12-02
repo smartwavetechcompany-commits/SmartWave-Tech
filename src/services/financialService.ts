@@ -230,11 +230,12 @@ export function calculateGuestFinancialPosition(
           const cat = (e.category || '').toLowerCase();
           const desc = (e.description || '').toLowerCase();
           const isDiscount = cat === 'discount' || desc.includes('discount') || desc.includes('promo');
+          const isReversal = cat === 'reversal' || desc.startsWith('reversal') || desc.includes('reversal:');
 
           totalCredits += e.amount;
 
-          if (isRateAdjustmentEntry(e)) {
-            // Rate adjustment reduces balance via totalCredits, never counted as cash payment or money transfer
+          if (isRateAdjustmentEntry(e) || isReversal) {
+            // Rate adjustment / charge reversal reduces balance via totalCredits, never counted as cash payment or Total Spent
           } else if (cat === 'payment' && !isDiscount) {
             totalPayments += e.amount;
           } else if (isDiscount) {
@@ -267,11 +268,12 @@ export function calculateGuestFinancialPosition(
         const cat = (e.category || '').toLowerCase();
         const desc = (e.description || '').toLowerCase();
         const isDiscount = cat === 'discount' || desc.includes('discount') || desc.includes('promo');
+        const isReversal = cat === 'reversal' || desc.startsWith('reversal') || desc.includes('reversal:');
 
         totalCredits += e.amount;
 
-        if (isRateAdjustmentEntry(e)) {
-          // Rate adjustment reduces balance via totalCredits, never counted as cash payment or money transfer
+        if (isRateAdjustmentEntry(e) || isReversal) {
+          // Rate adjustment / charge reversal reduces balance via totalCredits, never counted as cash payment or Total Spent
         } else if (cat === 'payment' && !isDiscount) {
           totalPayments += e.amount;
         } else if (isDiscount) {

@@ -2,8 +2,9 @@ import { Reservation, Hotel, LedgerEntry, Tax, Guest } from '../types';
 import { startOfDay, parseISO, differenceInDays, format, addDays } from 'date-fns';
 import { calculateReservationAccount } from './financialUtils';
 import { calculateStayDuration, StayDuration, getGracePeriodInfo } from './dateUtils';
-import { calculateBookedRoomTotal, resolveLegacyOriginalRate } from './rateSnapshot';
+import { calculateBookedRoomTotal, hasReservationRoomTransfer, resolveLegacyOriginalRate, resolveOverstayNightlyRate } from './rateSnapshot';
 import { isPostedPenaltyLedgerEntry } from './policyUtils';
+import { isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 
 /**
  * Safely parses a date string (YYYY-MM-DD) and optional time string (HH:MM)
@@ -88,6 +89,14 @@ export class BillingEngine {
   }
 
   /**
+   * Resolves the overstay nightly rate:
+   * uses the current room's rate after a room transfer, and preserves getNightlyRate otherwise.
+   */
+  static getOverstayNightlyRate(res: Reservation, hotel?: Hotel | null, ledgerEntries?: LedgerEntry[]): number {
+    return resolveOverstayNightlyRate(res, hotel, ledgerEntries);
+  }
+
+  /**
    * Single authoritative stay duration calculation respecting hotel checkout time and grace period.
    */
   static calculateStay(res: Reservation, hotel?: Hotel | null, currentTime?: Date): StayDuration {
@@ -118,7 +127,7 @@ export class BillingEngine {
 
     const currentTime = options?.currentTime || new Date();
     const duration = this.calculateStay(res, hotel, currentTime);
-    const roomRate = this.getNightlyRate(res, hotel);
+    const roomRate = this.getOverstayNightlyRate(res, hotel, options?.ledgerEntries);
 
     return Number((roomRate * duration.overstayNights).toFixed(2));
   }
@@ -213,6 +222,7 @@ export class BillingEngine {
   ): FolioBreakdown {
     const stayDuration = this.calculateStay(res, hotel, currentTime);
     const nightlyRate = this.getNightlyRate(res, hotel, ledgerEntries);
+    const overstayNightlyRate = this.getOverstayNightlyRate(res, hotel, ledgerEntries);
 
     const resLedger = ledgerEntries ? ledgerEntries.filter(e => e.reservationId === res.id) : undefined;
 
@@ -285,9 +295,14 @@ export class BillingEngine {
 
     if (resLedger && resLedger.length > 0) {
       // 1. Authoritative calculation from actual ledger entries
-      const roomDebits = resLedger.filter(e => e.type === 'debit' && (e.category === 'room' || e.chargeType === 'room_rate' || e.chargeType === 'overstay'));
+      // Exclude room-transfer rate adjustments from postedRoomChargesSum so intermediate upgrade debits never suppress unposted stay/overstay charges
+      const roomDebits = resLedger.filter(
+        e => e.type === 'debit' && !isRateAdjustmentEntry(e) && (e.category === 'room' || e.chargeType === 'room_rate' || e.chargeType === 'overstay')
+      );
       const taxDebits = resLedger.filter(e => e.type === 'debit' && e.category === 'tax');
-      ancillaryCharges = resLedger.filter(e => e.type === 'debit' && e.category !== 'room' && e.category !== 'tax' && e.category !== 'refund' && e.chargeType !== 'room_rate' && e.chargeType !== 'overstay');
+      ancillaryCharges = resLedger.filter(
+        e => e.type === 'debit' && !isRateAdjustmentEntry(e) && e.category !== 'room' && e.category !== 'tax' && e.category !== 'refund' && e.chargeType !== 'room_rate' && e.chargeType !== 'overstay'
+      );
       const refundDebits = resLedger.filter(e => e.type === 'debit' && e.category === 'refund');
       const creditEntries = resLedger.filter(e => e.type === 'credit');
 
@@ -305,12 +320,12 @@ export class BillingEngine {
       let unpostedStayCharges = 0;
       let calculatedOverstayGross = 0;
       if (res.status === 'checked_in' && res.autoNightDeduction !== false) {
-        const totalRoomStayRequired = bookedRoomTotal + (stayDuration.overstayNights * nightlyRate);
+        const totalRoomStayRequired = bookedRoomTotal + (stayDuration.overstayNights * overstayNightlyRate);
         if (totalRoomStayRequired > postedRoomChargesSum) {
           unpostedStayCharges = totalRoomStayRequired - postedRoomChargesSum;
           totalCharges += unpostedStayCharges;
         }
-        calculatedOverstayGross = stayDuration.overstayNights * nightlyRate;
+        calculatedOverstayGross = stayDuration.overstayNights * overstayNightlyRate;
       } else {
         const postedOverstayDebits = roomDebits.filter(e => e.chargeType === 'overstay' || (e.description && e.description.toLowerCase().includes('overstay')));
         calculatedOverstayGross = postedOverstayDebits.reduce((sum, e) => sum + e.amount, 0);
@@ -329,7 +344,9 @@ export class BillingEngine {
         const incRate = activeTaxes.filter(t => t.isInclusive).reduce((sum, t) => sum + t.percentage, 0);
         inclusiveTaxTotal = totalRoomStay - (totalRoomStay / (1 + incRate / 100));
         const totalPreTaxStay = totalRoomStay - inclusiveTaxTotal;
-        baseRoomGross = (stayDuration.bookedNights / Math.max(1, stayDuration.totalNights)) * totalPreTaxStay;
+        baseRoomGross = totalRoomStay > 0
+          ? (bookedRoomTotal / totalRoomStay) * totalPreTaxStay
+          : (stayDuration.bookedNights / Math.max(1, stayDuration.totalNights)) * totalPreTaxStay;
         exclusiveTaxTotal = postedTaxChargesSum;
       } else {
         baseRoomGross = bookedRoomTotal;
@@ -357,7 +374,7 @@ export class BillingEngine {
       totalTaxAmount = inclusiveTaxTotal + exclusiveTaxTotal;
     } else {
       // 2. Unposted fallback: compute from stay duration and rate snapshot
-      const totalRoomStay = bookedRoomTotal + (stayDuration.overstayNights * nightlyRate);
+      const totalRoomStay = bookedRoomTotal + (stayDuration.overstayNights * overstayNightlyRate);
       let calculatedTaxTotal = 0;
       let calcIncTotal = 0;
       let calcExclTotal = 0;
@@ -391,7 +408,7 @@ export class BillingEngine {
       totalRefunds = 0;
     }
 
-    const overstayGross = Number(((stayDuration.overstayNights > 0 && res.autoNightDeduction !== false) ? (nightlyRate * stayDuration.overstayNights) : 0).toFixed(2));
+    const overstayGross = Number(((stayDuration.overstayNights > 0 && res.autoNightDeduction !== false) ? (overstayNightlyRate * stayDuration.overstayNights) : 0).toFixed(2));
     baseRoomGross = Number(baseRoomGross.toFixed(2));
     ancillaryTotal = Number(ancillaryTotal.toFixed(2));
     totalGrossRate = Number((baseRoomGross + overstayGross + ancillaryTotal).toFixed(2));
@@ -417,7 +434,7 @@ export class BillingEngine {
       accountStatus = 'SETTLED';
     }
 
-    const overstayCharge = Number((nightlyRate * stayDuration.overstayNights).toFixed(2));
+    const overstayCharge = Number((overstayNightlyRate * stayDuration.overstayNights).toFixed(2));
     const isOverstaying = res.status === 'checked_in' && stayDuration.overstayNights > 0;
 
     return {
@@ -734,12 +751,15 @@ export function calculateBilling(
   ledgerEntries?: LedgerEntry[]
 ): BillingState {
   const account = calculateReservationAccount(res, hotel, ledgerEntries);
-  const nightlyRate = res.rateSnapshot?.originalNightlyRate || res.originalNightlyRate || res.nightlyRate || (account.totalNights > 0 ? account.totalRoomCharges / account.totalNights : 0);
-  const duration = calculateStayDuration(res.checkIn, res.checkOut);
+  const isTransferred = hasReservationRoomTransfer(res, hotel, ledgerEntries);
+  const overstayRate = BillingEngine.getOverstayNightlyRate(res, hotel, ledgerEntries);
+  const fallbackRate = res.rateSnapshot?.originalNightlyRate || res.originalNightlyRate || res.nightlyRate || (account.totalNights > 0 ? account.totalRoomCharges / account.totalNights : 0);
+  const nightlyRate = isTransferred && overstayRate > 0 ? overstayRate : fallbackRate;
+  const duration = calculateStayDuration(res.checkIn, res.checkOut, res.overstayNights, res.status, { hotel, res });
   const originalNights = duration.bookedNights > 0 ? duration.bookedNights : (res.nights || 1);
   return {
     nightsCount: account.totalNights,
-    extraNights: 0,
+    extraNights: account.overstayNights,
     nightlyRate,
     originalNights,
     overstayCharge: account.totalOverstayCharges,

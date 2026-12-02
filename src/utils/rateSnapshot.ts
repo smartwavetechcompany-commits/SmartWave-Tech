@@ -336,6 +336,143 @@ export function resolveLegacyOriginalRate(
   return 0;
 }
 
+function isTransferLedgerRecord(entry: Record<string, any> | null | undefined, reservationId?: string): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.voided === true || String(entry.status || '').toLowerCase() === 'voided') return false;
+  if (reservationId && entry.reservationId && entry.reservationId !== reservationId) return false;
+
+  const cat = String(entry.category || '').toLowerCase().trim();
+  const desc = String(entry.description || '').toLowerCase();
+  if (
+    desc.startsWith('reversal') ||
+    desc.includes('reversal:') ||
+    desc.includes('discount') ||
+    desc.includes('promo') ||
+    cat === 'reversal' ||
+    cat === 'payment' ||
+    cat === 'discount' ||
+    cat === 'refund'
+  ) {
+    return false;
+  }
+
+  const isRoomTransferText =
+    desc.includes('room transfer') ||
+    desc.includes('transferred from room') ||
+    (/\bfrom\s+(?:room\s+)?[a-z0-9-]+\s+to\s+(?:room\s+)?[a-z0-9-]+\b/i.test(desc) &&
+      (cat === 'room' || cat === 'rate_adjustment' || cat === 'adjustment'));
+
+  if (!isRoomTransferText) return false;
+  return cat === 'room' || cat === 'rate_adjustment' || cat === 'adjustment' || desc.includes('room transfer');
+}
+
+/**
+ * Detects whether a reservation has an actual room transfer in its ledger or activity logs.
+ * Purely read-only; never inspects booked room price differences without an actual transfer record.
+ */
+export function hasReservationRoomTransfer(
+  res: Reservation,
+  hotel?: Hotel | null,
+  ledgerEntries?: LedgerEntry[],
+  activityLogs?: Array<Record<string, any>>
+): boolean {
+  if (!res) return false;
+  if (Array.isArray(ledgerEntries) && ledgerEntries.some(e => isTransferLedgerRecord(e as any, res.id))) {
+    return true;
+  }
+  const logs = activityLogs || ((hotel as any)?.activityLogs as Array<Record<string, any>> | undefined);
+  if (Array.isArray(logs)) {
+    return logs.some(log => {
+      if (!log) return false;
+      if (log.reservationId && res.id && log.reservationId !== res.id) return false;
+      const act = String(log.action || '').toUpperCase();
+      return act === 'ROOM_CHANGED' || act === 'ROOM_TRANSFER';
+    });
+  }
+  return false;
+}
+
+/**
+ * Resolves the nightly rate to use ONLY for overstay / automated extra-night calculations.
+ *
+ * - For non-transferred stays (and manual/custom/negotiated/promo overrides without transfer):
+ *   returns `resolveLegacyOriginalRate(...)` unchanged (100% preservation).
+ * - For transferred stays (`hasReservationRoomTransfer === true`):
+ *   resolves the current room's nightly rate matching `transferRoom()` precedence:
+ *   active corporate contract rate (if `res.corporateId`) -> `roomType.basePrice` -> `room.price`,
+ *   falling back safely to `resolveLegacyOriginalRate` if catalog data is unavailable.
+ */
+export function resolveOverstayNightlyRate(
+  res: Reservation,
+  hotel?: Hotel | null,
+  ledgerEntries?: LedgerEntry[],
+  options?: {
+    rooms?: Room[];
+    roomTypes?: RoomType[];
+    corporateRates?: CorporateRate[];
+    activityLogs?: Array<Record<string, any>>;
+    hasRoomTransfer?: boolean;
+  }
+): number {
+  const isTransferred =
+    options?.hasRoomTransfer === true ||
+    hasReservationRoomTransfer(res, hotel, ledgerEntries, options?.activityLogs);
+
+  if (!isTransferred) {
+    return resolveLegacyOriginalRate(res, hotel, ledgerEntries);
+  }
+
+  const rooms: Room[] = options?.rooms || ((hotel as any)?.rooms as Room[] | undefined) || [];
+  const roomTypes: RoomType[] = options?.roomTypes || ((hotel as any)?.roomTypes as RoomType[] | undefined) || [];
+  const corporateRates: CorporateRate[] =
+    options?.corporateRates ||
+    ((hotel as any)?.corporateRates as CorporateRate[] | undefined) ||
+    ((hotel as any)?.activeCorporateRates as CorporateRate[] | undefined) ||
+    [];
+
+  const normalizedRoomNum = String(res.roomNumber || '').trim().toLowerCase();
+  const currentRoom =
+    (res.roomId ? rooms.find(r => r.id === res.roomId) : undefined) ||
+    (normalizedRoomNum
+      ? rooms.find(r => String(r.roomNumber || '').trim().toLowerCase() === normalizedRoomNum)
+      : undefined);
+
+  const normalizedRoomType = String(currentRoom?.type || '').trim().toLowerCase();
+  const currentRoomType =
+    (currentRoom?.roomTypeId ? roomTypes.find(rt => rt.id === currentRoom.roomTypeId) : undefined) ||
+    (normalizedRoomType
+      ? roomTypes.find(rt => String(rt.name || '').trim().toLowerCase() === normalizedRoomType)
+      : undefined);
+
+  // Match transferRoom() corporate negotiated rate resolution when applicable
+  if (res.corporateId && corporateRates.length > 0 && (currentRoom || currentRoomType)) {
+    const activeCorpRate = corporateRates.find(r => {
+      if (r.status && String(r.status).toLowerCase() !== 'active') return false;
+      if (r.corporateId && r.corporateId !== res.corporateId) return false;
+      const matchesById =
+        Boolean(currentRoomType?.id && r.roomTypeId === currentRoomType.id) ||
+        Boolean(currentRoom?.roomTypeId && r.roomTypeId === currentRoom.roomTypeId);
+      const matchesByName =
+        Boolean(currentRoomType?.name && r.roomType && String(r.roomType).trim().toLowerCase() === String(currentRoomType.name).trim().toLowerCase()) ||
+        Boolean(normalizedRoomType && r.roomType && String(r.roomType).trim().toLowerCase() === normalizedRoomType);
+      return matchesById || matchesByName;
+    });
+    if (activeCorpRate && Number(activeCorpRate.rate) > 0) {
+      return Number(Number(activeCorpRate.rate).toFixed(2));
+    }
+  }
+
+  // Match transferRoom() standard rate resolution: newRoomType.basePrice first, then room.price
+  if (currentRoomType?.basePrice !== undefined && Number(currentRoomType.basePrice) > 0) {
+    return Number(Number(currentRoomType.basePrice).toFixed(2));
+  }
+  if (currentRoom?.price !== undefined && Number(currentRoom.price) > 0) {
+    return Number(Number(currentRoom.price).toFixed(2));
+  }
+
+  return resolveLegacyOriginalRate(res, hotel, ledgerEntries);
+}
+
 /**
  * Returns an existing snapshot unchanged, or synthesizes a legacy-safe snapshot from the
  * reservation's already agreed rate so original nights are permanently frozen.

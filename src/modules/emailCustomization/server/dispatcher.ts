@@ -554,9 +554,33 @@ export async function sendHotelEmail(
         : fsQueryReservationLedger(hotelId, reservationId, bearer).catch(() => []),
     ]);
 
+    // Enrich hotel catalog read-only when checked_in overstay after room transfer may apply
+    let enrichedHotelDoc: Record<string, any> = hotelDoc || { id: hotelId, name: "Hotel Property" };
+    if (
+      reservationDoc?.status === "checked_in" &&
+      reservationDoc?.autoNightDeduction !== false &&
+      !Array.isArray(enrichedHotelDoc.rooms)
+    ) {
+      const [roomsList, roomTypesList, corpRatesList] = await Promise.all([
+        fsListCollection(`hotels/${hotelId}/rooms`, bearer, 300).catch(() => []),
+        fsListCollection(`hotels/${hotelId}/room_types`, bearer, 200).catch(() => []),
+        reservationDoc.corporateId
+          ? fsListCollection(`hotels/${hotelId}/corporate_rates`, bearer, 200).catch(() => [])
+          : Promise.resolve([]),
+      ]);
+      if (roomsList.length > 0 || roomTypesList.length > 0 || corpRatesList.length > 0) {
+        enrichedHotelDoc = {
+          ...enrichedHotelDoc,
+          rooms: roomsList,
+          roomTypes: roomTypesList,
+          corporateRates: corpRatesList,
+        };
+      }
+    }
+
     const renderCtx = buildRenderContextFromRecords({
       hotelId,
-      hotel: hotelDoc || { id: hotelId, name: "Hotel Property" },
+      hotel: enrichedHotelDoc,
       reservation: { ...reservationDoc, id: reservationId },
       guest: guestDoc,
       room: roomDoc,

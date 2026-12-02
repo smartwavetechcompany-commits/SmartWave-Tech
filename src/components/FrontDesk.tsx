@@ -195,6 +195,11 @@ export function FrontDesk() {
     checkAndRunAudit();
   }, [hotel?.id, hotel?.lastAuditDate, profile?.uid]);
 
+  const hotelWithCatalog = useMemo(
+    () => (hotel ? ({ ...hotel, rooms, roomTypes, corporateRates: activeCorporateRates } as any) : null),
+    [hotel, rooms, roomTypes, activeCorporateRates]
+  );
+
   const [showReceipt, setShowReceipt] = useState<{ res: Reservation; type: 'restaurant' | 'comprehensive' } | null>(null);
   const [showTransferModal, setShowTransferModal] = useState<Reservation | null>(null);
   const [showChargeModal, setShowChargeModal] = useState<Reservation | null>(null);
@@ -576,8 +581,8 @@ export function FrontDesk() {
         // Apply payment status filter to history items as well
         if (paymentStatusFilter !== 'all') {
           const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-          const bal = getReservationLiveBalance(res, hotel, resLedger);
-          const acc = calculateReservationAccount(res, hotel, resLedger);
+          const bal = getReservationLiveBalance(res, hotelWithCatalog, resLedger);
+          const acc = calculateReservationAccount(res, hotelWithCatalog, resLedger);
           const isPaid = Math.abs(bal) <= 0.01;
           const isPartial = bal > 0.01 && acc.totalPayments > 0;
           const isUnpaid = bal > 0.01 && acc.totalPayments <= 0;
@@ -613,8 +618,8 @@ export function FrontDesk() {
 
       if (paymentStatusFilter !== 'all') {
         const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-        const bal = getReservationLiveBalance(res, hotel, resLedger);
-        const acc = calculateReservationAccount(res, hotel, resLedger);
+        const bal = getReservationLiveBalance(res, hotelWithCatalog, resLedger);
+        const acc = calculateReservationAccount(res, hotelWithCatalog, resLedger);
         const isPaid = Math.abs(bal) <= 0.01;
         const isPartial = bal > 0.01 && acc.totalPayments > 0;
         const isUnpaid = bal > 0.01 && acc.totalPayments <= 0;
@@ -673,7 +678,7 @@ export function FrontDesk() {
         if (res.status === 'checked_out') {
           const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
           const liveBal = resLedger.length > 0
-            ? getReservationLiveBalance(res, hotel, resLedger)
+            ? getReservationLiveBalance(res, hotelWithCatalog, resLedger)
             : (res.ledgerBalance ?? 0);
           if (liveBal <= 0.01) return false;
         }
@@ -2343,7 +2348,7 @@ export function FrontDesk() {
           const freshLedger: LedgerEntry[] = freshLedgerSnap
             ? freshLedgerSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) } as LedgerEntry))
             : resLedger;
-          const authoritativeAccount = calculateReservationAccount(freshRes, hotel, freshLedger);
+          const authoritativeAccount = calculateReservationAccount(freshRes, hotelWithCatalog, freshLedger);
           const authoritativeTotal = Number(
             Math.max(authoritativeAccount.totalCharges, newTotalAmount).toFixed(2)
           );
@@ -2887,7 +2892,7 @@ export function FrontDesk() {
           const freshResSnap = await getDoc(resRef);
           const freshData = freshResSnap.data() || res;
           const freshLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-          const currentBal = getReservationLiveBalance({ ...res, ...freshData }, hotel, freshLedger);
+          const currentBal = getReservationLiveBalance({ ...res, ...freshData }, hotelWithCatalog, freshLedger);
           await setDoc(checkInHistoryRef, {
             ...res,
             ...freshData,
@@ -3849,8 +3854,8 @@ export function FrontDesk() {
 
   const getCheckoutPreviewData = (res: Reservation) => {
     const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-    const billing = calculateBilling(res, hotel, resLedger);
-    const { checkOutDateTime, originalNights } = BillingService.calculateStayWindow(res, hotel);
+    const billing = calculateBilling(res, hotelWithCatalog, resLedger);
+    const { checkOutDateTime, originalNights } = BillingService.calculateStayWindow(res, hotelWithCatalog);
     const nightlyRate = res.nightlyRate || (originalNights > 0 ? (res.totalAmount / originalNights) : 0) || 0;
     
     const policy = hotel?.overstayPolicy || 'grace';
@@ -4075,7 +4080,7 @@ export function FrontDesk() {
 
         {reservations.filter(r => {
           if (r.status !== 'checked_in') return false;
-          const bal = getReservationLiveBalance(r, hotel, ledgerEntries.filter(e => e.reservationId === r.id));
+          const bal = getReservationLiveBalance(r, hotelWithCatalog, ledgerEntries.filter(e => e.reservationId === r.id));
           return bal > 0.01;
         }).length > 0 && (
           <div className="bg-amber-500/10 border border-amber-500/20 p-4 rounded-xl flex items-center gap-4">
@@ -4087,7 +4092,7 @@ export function FrontDesk() {
               <div className="text-lg font-bold text-zinc-50">
                 {reservations.filter(r => {
                   if (r.status !== 'checked_in') return false;
-                  const bal = getReservationLiveBalance(r, hotel, ledgerEntries.filter(e => e.reservationId === r.id));
+                  const bal = getReservationLiveBalance(r, hotelWithCatalog, ledgerEntries.filter(e => e.reservationId === r.id));
                   return bal > 0.01;
                 }).length} Guests Owing
               </div>
@@ -5905,8 +5910,8 @@ export function FrontDesk() {
               ) : (
                 paginatedReservations.map(res => {
                   const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-                  const billing = calculateBilling(res, hotel, resLedger);
-                  const bal = getReservationLiveBalance(res, hotel, resLedger);
+                  const billing = calculateBilling(res, hotelWithCatalog, resLedger);
+                  const bal = getReservationLiveBalance(res, hotelWithCatalog, resLedger);
                   return (
                     <tr key={res.id} className={cn(
                   "hover:bg-zinc-800/50 transition-colors",
@@ -6084,6 +6089,8 @@ export function FrontDesk() {
                   checkOut={res.checkOut} 
                   overstayNights={res.overstayNights}
                   status={res.status}
+                  hotel={hotel}
+                  res={res}
                   className="text-[10px] font-black uppercase text-zinc-500 bg-zinc-950 px-1 inline-block rounded border border-zinc-800/50 italic tracking-tighter"
                 />
               </div>
@@ -6186,7 +6193,7 @@ export function FrontDesk() {
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span>Rate: {formatCurrency(billing.nightlyRate, currency, exchangeRate)} / night</span>
                           <span className="text-zinc-600">•</span>
-                          <span>Base ({billing.originalNights} {billing.originalNights === 1 ? 'night' : 'nights'}): {formatCurrency(calculateBookedRoomTotal(res, billing.originalNights, hotel, resLedger), currency, exchangeRate)}</span>
+                          <span>Base ({billing.originalNights} {billing.originalNights === 1 ? 'night' : 'nights'}): {formatCurrency(calculateBookedRoomTotal(res, billing.originalNights, hotelWithCatalog, resLedger), currency, exchangeRate)}</span>
                         </div>
                         {billing.extraNights > 0 && (
                           <div className="text-red-400 font-semibold flex items-center gap-1 flex-wrap">
@@ -6932,7 +6939,7 @@ export function FrontDesk() {
             </div>
             <div className="bg-white rounded-2xl overflow-hidden print:rounded-none print:shadow-none print:border-0 print:overflow-visible print:w-full">
               <ReceiptGenerator 
-                hotel={hotel} 
+                hotel={hotelWithCatalog || hotel} 
                 reservation={reservations.find(r => r.id === showReceipt.res.id) || showReceipt.res} 
                 type={showReceipt.type} 
                 ledgerEntries={[]} // Ledger entries are now fetched from collection, this path is legacy
@@ -7336,7 +7343,7 @@ export function FrontDesk() {
 
       {checkoutPreviewRes && (() => {
         const preview = getCheckoutPreviewData(checkoutPreviewRes);
-        const bal = getReservationLiveBalance(checkoutPreviewRes, hotel, ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id));
+        const bal = getReservationLiveBalance(checkoutPreviewRes, hotelWithCatalog, ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id));
         
         return (
           <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-[60]">
@@ -7374,6 +7381,8 @@ export function FrontDesk() {
                       checkOut={checkoutPreviewRes.checkOut} 
                       overstayNights={checkoutPreviewRes.overstayNights}
                       status={checkoutPreviewRes.status}
+                      hotel={hotel}
+                      res={checkoutPreviewRes}
                       mode="full"
                     />
                   </div>
@@ -7389,7 +7398,7 @@ export function FrontDesk() {
                       <p className="text-xs font-bold text-zinc-50">Standard Room Rate</p>
                       <p className="text-[10px] text-zinc-500">{preview.originalNights} night{preview.originalNights > 1 ? 's' : ''} at {formatCurrency(preview.nightlyRate, currency, exchangeRate)}/night{checkoutPreviewRes.rateSnapshot?.extensions?.length ? ' (incl. extension snapshot)' : ''}</p>
                     </div>
-                    <p className="text-sm font-bold text-zinc-50">{formatCurrency(calculateBookedRoomTotal(checkoutPreviewRes, preview.originalNights, hotel, ledgerEntries), currency, exchangeRate)}</p>
+                    <p className="text-sm font-bold text-zinc-50">{formatCurrency(calculateBookedRoomTotal(checkoutPreviewRes, preview.originalNights, hotelWithCatalog, ledgerEntries), currency, exchangeRate)}</p>
                   </div>
 
                   {/* F&B Room Charges */}
@@ -7660,8 +7669,8 @@ export function FrontDesk() {
               {/* Financial & Balances Summary */}
               {(() => {
                 const resLedger = ledgerEntries.filter(e => e.reservationId === showAuditModal.id);
-                const billing = calculateBilling(showAuditModal, hotel, resLedger);
-                const bal = getReservationLiveBalance(showAuditModal, hotel, resLedger);
+                const billing = calculateBilling(showAuditModal, hotelWithCatalog, resLedger);
+                const bal = getReservationLiveBalance(showAuditModal, hotelWithCatalog, resLedger);
                 return (
                   <div className="bg-zinc-950 p-4 rounded-xl border border-zinc-800">
                     <div className="text-xs uppercase font-bold text-zinc-500 tracking-wider mb-3">

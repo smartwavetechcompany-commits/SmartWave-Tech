@@ -385,6 +385,8 @@ export function StayDurationDisplay({
   overstayNights,
   status,
   currentDate,
+  hotel,
+  res,
   className = "text-[10px] font-black text-amber-500 mt-0.5",
   showDetailed = false,
   mode = 'compact'
@@ -394,11 +396,19 @@ export function StayDurationDisplay({
   overstayNights?: number;
   status?: string;
   currentDate?: Date;
+  hotel?: any;
+  res?: any;
   className?: string;
   showDetailed?: boolean;
   mode?: 'compact' | 'detailed' | 'full';
 }) {
-  const duration = calculateStayDuration(checkIn, checkOut, overstayNights, status, currentDate);
+  const duration = calculateStayDuration(
+    checkIn,
+    checkOut,
+    overstayNights,
+    status,
+    { hotel, res, currentTime: currentDate || new Date() }
+  );
   const isNoShowOrCancelled = status === 'no_show' || status === 'cancelled';
   const displayedOverstayNights = isNoShowOrCancelled ? 0 : duration.overstayNights;
   const displayedActualNights = isNoShowOrCancelled ? 0 : duration.actualStayedNights;

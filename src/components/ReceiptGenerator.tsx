@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Reservation, Hotel, LedgerEntry, CorporateAccount, Tax } from '../types';
 import { formatCurrency, cn } from '../utils';
 import { format, addDays, parseISO, startOfDay, isAfter } from 'date-fns';
@@ -6,7 +6,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { Printer, Receipt, Calendar, User, Building2, MapPin, Phone, Mail } from 'lucide-react';
 import { BillingEngine, calculateBilling, getReservationLiveBalance } from '../utils/billingEngine';
 import { calculateReservationAccount, cleanLedgerDescription, calculateCorporateUnpostedStayBreakdown } from '../utils/financialUtils';
-import { parseTimestampToDate, safeFormatDate } from '../utils/dateUtils';
+import { calculateStayDuration, parseTimestampToDate, safeFormatDate } from '../utils/dateUtils';
 import { calculateBookedRoomTotal, getNightlyRateForStayIndex } from '../utils/rateSnapshot';
 import { isPostedPenaltyLedgerEntry } from '../utils/policyUtils';
 import { collection, doc, query, where, onSnapshot, limit } from 'firebase/firestore';
@@ -341,6 +341,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
   const [transferActivityLogs, setTransferActivityLogs] = useState<RoomTransferActivityLogItem[]>([]);
   const [catalogRooms, setCatalogRooms] = useState<RoomCatalogItem[]>([]);
   const [catalogRoomTypes, setCatalogRoomTypes] = useState<RoomTypeCatalogItem[]>([]);
+  const [catalogCorporateRates, setCatalogCorporateRates] = useState<any[]>([]);
 
   useEffect(() => {
     setTransferActivityLogs([]);
@@ -374,10 +375,17 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
     Boolean(reservation?.id) &&
     (activeLedger.some(isRoomTransferLedgerEntry) || transferActivityLogs.length > 0);
 
+  const shouldLoadCatalog =
+    type !== 'restaurant' &&
+    type !== 'corporate' &&
+    Boolean(hotel?.id) &&
+    (hasRoomTransferSignal || (reservation?.status === 'checked_in' && reservation?.autoNightDeduction !== false));
+
   useEffect(() => {
-    if (!hasRoomTransferSignal || !hotel?.id) {
+    if (!shouldLoadCatalog || !hotel?.id) {
       setCatalogRooms([]);
       setCatalogRoomTypes([]);
+      setCatalogCorporateRates([]);
       return;
     }
     const unsubRooms = onSnapshot(
@@ -398,11 +406,36 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
       },
       () => {}
     );
+    const unsubCorpRates = reservation?.corporateId
+      ? onSnapshot(
+          collection(db, 'hotels', hotel.id, 'corporate_rates'),
+          (snap) => {
+            const items: any[] = [];
+            snap.forEach((d) => {
+              const data = d.data() as any;
+              if (!data.status || data.status === 'active') items.push({ id: d.id, ...data });
+            });
+            setCatalogCorporateRates(items);
+          },
+          () => {}
+        )
+      : () => {};
     return () => {
       unsubRooms();
       unsubTypes();
+      unsubCorpRates();
     };
-  }, [hasRoomTransferSignal, hotel?.id]);
+  }, [shouldLoadCatalog, hotel?.id, reservation?.corporateId]);
+
+  const hotelWithCatalog = useMemo(() => {
+    if (!hotel) return hotel;
+    return {
+      ...hotel,
+      rooms: catalogRooms.length > 0 ? catalogRooms : (hotel as any).rooms,
+      roomTypes: catalogRoomTypes.length > 0 ? catalogRoomTypes : (hotel as any).roomTypes,
+      corporateRates: catalogCorporateRates.length > 0 ? catalogCorporateRates : (hotel as any).corporateRates,
+    } as Hotel;
+  }, [hotel, catalogRooms, catalogRoomTypes, catalogCorporateRates]);
 
   const activeCorpReservations = type === 'corporate'
     ? (corporateReservations || fetchedCorpReservations).filter(r => r.status === 'checked_in' && r.autoNightDeduction !== false)
@@ -422,7 +455,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
   // Recover any missing [Inclusive] tax entries for posted pre-tax room/overstay debits
   const reconciledEntries = type === 'restaurant'
     ? filteredEntries
-    : reconcileMissingRoomInclusiveTaxes(filteredEntries, hotel, reservation, activeCorpReservations);
+    : reconcileMissingRoomInclusiveTaxes(filteredEntries, hotelWithCatalog, reservation, activeCorpReservations);
 
   // Merge hidden taxes into their parent entries based on active settings
   const processedEntries = processLedgerTaxes(reconciledEntries, hotel.taxes || [], 'showOnReceipt');
@@ -506,7 +539,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
     );
     const stayRecon = computeReceiptUnpostedRoomBase({
       reservation,
-      hotel,
+      hotel: hotelWithCatalog,
       reconciledEntries,
       roomDebits,
       reconstructedRoomDebits,
@@ -518,11 +551,50 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
       activeCorpReservations
         .reduce((sum, corpRes) => {
           const corpResEntries = filteredEntries.filter(e => e.reservationId === corpRes.id);
-          return sum + calculateCorporateUnpostedStayBreakdown(corpRes, hotel, corpResEntries).unpostedRoomBase;
+          return sum + calculateCorporateUnpostedStayBreakdown(corpRes, hotelWithCatalog, corpResEntries).unpostedRoomBase;
         }, 0)
         .toFixed(2)
     );
   }
+
+  // Read-only live overstay presentation when ledger entries exist (useLedgerAsSingleSource)
+  // so unposted checked-in overstay nights past grace period appear on the official receipt
+  // at the current room rate (if transferred) without ever double-counting posted overstay debits.
+  const postedOverstayDebits = debits.filter(
+    e =>
+      !isRateAdjustmentEntry(e) &&
+      (e.chargeType === 'overstay' || getSafeStr(e.description).toLowerCase().includes('overstay'))
+  );
+  const postedOverstayCount = postedOverstayDebits.length;
+  const shouldIncludeUnpostedLiveOverstay = Boolean(
+    useLedgerAsSingleSource &&
+    reservation &&
+    !isNoShowOrCancelledRes &&
+    reservation.status === 'checked_in' &&
+    reservation.autoNightDeduction !== false &&
+    folioType !== 'company'
+  );
+  const liveStayDuration = reservation
+    ? calculateStayDuration(
+        reservation.checkIn,
+        reservation.checkOut,
+        reservation.overstayNights,
+        reservation.status,
+        { hotel: hotelWithCatalog, res: reservation }
+      )
+    : null;
+  const unpostedOverstayNights =
+    shouldIncludeUnpostedLiveOverstay && liveStayDuration
+      ? Math.max(0, liveStayDuration.overstayNights - postedOverstayCount)
+      : 0;
+  const overstayNightlyRate =
+    unpostedOverstayNights > 0 && reservation
+      ? BillingEngine.getOverstayNightlyRate(reservation, hotelWithCatalog, reconciledEntries)
+      : 0;
+  const unpostedLiveOverstayAmount =
+    unpostedOverstayNights > 0 && overstayNightlyRate > 0
+      ? Number((unpostedOverstayNights * overstayNightlyRate).toFixed(2))
+      : 0;
 
   // Subtotal represents gross charges of stay/service items BEFORE rate adjustments & exclusive taxes.
   const totalExclusiveTaxDebits = processedEntries
@@ -530,7 +602,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
     .reduce((acc, e) => acc + e.amount, 0);
 
   const subtotal = useLedgerAsSingleSource
-    ? Math.max(0, Number((folioSummary.grossTotal - folioSummary.exclusiveTaxes).toFixed(2)))
+    ? Math.max(0, Number((folioSummary.grossTotal - folioSummary.exclusiveTaxes + unpostedLiveOverstayAmount).toFixed(2)))
     : Math.max(0, (totalChargeDebits - folioSummary.rateAdjustmentIncreases - totalExclusiveTaxDebits) + unpostedRoomBase);
   
   // Calculate Taxes
@@ -549,6 +621,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
 
   let taxTotal = 0;
   let exclusiveTaxTotal = 0;
+  let unpostedOverstayExclusiveTax = 0;
   const taxBreakdown = activeTaxes.map(tax => {
     let amount = 0;
 
@@ -563,11 +636,20 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
         .filter(e => e.category === 'tax' && e.type === 'debit' && e.description.toLowerCase().includes(tax.name.toLowerCase()))
         .reduce((acc, e) => acc + e.amount, 0);
 
-      // Include projected exclusive room tax on unposted stay/extension nights for both guest and corporate receipts
-      if ((type === 'corporate' || type === 'comprehensive') && unpostedRoomBase > 0 && !tax.isInclusive) {
+      // Include projected exclusive room tax on unposted stay/extension/overstay nights for both guest and corporate receipts
+      const unpostedRoomTaxBase = unpostedRoomBase + unpostedLiveOverstayAmount;
+      if ((type === 'corporate' || type === 'comprehensive') && unpostedRoomTaxBase > 0 && !tax.isInclusive) {
         if (isRoomApplicableTax(tax)) {
-          amount += Number((unpostedRoomBase * (tax.percentage / 100)).toFixed(2));
+          const addedExcl = Number((unpostedRoomTaxBase * (tax.percentage / 100)).toFixed(2));
+          amount += addedExcl;
+          if (unpostedLiveOverstayAmount > 0) {
+            unpostedOverstayExclusiveTax += Number((unpostedLiveOverstayAmount * (tax.percentage / 100)).toFixed(2));
+          }
         }
+      }
+
+      if (amount > 0 && tax.isInclusive && unpostedLiveOverstayAmount > 0 && isRoomApplicableTax(tax)) {
+        amount += Number((unpostedLiveOverstayAmount - (unpostedLiveOverstayAmount / (1 + (tax.percentage / 100)))).toFixed(2));
       }
       
       // If amount is 0 in ledger, it might be an inclusive tax that was only added to description
@@ -593,7 +675,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
         })
       ) {
         const baseTaxAmount = storedTax.amount;
-        const overstayCharge = reservation ? calculateReservationAccount(reservation, hotel, filteredEntries).totalOverstayCharges : 0;
+        const overstayCharge = reservation ? calculateReservationAccount(reservation, hotelWithCatalog, filteredEntries).totalOverstayCharges : 0;
         const overstayTaxAmount = tax.isInclusive
           ? overstayCharge - (overstayCharge / (1 + (tax.percentage / 100)))
           : overstayCharge * (tax.percentage / 100);
@@ -607,6 +689,9 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
       taxTotal += amount;
       if (!tax.isInclusive) {
         exclusiveTaxTotal += amount;
+        if (unpostedLiveOverstayAmount > 0 && isRoomApplicableTax(tax)) {
+          unpostedOverstayExclusiveTax += Number((unpostedLiveOverstayAmount * (tax.percentage / 100)).toFixed(2));
+        }
       }
     }
     return { ...tax, amount };
@@ -622,7 +707,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
   }
 
   let grandTotal = useLedgerAsSingleSource
-    ? Number((folioSummary.grossTotal + folioSummary.rateAdjustments).toFixed(2))
+    ? Number((folioSummary.grossTotal + folioSummary.rateAdjustments + unpostedLiveOverstayAmount + unpostedOverstayExclusiveTax).toFixed(2))
     : Number((subtotal + exclusiveTaxTotal + totalRateAdjustments).toFixed(2));
   if (
     !useLedgerAsSingleSource &&
@@ -642,12 +727,12 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
     (type === 'corporate' ? 0 : (hasPaymentInLedger || useLedgerAsSingleSource ? 0 : (reservation?.paidAmount || 0)));
   const netPaid = Math.max(0, totalNonAdjustmentCredits - totalRefunds - totalLinkedRoomAllocations);
   let balance = useLedgerAsSingleSource
-    ? folioSummary.balanceDue
+    ? Number((folioSummary.balanceDue + unpostedLiveOverstayAmount + unpostedOverstayExclusiveTax).toFixed(2))
     : Number((grandTotal - netPaid).toFixed(2));
 
   // Authoritative fallback cross-check when ledger entries are not yet present
   if (!useLedgerAsSingleSource && reservation && type !== 'corporate' && type !== 'restaurant') {
-    const liveBal = getReservationLiveBalance(reservation, hotel, activeLedger);
+    const liveBal = getReservationLiveBalance(reservation, hotelWithCatalog, activeLedger);
     if (isNoShowOrCancelledRes) {
       grandTotal = Math.max(0, Number(totalChargeDebits.toFixed(2)));
       balance = Number((grandTotal - netPaid).toFixed(2));
@@ -837,7 +922,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                     );
                   }
                   const postedRoomItems = debits.filter(
-                    e => !isRateAdjustmentEntry(e) && (e.category?.toLowerCase() === 'room' || e.chargeType === 'room_rate')
+                    e => !isRateAdjustmentEntry(e) && (e.category?.toLowerCase() === 'room' || e.chargeType === 'room_rate' || e.chargeType === 'overstay')
                   );
                   const renderedNights: React.ReactNode[] = [];
                   
@@ -858,13 +943,38 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                     );
                   });
 
+                  // Read-only unposted live overstay lines when ledger entries exist
+                  if (useLedgerAsSingleSource && unpostedOverstayNights > 0 && overstayNightlyRate > 0 && reservation) {
+                    const checkOutDate = parseTimestampToDate(reservation.checkOut);
+                    for (let idx = 0; idx < unpostedOverstayNights; idx++) {
+                      const overstayNightNumber = postedOverstayCount + idx + 1;
+                      const nightDate = (checkOutDate && !isNaN(checkOutDate.getTime()) && checkOutDate.getTime() > 0)
+                        ? addDays(checkOutDate, overstayNightNumber - 1)
+                        : new Date();
+                      const dateFormatted = safeFormatDate(nightDate, 'MMM dd, yyyy', 'Date N/A');
+                      renderedNights.push(
+                        <div key={`unposted-live-overstay-${overstayNightNumber}-${idx}`} className="flex justify-between items-start gap-4 py-0.5 text-zinc-700">
+                          <div className="flex-1 min-w-0">
+                            <p className="text-sm font-bold flex items-center gap-1.5 flex-wrap">
+                              Overstay - Night of {dateFormatted} (Room {reservation.roomNumber || 'N/A'})
+                              <span className="px-1.5 py-0.5 bg-amber-100 text-[8px] text-amber-800 font-bold uppercase rounded leading-none">Unposted</span>
+                            </p>
+                            <p className="text-[10px] text-zinc-500">Live overstay charge • Rate: {formatCurrency(overstayNightlyRate, currency, exchangeRate)} / night</p>
+                          </div>
+                          <span className="font-bold text-sm text-right shrink-0 whitespace-nowrap">{formatCurrency(overstayNightlyRate, currency, exchangeRate)}</span>
+                        </div>
+                      );
+                    }
+                  }
+
                   // Only generate projected room lines when NO ledger entries exist yet (e.g. pre-check-in booking preview).
                   // Never derive or invent "UNPOSTED" extension/adjustment lines by subtracting totals.
                   if (reservation && !useLedgerAsSingleSource && postedRoomItems.length === 0) {
-                    const resAccount = calculateReservationAccount(reservation, hotel, filteredEntries);
+                    const resAccount = calculateReservationAccount(reservation, hotelWithCatalog, filteredEntries);
                     const totalNights = resAccount.totalNights;
                     const bookedNightsCount = resAccount.bookingNights || reservation.nights || 1;
                     const nightlyRate = reservation.originalNightlyRate || reservation.nightlyRate || (reservation.nights ? reservation.totalAmount / reservation.nights : 0);
+                    const overstayRateForProjected = BillingEngine.getOverstayNightlyRate(reservation, hotelWithCatalog, filteredEntries);
                     
                     if (totalNights > 0 && (nightlyRate > 0 || reservation.rateSnapshot)) {
                       for (let i = 0; i < totalNights; i++) {
@@ -877,12 +987,12 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                         const dateFormatted = safeFormatDate(nightDate, 'MMM dd, yyyy', 'Date N/A');
                         
                         const nightSnapshot = !isOverstay
-                          ? getNightlyRateForStayIndex(reservation, nightIndex + 1, hotel, filteredEntries)
+                          ? getNightlyRateForStayIndex(reservation, nightIndex + 1, hotelWithCatalog, filteredEntries)
                           : null;
-                        const rateForThisNight = isOverstay ? nightlyRate : (nightSnapshot?.rate ?? nightlyRate);
+                        const rateForThisNight = isOverstay ? (overstayRateForProjected || nightlyRate) : (nightSnapshot?.rate ?? nightlyRate);
 
                         const title = isOverstay 
-                          ? `Projected Overstay Room Charge (Night of ${dateFormatted})`
+                          ? `Overstay - Night of ${dateFormatted} (Room ${reservation.roomNumber || 'N/A'})`
                           : nightSnapshot?.segment === 'extension'
                             ? `Projected Room Charge [Extension] (Night of ${dateFormatted})`
                             : `Projected Room Charge (Night of ${dateFormatted})`;
@@ -908,11 +1018,12 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                   } else if (type === 'corporate' && activeCorpReservations.length > 0) {
                     activeCorpReservations.forEach((corpRes) => {
                       const corpResEntries = filteredEntries.filter(e => e.reservationId === corpRes.id);
-                      const breakdown = calculateCorporateUnpostedStayBreakdown(corpRes, hotel, corpResEntries);
+                      const breakdown = calculateCorporateUnpostedStayBreakdown(corpRes, hotelWithCatalog, corpResEntries);
                       if (breakdown.unpostedRoomBase <= 0.01) return;
 
                       const unpostedNights = Math.max(0, breakdown.totalNights - breakdown.postedNightsCount);
                       const fallbackRate = corpRes.originalNightlyRate || corpRes.nightlyRate || (corpRes.nights ? (corpRes.totalAmount || 0) / corpRes.nights : 0);
+                      const corpOverstayRate = BillingEngine.getOverstayNightlyRate(corpRes, hotelWithCatalog, corpResEntries);
 
                       if (unpostedNights > 0) {
                         for (let i = 0; i < unpostedNights; i++) {
@@ -924,9 +1035,9 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                           const isOverstay = nightIndex >= breakdown.bookedNights;
                           const dateFormatted = safeFormatDate(nightDate, 'MMM dd, yyyy', 'Date N/A');
                           const nightSnapshot = !isOverstay
-                            ? getNightlyRateForStayIndex(corpRes, nightIndex + 1, hotel, corpResEntries)
+                            ? getNightlyRateForStayIndex(corpRes, nightIndex + 1, hotelWithCatalog, corpResEntries)
                             : null;
-                          const rateForThisNight = isOverstay ? fallbackRate : (nightSnapshot?.rate ?? fallbackRate);
+                          const rateForThisNight = isOverstay ? (corpOverstayRate || fallbackRate) : (nightSnapshot?.rate ?? fallbackRate);
                           if (rateForThisNight <= 0.01) continue;
 
                           const title = isOverstay

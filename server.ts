@@ -70,7 +70,10 @@ import {
   computeEmailFinancialBreakdown,
   resolveNotificationEventFinancials,
 } from "./src/modules/emailCustomization/shared/financialEmailBreakdown.ts";
-import { fsQueryReservationLedger } from "./src/modules/emailCustomization/server/firestoreRest.ts";
+import {
+  fsListCollection,
+  fsQueryReservationLedger,
+} from "./src/modules/emailCustomization/server/firestoreRest.ts";
 import { resolveEffectiveTemplate } from "./src/modules/emailCustomization/server/resolver.ts";
 import { renderHotelEmailServerSide } from "./src/modules/emailCustomization/server/renderer.ts";
 import {
@@ -5078,9 +5081,33 @@ async function startServer() {
         (reservationDoc?.roomNumber ? `Room ${reservationDoc.roomNumber}` : undefined) ||
         (cleanMetaStr("roomNumber") ? `Room ${cleanMetaStr("roomNumber")}` : undefined);
 
+      let enrichedHotelDocForFin = hotelDoc;
+      if (
+        reservationDoc?.status === "checked_in" &&
+        reservationDoc?.autoNightDeduction !== false &&
+        hotelDoc &&
+        !Array.isArray((hotelDoc as any).rooms)
+      ) {
+        const [roomsList, roomTypesList, corpRatesList] = await Promise.all([
+          fsListCollection(`hotels/${hotelId}/rooms`, caller.idToken, 300).catch(() => []),
+          fsListCollection(`hotels/${hotelId}/room_types`, caller.idToken, 200).catch(() => []),
+          reservationDoc.corporateId
+            ? fsListCollection(`hotels/${hotelId}/corporate_rates`, caller.idToken, 200).catch(() => [])
+            : Promise.resolve([]),
+        ]);
+        if (roomsList.length > 0 || roomTypesList.length > 0 || corpRatesList.length > 0) {
+          enrichedHotelDocForFin = {
+            ...hotelDoc,
+            rooms: roomsList,
+            roomTypes: roomTypesList,
+            corporateRates: corpRatesList,
+          };
+        }
+      }
+
       const resolvedFin = resolveNotificationEventFinancials({
         eventType: typedEvent,
-        hotel: hotelDoc,
+        hotel: enrichedHotelDocForFin,
         reservation: reservationDoc,
         ledgerEntries: reservationLedgerEntries,
         meta,

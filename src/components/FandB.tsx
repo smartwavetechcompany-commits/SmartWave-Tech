@@ -7,6 +7,7 @@ import { KitchenOrder, OperationType, Reservation, Guest, InventoryItem, BarTabl
 import { postToLedger, voidLedgerEntry, recalculateReservationAccountFromLedger } from '../services/ledgerService';
 import {
   chargeGuestDepositForOrder,
+  creditGuestDepositFromReversal,
   getAvailableGuestDeposit,
   validateDepositApplication,
 } from '../services/guestDepositService';
@@ -959,6 +960,11 @@ export function FandB() {
     setIsVoiding(true);
     try {
       const order = voidOrderModal;
+      if (order.status === 'cancelled' || order.financialStatus === 'refunded') {
+        toast.info('This order has already been cancelled and reversed.');
+        setVoidOrderModal(null);
+        return;
+      }
 
       // 1. If charged to room, reverse the ledger debit using voidLedgerEntry
       let wasReversedViaRoomLedger = false;
@@ -996,16 +1002,66 @@ export function FandB() {
         }
       }
 
-      // 2. If direct payments were received at outlet, record refund expense in finance
-      const directPaid = order.directPaidAmount || (order.financialStatus === 'paid' ? (order.totalAmount || order.price || 0) : 0);
-      if (directPaid > 0) {
+      // 2. Move money actually paid at outlet for this order into the guest account wallet (after balance reversal).
+      // Falls back to finance expense ONLY for anonymous walk-in orders with no valid guest profile.
+      const orderBreakdown = getOrderPaymentBreakdown(order);
+      const alreadyRefundedAmt = Math.max(0, Number((order as any).refundAmount || 0));
+      const directPaid = Math.max(0, Number((orderBreakdown.directPaid - alreadyRefundedAmt).toFixed(2)));
+
+      const matchingRes =
+        (order.reservationId ? reservations.find(r => r.id === order.reservationId) : undefined) ||
+        (order.roomNumber && order.roomNumber !== 'Walk-in'
+          ? (reservations.find(r => String(r.roomNumber).trim().toLowerCase() === String(order.roomNumber).trim().toLowerCase() && r.status === 'checked_in') ||
+             reservations.find(r => String(r.roomNumber).trim().toLowerCase() === String(order.roomNumber).trim().toLowerCase()))
+          : undefined);
+      const resolvedGuestId =
+        (order.guestId && order.guestId !== 'unknown' ? order.guestId : undefined) ||
+        (matchingRes?.guestId && matchingRes.guestId !== 'unknown' ? matchingRes.guestId : undefined);
+
+      const outletPayments = (Array.isArray(order.payments) ? order.payments : []).filter(
+        p => p.method !== 'room' && !isFrontDeskPayment(p) && (p.amount || 0) > 0
+      );
+      const dominantOutletPayment =
+        outletPayments.length > 0
+          ? [...outletPayments].sort((a, b) => (b.amount || 0) - (a.amount || 0))[0]
+          : null;
+      const refundPaymentMethod =
+        dominantOutletPayment?.method ||
+        (order.paymentMethod && order.paymentMethod !== 'room' ? order.paymentMethod : 'cash');
+
+      let movedToGuestWallet = false;
+      if (directPaid > 0 && resolvedGuestId) {
+        const walletRes = await creditGuestDepositFromReversal({
+          hotelId: hotel.id,
+          guestId: resolvedGuestId,
+          amount: directPaid,
+          paymentMethod: refundPaymentMethod,
+          description: `Refund to Guest Account - Cancelled Order #${order.billNumber || order.id.slice(-6)} (${order.outletName || 'F&B'}) - ${voidReason.trim()}`,
+          userContext: {
+            uid: profile.uid,
+            email: profile.email,
+            role: profile.role || 'staff',
+            displayName: profile.displayName || (profile as any)?.name || 'Staff',
+          },
+          sourceRefundRef: `refund_order_${order.id}`,
+          reservationId: matchingRes?.id || order.reservationId,
+          roomNumber: order.roomNumber,
+          kitchenOrderId: order.id,
+          billNumber: order.billNumber,
+          referenceCode: order.billNumber || order.id.slice(-6),
+          module: 'F & B',
+        });
+        movedToGuestWallet = Boolean(walletRes.credited || walletRes.alreadyCredited);
+      }
+
+      if (directPaid > 0 && !movedToGuestWallet) {
         await database.safeAdd(collection(db, 'hotels', hotel.id, 'finance'), {
           type: 'expense',
           amount: directPaid,
           category: 'F & B Refund',
           description: `Refund: Voided Order #${order.billNumber || order.id.slice(-6)} (${order.outletName || 'F&B'}) - Reason: ${voidReason.trim()}`,
           timestamp: new Date().toISOString(),
-          paymentMethod: 'cash',
+          paymentMethod: refundPaymentMethod || 'cash',
           settlementSource: 'F&B Outlet',
           referenceId: order.id,
           postedBy: profile.uid,
@@ -1030,7 +1086,7 @@ export function FandB() {
         voidedBy: profile.uid,
         voidedByName: profile.displayName || (profile as any)?.name || 'Staff',
         voidedAt: new Date().toISOString(),
-        refundAmount: directPaid
+        refundAmount: Math.max(alreadyRefundedAmt, orderBreakdown.directPaid)
       }, {
         hotelId: hotel.id,
         module: 'F & B',
@@ -5699,7 +5755,7 @@ export function FandB() {
                   <AlertCircle size={14} /> Financial Audit Reversal
                 </p>
                 <p className="text-[11px] leading-relaxed text-red-400/90">
-                  Voiding this order will reverse room ledger debits, cancel associated taxes, and issue a refund expense for any outlet collections. This action cannot be undone.
+                  Voiding this order will reverse room ledger debits, cancel associated taxes, and move any paid outlet collections into the guest account wallet (or record a walk-in refund if unlinked). This action cannot be undone.
                 </p>
               </div>
 

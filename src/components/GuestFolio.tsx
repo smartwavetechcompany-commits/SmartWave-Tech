@@ -37,6 +37,7 @@ import { GuestDepositModal } from './GuestDepositModal';
 import {
   applyGuestDepositToGroup,
   applyGuestDepositToReservation,
+  creditGuestDepositFromReversal,
   getAvailableGuestDeposit,
   validateDepositApplication,
 } from '../services/guestDepositService';
@@ -196,6 +197,9 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
   const [discountingEntry, setDiscountingEntry] = useState<LedgerEntry | null>(null);
   const [showExtendGraceModal, setShowExtendGraceModal] = useState(false);
   const [staffNameMap, setStaffNameMap] = useState<Record<string, string>>({});
+  const [catalogRooms, setCatalogRooms] = useState<Room[]>([]);
+  const [catalogRoomTypes, setCatalogRoomTypes] = useState<any[]>([]);
+  const [catalogCorporateRates, setCatalogCorporateRates] = useState<any[]>([]);
 
   useEffect(() => {
     if (!hotel?.id) return;
@@ -222,11 +226,45 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
       },
       () => {}
     );
+    const unsubRooms = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'rooms'),
+      (snap) => {
+        setCatalogRooms(snap.docs.map(d => ({ id: d.id, ...d.data() } as Room)));
+      },
+      () => {}
+    );
+    const unsubRoomTypes = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'room_types'),
+      (snap) => {
+        setCatalogRoomTypes(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      },
+      () => {}
+    );
+    const unsubCorpRates = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'corporate_rates'),
+      (snap) => {
+        setCatalogCorporateRates(snap.docs.map(d => ({ id: d.id, ...d.data() })).filter((r: any) => !r.status || r.status === 'active'));
+      },
+      () => {}
+    );
     return () => {
       try { unsubPromo(); } catch (e) {}
       try { unsubStaff(); } catch (e) {}
+      try { unsubRooms(); } catch (e) {}
+      try { unsubRoomTypes(); } catch (e) {}
+      try { unsubCorpRates(); } catch (e) {}
     };
   }, [hotel?.id]);
+
+  const hotelWithCatalog = useMemo(() => {
+    if (!hotel) return hotel;
+    return {
+      ...hotel,
+      rooms: catalogRooms.length > 0 ? catalogRooms : (hotel as any).rooms,
+      roomTypes: catalogRoomTypes.length > 0 ? catalogRoomTypes : (hotel as any).roomTypes,
+      corporateRates: catalogCorporateRates.length > 0 ? catalogCorporateRates : (hotel as any).corporateRates,
+    } as any;
+  }, [hotel, catalogRooms, catalogRoomTypes, catalogCorporateRates]);
 
   const handleClearModalPromo = () => {
     setModalPromoCode('');
@@ -566,9 +604,9 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
       currentReservation,
       linkedGroupReservations,
       sourceLedger,
-      hotel
+      hotelWithCatalog
     );
-  }, [isMasterWithLinks, currentReservation, linkedGroupReservations, groupLedgerEntries, ledgerEntries, hotel]);
+  }, [isMasterWithLinks, currentReservation, linkedGroupReservations, groupLedgerEntries, ledgerEntries, hotelWithCatalog]);
 
   const handleApplyMasterCreditToLinked = async () => {
     if (!hotel?.id || !profile || !isMasterWithLinks || linkedGroupReservations.length === 0) return;
@@ -632,7 +670,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                 notes: settleData.notes,
                 isConsolidated: true,
                 linkedReservations: linkedGroupReservations.length > 0 ? linkedGroupReservations : undefined,
-                hotel
+                hotel: hotelWithCatalog
               }
             );
           }
@@ -645,7 +683,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                 currentReservation,
                 linkedGroupReservations,
                 split.amount,
-                hotel,
+                hotelWithCatalog,
                 staffContext,
                 { referenceCode: split.referenceCode, notes: settleData.notes }
               );
@@ -1266,8 +1304,8 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
 
   const processedDisplayedEntries = processLedgerTaxes(displayedEntries, hotel?.taxes || [], 'showOnFolio');
 
-  const folioBreakdown = BillingEngine.calculateFolioBreakdown(currentReservation, hotel, processedDisplayedEntries);
-  const resAccount = calculateReservationAccount(currentReservation, hotel, processedDisplayedEntries);
+  const folioBreakdown = BillingEngine.calculateFolioBreakdown(currentReservation, hotelWithCatalog, processedDisplayedEntries);
+  const resAccount = calculateReservationAccount(currentReservation, hotelWithCatalog, processedDisplayedEntries);
   const folioSummary = computeFolioSummary(processedDisplayedEntries, {
     currentRoomNumber: currentReservation.roomNumber,
     reservationStatus: currentReservation.status,
@@ -1537,18 +1575,53 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
       // If this voided entry was linked to an F&B kitchen order, synchronize the order's status
       const refId = confirmDelete.referenceId;
       const cat = String(confirmDelete.category || '').toLowerCase();
+      let linkedOrderPaidAmount = 0;
+      let linkedOrderPaymentMethod: string | undefined = confirmDelete.paymentMethod;
+      let linkedOrderBillNumber: string | undefined = confirmDelete.billNumber;
+      let linkedOrderGuestId: string | undefined;
+
       if (refId && (cat === 'f & b' || cat === 'restaurant' || confirmDelete.billNumber || confirmDelete.outletName)) {
         try {
           const koRef = doc(db, 'hotels', hotel.id, 'kitchen_orders', refId);
           const koSnap = await getDoc(koRef);
           if (koSnap.exists()) {
+            const koData = koSnap.data() as any;
+            if (koData.guestId && koData.guestId !== 'unknown') {
+              linkedOrderGuestId = koData.guestId;
+            }
+            if (!linkedOrderBillNumber && koData.billNumber) {
+              linkedOrderBillNumber = koData.billNumber;
+            }
+            const koPayments = Array.isArray(koData.payments) ? koData.payments : [];
+            const outletPayments = koPayments.filter(
+              (p: any) =>
+                p &&
+                p.method !== 'room' &&
+                p.settlementSource !== 'Front Desk' &&
+                !(typeof p.reference === 'string' && (p.reference.includes('Front Desk') || p.reference.includes('Corporate'))) &&
+                (p.amount || 0) > 0
+            );
+            const rawDirectPaid =
+              koPayments.length > 0
+                ? outletPayments.reduce((s: number, p: any) => s + (p.amount || 0), 0)
+                : Number(koData.directPaidAmount || 0);
+            const alreadyRefunded = Math.max(0, Number(koData.refundAmount || 0));
+            linkedOrderPaidAmount = Math.max(0, Number((rawDirectPaid - alreadyRefunded).toFixed(2)));
+            if (outletPayments.length > 0) {
+              const dominant = [...outletPayments].sort((a: any, b: any) => (b.amount || 0) - (a.amount || 0))[0];
+              if (dominant?.method) linkedOrderPaymentMethod = dominant.method;
+            } else if (koData.paymentMethod && koData.paymentMethod !== 'room') {
+              linkedOrderPaymentMethod = koData.paymentMethod;
+            }
+
             await database.safeUpdate(koRef, {
               status: 'cancelled',
               financialStatus: 'refunded',
               voidReason: 'Voided by Front Desk from Guest Folio',
               voidedBy: profile.uid,
               voidedByName: profile.displayName || (profile as any)?.name || 'Front Desk Staff',
-              voidedAt: new Date().toISOString()
+              voidedAt: new Date().toISOString(),
+              ...(rawDirectPaid > 0 ? { refundAmount: Math.max(alreadyRefunded, rawDirectPaid) } : {}),
             }, {
               hotelId: hotel.id,
               module: 'F & B',
@@ -1558,6 +1631,51 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
           }
         } catch (kErr) {
           console.warn('Could not sync void to kitchen_orders:', kErr);
+        }
+      }
+
+      // Immediately after balance reversal, move any money actually paid against this voided charge
+      // into the guest account wallet (strictly idempotent via deterministic sourceRefundRef).
+      if (confirmDelete.type === 'debit') {
+        const entryDirectPaid = Math.max(0, Number(confirmDelete.directPaidAmount || 0));
+        const walletCreditAmount = linkedOrderPaidAmount > 0 ? linkedOrderPaidAmount : entryDirectPaid;
+        const targetGuestId =
+          (currentReservation.guestId && currentReservation.guestId !== 'unknown'
+            ? currentReservation.guestId
+            : undefined) ||
+          (confirmDelete.guestId && confirmDelete.guestId !== 'unknown'
+            ? confirmDelete.guestId
+            : undefined) ||
+          linkedOrderGuestId;
+
+        if (walletCreditAmount > 0 && targetGuestId) {
+          const entryKey = (confirmDelete as any).firestoreId || confirmDelete.id;
+          const isOrderBacked = Boolean(
+            refId && (cat === 'f & b' || cat === 'restaurant' || confirmDelete.billNumber || confirmDelete.outletName)
+          );
+          const sourceRefundRef = isOrderBacked && refId ? `refund_order_${refId}` : `refund_ledger_${entryKey}`;
+          await creditGuestDepositFromReversal({
+            hotelId: hotel.id,
+            guestId: targetGuestId,
+            amount: walletCreditAmount,
+            paymentMethod: linkedOrderPaymentMethod || confirmDelete.paymentMethod || 'cash',
+            description: `Refund to Guest Account - Reversed ${linkedOrderBillNumber ? `Order #${linkedOrderBillNumber}` : (confirmDelete.description || 'Paid Charge')}`,
+            userContext: {
+              uid: profile.uid,
+              email: profile.email,
+              role: profile.role || 'staff',
+              displayName: profile.displayName || (profile as any)?.name || 'Staff',
+            },
+            sourceRefundRef,
+            reservationId: currentReservation.id,
+            roomNumber: currentReservation.roomNumber,
+            ...(isOrderBacked && refId ? { kitchenOrderId: refId } : {}),
+            ...(linkedOrderBillNumber ? { billNumber: linkedOrderBillNumber } : {}),
+            referenceCode: linkedOrderBillNumber || refId || entryKey,
+            module: 'Guest Folio',
+          }).catch((wErr) => {
+            console.warn('Could not credit guest wallet on folio void:', wErr);
+          });
         }
       }
       
@@ -1747,7 +1865,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                 </button>
               </div>
               <ReceiptGenerator 
-                hotel={hotel} 
+                hotel={hotelWithCatalog || hotel} 
                 reservation={currentReservation} 
                 type="comprehensive" 
                 ledgerEntries={ledgerEntries} 
@@ -2192,6 +2310,8 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                     overstayNights={currentReservation.overstayNights}
                     status={currentReservation.status}
                     mode="full"
+                    hotel={hotelWithCatalog || hotel}
+                    res={currentReservation}
                   />
                 </div>
 
@@ -2272,7 +2392,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                   </div>
 
                   {(() => {
-                    const graceInfo = getGracePeriodInfo(currentReservation, hotel);
+                    const graceInfo = getGracePeriodInfo(currentReservation, hotelWithCatalog || hotel);
                     return (
                       <div className="space-y-2 text-xs">
                         <div className={cn(

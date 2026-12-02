@@ -5,8 +5,9 @@ import { database, createAuditLog } from '../utils/database';
 import { addDays, format } from 'date-fns';
 import { parseLocalDateTime, BillingService, BillingEngine, getReservationLiveBalance } from '../utils/billingEngine';
 import { calculateStayDuration, getGracePeriodInfo } from '../utils/dateUtils';
-import { getNightlyRateForStayIndex, computeOverstayNightAmount } from '../utils/rateSnapshot';
+import { getNightlyRateForStayIndex, computeOverstayNightAmount, hasReservationRoomTransfer } from '../utils/rateSnapshot';
 import { calculateCorporateUnpostedStayCharge } from '../utils/financialUtils';
+import { isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 
 import { validateLedgerTransaction, calculateGuestFinancialPosition } from './financialService';
 import {
@@ -1632,26 +1633,49 @@ export const reconcileAndRepairReservationFinancials = async (
     ledgerEntries = snap.docs.map(doc => ({ id: doc.id, firestoreId: doc.id, ...doc.data() } as LedgerEntry & { firestoreId?: string }));
   }
 
+  let effectiveHotel: Hotel | null = hotel;
+  if (hotel?.id && !(hotel as any).rooms && hasReservationRoomTransfer(res, hotel, ledgerEntries)) {
+    try {
+      const [roomsSnap, typesSnap, corpSnap] = await Promise.all([
+        getDocs(collection(db, 'hotels', hotel.id, 'rooms')),
+        getDocs(collection(db, 'hotels', hotel.id, 'room_types')),
+        res.corporateId
+          ? getDocs(collection(db, 'hotels', hotel.id, 'corporate_rates'))
+          : Promise.resolve(null),
+      ]);
+      effectiveHotel = {
+        ...hotel,
+        rooms: roomsSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+        roomTypes: typesSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+        ...(corpSnap ? { corporateRates: corpSnap.docs.map(d => ({ id: d.id, ...d.data() })) } : {}),
+      } as any;
+    } catch (catErr) {
+      console.warn('[reconcileAndRepairReservationFinancials] Room catalog lookup notice:', catErr);
+    }
+  }
+
   // Authoritative duration and rate calculations from single engine
-  const duration = BillingEngine.calculateStay(res, hotel);
+  const duration = BillingEngine.calculateStay(res, effectiveHotel);
   const bookedNights = Math.max(1, duration.bookedNights || res.nights || 1);
   const overstayNights = Math.max(0, duration.overstayNights || 0);
   const legitimateTotalNights = duration.totalNights;
 
-  // Identify all room debit charges (base room and overstay)
+  // Identify all room debit charges (base room and overstay), excluding transfer rate adjustments
   let roomDebits = ledgerEntries.filter(e => 
     e.type === 'debit' && 
+    !isRateAdjustmentEntry(e) &&
     (e.category === 'room' || e.chargeType === 'room_rate' || e.chargeType === 'overstay')
   );
 
   // If there are accrued stay/overstay nights that have not yet posted to the ledger, post them now
-  if (hotel && res.status === 'checked_in' && res.autoNightDeduction !== false && roomDebits.length < legitimateTotalNights) {
+  if (effectiveHotel && res.status === 'checked_in' && res.autoNightDeduction !== false && roomDebits.length < legitimateTotalNights) {
     try {
-      await processAutomatedBillingForReservation(hotel, res, 'system', new Date(), true /* skipReconcile to prevent recursion */);
+      await processAutomatedBillingForReservation(effectiveHotel, res, 'system', new Date(), true /* skipReconcile to prevent recursion */);
       const freshSnap = await getDocs(query(collection(db, 'hotels', hotelId, 'ledger'), where('reservationId', '==', reservationId)));
       ledgerEntries = freshSnap.docs.map(doc => ({ id: doc.id, firestoreId: doc.id, ...doc.data() } as LedgerEntry & { firestoreId?: string }));
       roomDebits = ledgerEntries.filter(e => 
         e.type === 'debit' && 
+        !isRateAdjustmentEntry(e) &&
         (e.category === 'room' || e.chargeType === 'room_rate' || e.chargeType === 'overstay')
       );
     } catch (autoErr) {
@@ -1659,7 +1683,7 @@ export const reconcileAndRepairReservationFinancials = async (
     }
   }
 
-  const nightlyRate = BillingEngine.getNightlyRate(res, hotel, ledgerEntries);
+  const nightlyRate = BillingEngine.getNightlyRate(res, effectiveHotel, ledgerEntries);
 
   const duplicateIds: string[] = [];
 
@@ -1961,14 +1985,36 @@ export const processAutomatedBillingForReservation = async (
     ledgerEntries = ledgerEntries.filter(e => !purgedIds.includes(e.id) && !purgedIds.includes(e.firestoreId));
   }
 
+  let effectiveHotel: Hotel = hotel;
+  if (!(hotel as any).rooms && hasReservationRoomTransfer(res, hotel, ledgerEntries)) {
+    try {
+      const [roomsSnap, typesSnap, corpSnap] = await Promise.all([
+        getDocs(collection(db, 'hotels', hotel.id, 'rooms')),
+        getDocs(collection(db, 'hotels', hotel.id, 'room_types')),
+        res.corporateId
+          ? getDocs(collection(db, 'hotels', hotel.id, 'corporate_rates'))
+          : Promise.resolve(null),
+      ]);
+      effectiveHotel = {
+        ...hotel,
+        rooms: roomsSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+        roomTypes: typesSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+        ...(corpSnap ? { corporateRates: corpSnap.docs.map(d => ({ id: d.id, ...d.data() })) } : {}),
+      } as any;
+    } catch (catErr) {
+      console.warn('[processAutomatedBillingForReservation] Room catalog lookup notice:', catErr);
+    }
+  }
+
   // Authoritative stay duration calculation from single engine
-  const stayDuration = BillingEngine.calculateStay(res, hotel, currentTime);
+  const stayDuration = BillingEngine.calculateStay(res, effectiveHotel, currentTime);
   const maxAllowedOverstayNights = Math.max(0, stayDuration.overstayNights);
   const maxAllowedTotalNights = stayDuration.totalNights;
-  const nightlyRate = BillingEngine.getNightlyRate(res, hotel, ledgerEntries);
+  const nightlyRate = BillingEngine.getNightlyRate(res, effectiveHotel, ledgerEntries);
+  const overstayNightlyRate = BillingEngine.getOverstayNightlyRate(res, effectiveHotel, ledgerEntries);
   const hasAnyPositiveSnapshotRate = Boolean(res.rateSnapshot?.nightlyRates?.some(n => n.rate > 0));
 
-  if (nightlyRate <= 0 && !hasAnyPositiveSnapshotRate) {
+  if (nightlyRate <= 0 && overstayNightlyRate <= 0 && !hasAnyPositiveSnapshotRate) {
     return { chargedCount: 0, totalAmount: 0 };
   }
 
@@ -1977,9 +2023,10 @@ export const processAutomatedBillingForReservation = async (
   let lastChargeTime = res.lastChargeDateTime;
   let nextChargeTime = res.nextChargeDateTime;
 
-  // Track room charges already on ledger
+  // Track room charges already on ledger (exclude transfer rate adjustments so upgrade debits don't suppress night/overstay charges)
   const postedRoomDebits = ledgerEntries.filter(e => 
     e.type === 'debit' && 
+    !isRateAdjustmentEntry(e) &&
     (e.category === 'room' || e.chargeType === 'room_rate' || e.chargeType === 'overstay')
   );
 
@@ -2064,10 +2111,10 @@ export const processAutomatedBillingForReservation = async (
   }
 
   // 4. Process Unapproved Overstay Nights strictly capped by maxAllowedOverstayNights
-  const graceInfo = getGracePeriodInfo(res, hotel, currentTime);
+  const graceInfo = getGracePeriodInfo(res, effectiveHotel, currentTime);
 
-  if (graceInfo.isOverstay && hotel.autoChargeOverstays !== false && maxAllowedOverstayNights > 0 && nightlyRate > 0) {
-    const policy = hotel?.overstayPolicy || 'grace';
+  if (graceInfo.isOverstay && effectiveHotel.autoChargeOverstays !== false && maxAllowedOverstayNights > 0 && overstayNightlyRate > 0) {
+    const policy = effectiveHotel?.overstayPolicy || 'grace';
     const hotelGraceMinutes = graceInfo.totalGraceMinutes;
     const scheduledMs = graceInfo.scheduledCheckoutDateTime.getTime();
     const graceMs = hotelGraceMinutes * 60 * 1000;
@@ -2092,8 +2139,8 @@ export const processAutomatedBillingForReservation = async (
         const endStr = End.toISOString();
         const hoursPastDeadline = (nowMs - deadlineForNightJ) / (1000 * 60 * 60);
         const targetAmount = computeOverstayNightAmount({
-          nightlyRate,
-          hotel,
+          nightlyRate: overstayNightlyRate,
+          hotel: effectiveHotel,
           overstayNightIndex: j,
           hoursPastDeadline
         });
