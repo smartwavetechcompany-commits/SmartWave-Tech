@@ -7,7 +7,9 @@ import {
   getReservationLiveBalance,
 } from '../utils/billingEngine';
 import { calculateGuestFinancialPosition, validateGuestAccount } from '../services/financialService';
-import { canCheckout } from '../utils/policyUtils';
+import { canCheckout, isCheckoutBlockedOnlyByPendingReconciliation } from '../utils/policyUtils';
+import { settingsManager } from '../services/settingsManager';
+import { DEFAULT_SETTINGS } from '../constants';
 import { computeEmailFinancialBreakdown } from '../modules/emailCustomization/shared/financialEmailBreakdown';
 import { computeFolioSummary, computeReconciledLedgerTotals } from '../modules/shared/folioSummary';
 import type { Guest, Hotel, LedgerEntry, Reservation, Room, RoomType, UserProfile } from '../types';
@@ -518,6 +520,144 @@ test('5. Ordinary stay (no transfer) with F&B reversal credit under category "F 
   } as unknown as Reservation;
 
   assert.equal(canCheckout(hotel, profile, res, ledger).allowed, true);
+});
+
+test('6. SF6QLW stale folioBalance: Audit Gate blocks raw state, while pending-reconcile helper unlocks preview when policies allow', () => {
+  const hotel = buildHotel();
+  const profile = buildAdminProfile();
+  const ledger = buildSf6qlwLedger();
+
+  const staleRes: Reservation = {
+    id: 'res-sf6qlw',
+    hotelId: 'hotel-tide',
+    reservationNumber: 'SF6QLW',
+    guestId: 'guest-francis',
+    guestName: 'Francis Royce',
+    roomId: 'r-103',
+    roomNumber: '103',
+    checkIn: checkInYmd,
+    checkOut: checkOutYmd,
+    nights: 1,
+    overstayNights: 1,
+    status: 'checked_in',
+    originalNightlyRate: 141500,
+    nightlyRate: 141500,
+    totalAmount: 2654500,
+    paidAmount: 160000,
+    ledgerBalance: 2494500,
+  } as unknown as Reservation;
+
+  const rawPolicy = canCheckout(hotel, profile, staleRes, ledger);
+  assert.equal(rawPolicy.allowed, false);
+  assert.equal(
+    isCheckoutBlockedOnlyByPendingReconciliation(rawPolicy, hotel, profile, staleRes, ledger),
+    true
+  );
+});
+
+test('7. Checkout stays strictly locked when disabled by policy, missing permission, or corrupted ledger entries', () => {
+  const ledger = buildSf6qlwLedger();
+  const profile = buildAdminProfile();
+  const staleRes: Reservation = {
+    id: 'res-sf6qlw',
+    hotelId: 'hotel-tide',
+    reservationNumber: 'SF6QLW',
+    guestId: 'guest-francis',
+    guestName: 'Francis Royce',
+    roomId: 'r-103',
+    roomNumber: '103',
+    checkIn: checkInYmd,
+    checkOut: checkOutYmd,
+    nights: 1,
+    overstayNights: 1,
+    status: 'checked_in',
+    originalNightlyRate: 141500,
+    nightlyRate: 141500,
+    totalAmount: 2654500,
+    paidAmount: 160000,
+    ledgerBalance: 2494500,
+  } as unknown as Reservation;
+
+  // a) Allow Checkout with Outstanding Balance = OFF -> stays locked
+  const hotelDisallowOutstanding = buildHotel();
+  hotelDisallowOutstanding.settings!.checkout.allowBalanceOutstanding = false;
+  const polDisallow = canCheckout(hotelDisallowOutstanding, profile, staleRes, ledger);
+  assert.equal(polDisallow.allowed, false);
+  assert.equal(
+    isCheckoutBlockedOnlyByPendingReconciliation(polDisallow, hotelDisallowOutstanding, profile, staleRes, ledger),
+    false
+  );
+
+  // b) Hard Pay-First Rule = ON -> stays locked
+  const hotelHardPayFirst = buildHotel();
+  hotelHardPayFirst.settings!.checkout.requireFullPaymentBeforeCheckout = true;
+  const polHardPay = canCheckout(hotelHardPayFirst, profile, staleRes, ledger);
+  assert.equal(polHardPay.allowed, false);
+  assert.equal(
+    isCheckoutBlockedOnlyByPendingReconciliation(polHardPay, hotelHardPayFirst, profile, staleRes, ledger),
+    false
+  );
+
+  // c) Missing check_out_guests permission -> stays locked
+  const hotelNormal = buildHotel();
+  const unauthorizedStaff = {
+    uid: 'staff-1',
+    email: 'staff@tidehotels.test',
+    role: 'receptionist',
+    hotelId: 'hotel-tide',
+    permissions: ['view_reservations'],
+  } as unknown as UserProfile;
+  const polNoPerm = canCheckout(hotelNormal, unauthorizedStaff, staleRes, ledger);
+  assert.equal(polNoPerm.allowed, false);
+  assert.equal(
+    isCheckoutBlockedOnlyByPendingReconciliation(polNoPerm, hotelNormal, unauthorizedStaff, staleRes, ledger),
+    false
+  );
+
+  // d) Corrupted ledger entry -> stays locked
+  const corruptedLedger: LedgerEntry[] = [
+    ...ledger,
+    {
+      id: 'le-bad',
+      hotelId: 'hotel-tide',
+      reservationId: 'res-sf6qlw',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'room',
+      amount: 5000,
+      description: 'Forecast projected charge',
+      source: 'projection',
+      timestamp: `${checkOutYmd}T14:00:00.000Z`,
+    } as unknown as LedgerEntry,
+  ];
+  const polCorrupted = canCheckout(hotelNormal, profile, staleRes, corruptedLedger);
+  assert.equal(polCorrupted.allowed, false);
+  assert.equal(
+    isCheckoutBlockedOnlyByPendingReconciliation(polCorrupted, hotelNormal, profile, staleRes, corruptedLedger),
+    false
+  );
+});
+
+test('8. settingsManager syncFromHotelSnapshot & setSettings propagate Admin Controls cleanly without false client flag', () => {
+  const snapshots: boolean[] = [];
+  const unsub = settingsManager.subscribe((s) => {
+    snapshots.push(Boolean(s.checkout?.allowBalanceOutstanding));
+  });
+
+  const base = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+  base.checkout.allowBalanceOutstanding = false;
+  settingsManager.syncFromHotelSnapshot(base);
+  assert.equal((settingsManager as any).clientInitiatedUpdate, false);
+  assert.equal(settingsManager.getSettings().checkout.allowBalanceOutstanding, false);
+
+  const toggled = JSON.parse(JSON.stringify(base));
+  toggled.checkout.allowBalanceOutstanding = true;
+  settingsManager.setSettings(toggled);
+  assert.equal(settingsManager.getSettings().checkout.allowBalanceOutstanding, true);
+  assert.ok(snapshots.includes(false) && snapshots.includes(true));
+
+  unsub();
+  settingsManager.cleanup();
 });
 
 console.log(`\nAll ${passed} Checkout Audit Gate & Reconcile tests passed!`);

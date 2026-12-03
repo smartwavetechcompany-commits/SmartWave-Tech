@@ -9,6 +9,7 @@ import { settingsManager } from '../services/settingsManager';
 import { Permission, hasPermission as checkUserPermission } from '../utils/permissions';
 import { toast } from 'sonner';
 import { queryClient } from '../queryClient';
+import { safeStringify } from '../utils';
 
 const SUPER_ADMIN_EMAILS = ['admin@tyyltech.com', 'smartwavetechcompany@gmail.com'];
 
@@ -462,7 +463,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           });
         }
         
-        settingsManager.setSettings(settings);
+        settingsManager.syncFromHotelSnapshot(settings);
         setHotel({ id: snap.id, ...data, settings } as Hotel);
         setHotelResolved(true);
       } else {
@@ -471,6 +472,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }, (err: any) => {
       if (profile?.uid !== currentProfileUid) return;
+      if (err.message?.includes('offline') || err.code === 'unavailable' || err.code === 'network-request-failed') {
+        setIsOffline(true);
+      }
       if (err.code === 'permission-denied') {
         setHasHotelError(true);
       }
@@ -483,6 +487,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } catch (_) {}
     };
   }, [profile?.hotelId, profile?.role, profileResolved, selectedHotelId, hasHotelError]);
+
+  // Keep AuthContext hotel.settings immediately synchronized when Admin Settings updates settingsManager locally
+  useEffect(() => {
+    const unsubSettings = settingsManager.subscribe((nextSettings) => {
+      setHotel(prev => {
+        if (!prev) return prev;
+        if (safeStringify(prev.settings) === safeStringify(nextSettings)) return prev;
+        return { ...prev, settings: nextSettings };
+      });
+    });
+    return () => {
+      unsubSettings();
+    };
+  }, []);
 
   // 4. Custom Roles Listener (Real-time Live RBAC Synchronization)
   useEffect(() => {

@@ -44,7 +44,7 @@ import {
   UtensilsCrossed
 } from 'lucide-react';
 import { cn, formatCurrency, exportToCSV } from '../utils';
-import { canBlockRoom, canUnblockRoom, canCheckout } from '../utils/policyUtils';
+import { canBlockRoom, canUnblockRoom, canCheckout, isCheckoutBlockedOnlyByPendingReconciliation } from '../utils/policyUtils';
 import { showPolicyBlockedToast } from '../utils/policyToast';
 import { ensureBaseRateSnapshot } from '../utils/rateSnapshot';
 import { calculateBilling, parseLocalDateTime, getReservationLiveBalance, BillingService } from '../utils/billingEngine';
@@ -62,10 +62,12 @@ import { useNavigate } from 'react-router-dom';
 import { AvailableRoomsModal } from './AvailableRoomsModal';
 import { Pagination } from './Pagination';
 import { tryAutoAwardLoyaltyOnStayCompletion } from '../services/loyaltyService';
+import { useSettings } from '../hooks/useSettings';
 
 export function Rooms() {
   const navigate = useNavigate();
   const { hotel, profile, currency, exchangeRate, customRoles } = useAuth();
+  const { settings: liveSettings } = useSettings();
 
   // Granular Access Control: Hotel Admin can assign 'change_room_status' permission to staff
   const canChangeRoomStatus = Boolean(
@@ -126,8 +128,8 @@ export function Rooms() {
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
   const hotelWithCatalog = useMemo(
-    () => (hotel ? ({ ...hotel, rooms, roomTypes } as any) : null),
-    [hotel, rooms, roomTypes]
+    () => (hotel ? ({ ...hotel, settings: liveSettings || hotel.settings, rooms, roomTypes } as any) : null),
+    [hotel, liveSettings, rooms, roomTypes]
   );
   const [returningGuestDebtModalData, setReturningGuestDebtModalData] = useState<{
     debts: any[];
@@ -781,14 +783,23 @@ export function Rooms() {
 
     // Comprehensive Check-Out logic
     if (status === 'checked_out') {
+      const preResLedger = ledgerEntries.filter(e => e.reservationId === res.id);
       const policy = canCheckout(
         hotelWithCatalog,
         profile,
         res,
-        ledgerEntries.filter(e => e.reservationId === res.id),
+        preResLedger,
         customRoles
       );
-      if (!policy.allowed) {
+      const pendingCheckoutReconcile = !policy.allowed && isCheckoutBlockedOnlyByPendingReconciliation(
+        policy,
+        hotelWithCatalog,
+        profile,
+        res,
+        preResLedger,
+        customRoles
+      );
+      if (!policy.allowed && !pendingCheckoutReconcile) {
         showPolicyBlockedToast(policy, 'Check-out denied by hotel policy');
         return;
       }
@@ -797,12 +808,12 @@ export function Rooms() {
       try {
         const resRef = doc(db, 'hotels', hotel.id, 'reservations', res.id);
         const now = new Date();
-        const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
+        const resLedger = preResLedger;
         const billingState = calculateBilling(res, hotelWithCatalog, resLedger);
         const nightsStayed = billingState.nightsCount;
         // 1. Authoritative financial reconciliation & stay billing before checkout
         await reconcileAndRepairReservationFinancials(hotel.id, res.id);
-        await processAutomatedBillingForReservation(hotel, res, profile.uid, now);
+        await processAutomatedBillingForReservation(hotelWithCatalog || hotel, res, profile.uid, now);
 
         // 2. Fetch authoritative reconciled balance & ledger from database
         const [freshResSnap, freshLedgerSnap] = await Promise.all([
@@ -817,7 +828,7 @@ export function Rooms() {
         let blockCheckout = false;
         let blockMessage = '';
 
-        if (!res.corporateId && outstandingBalance > 0.01) {
+        if (!res.corporateId || pendingCheckoutReconcile) {
           const policyResult = canCheckout(
             hotelWithCatalog,
             profile,
@@ -3149,14 +3160,23 @@ export function Rooms() {
                 )}
 
                 {selectedReservation.status === 'checked_in' && (() => {
+                  const selectedLedger = ledgerEntries.filter(e => e.reservationId === selectedReservation.id);
                   const policy = canCheckout(
                     hotelWithCatalog,
                     profile,
                     selectedReservation,
-                    ledgerEntries.filter(e => e.reservationId === selectedReservation.id),
+                    selectedLedger,
                     customRoles
                   );
-                  const isBlocked = !policy.allowed;
+                  const pendingReconcileOnly = !policy.allowed && isCheckoutBlockedOnlyByPendingReconciliation(
+                    policy,
+                    hotelWithCatalog,
+                    profile,
+                    selectedReservation,
+                    selectedLedger,
+                    customRoles
+                  );
+                  const isBlocked = !policy.allowed && !pendingReconcileOnly;
                   return (
                     <button 
                       onClick={() => !isBlocked && setCheckoutPreviewRes(selectedReservation)}
@@ -3166,7 +3186,7 @@ export function Rooms() {
                           ? "bg-zinc-800 text-zinc-500 cursor-not-allowed opacity-60" 
                           : "bg-blue-500 hover:bg-blue-600 text-zinc-50"
                       )}
-                      title={isBlocked ? (policy.message || "Checkout Blocked") : "Check-Out Guest"}
+                      title={isBlocked ? (policy.message || "Checkout Blocked") : pendingReconcileOnly ? "Check-Out Guest (Reconciles folio balance & verifies Audit Gate)" : "Check-Out Guest"}
                       disabled={isBlocked}
                     >
                       {isBlocked ? <Lock size={20} /> : <LogOut size={20} />}
@@ -3508,20 +3528,34 @@ export function Rooms() {
                   Cancel
                 </button>
                 {(() => {
+                  const previewLedger = ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id);
                   const policy = canCheckout(
                     hotelWithCatalog,
                     profile,
                     checkoutPreviewRes,
-                    ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id),
+                    previewLedger,
                     customRoles
                   );
-                  const isBlocked = !policy.allowed;
+                  const pendingReconcileOnly = !policy.allowed && isCheckoutBlockedOnlyByPendingReconciliation(
+                    policy,
+                    hotelWithCatalog,
+                    profile,
+                    checkoutPreviewRes,
+                    previewLedger,
+                    customRoles
+                  );
+                  const isBlocked = !policy.allowed && !pendingReconcileOnly;
                   
                   return (
                     <div className="flex flex-col items-end gap-1.5">
                       {isBlocked && (
                         <p className="text-[10px] text-red-400 font-bold text-right max-w-[250px] animate-pulse">
                           {policy.message || 'Check-out restricted by hotel policy.'}
+                        </p>
+                      )}
+                      {!isBlocked && pendingReconcileOnly && (
+                        <p className="text-[10px] text-amber-400 font-semibold text-right max-w-[280px]">
+                          Pending folio sync: stored balance will be reconciled and verified by the Audit Gate on checkout.
                         </p>
                       )}
                       <button

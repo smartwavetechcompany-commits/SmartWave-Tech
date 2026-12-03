@@ -165,6 +165,34 @@ export const canCheckout = (
   return { allowed: true };
 };
 
+export const isCheckoutBlockedOnlyByPendingReconciliation = (
+  policy: PolicyCheckResult,
+  hotel: Hotel | null,
+  profile: UserProfile | null,
+  reservation: Reservation,
+  ledgerEntries?: LedgerEntry[],
+  customRoles: any[] = []
+): boolean => {
+  if (policy.allowed || !hotel || !profile) return false;
+  if (policy.detail?.policyName !== 'Financial Consistency Audit Gate') return false;
+  const reason = policy.detail?.reason || '';
+  if (!reason.startsWith('FOLIO DISCREPANCY:')) return false;
+
+  const liveBalance = getReservationLiveBalance(reservation, hotel, ledgerEntries);
+  const simulatedReconciledRes: Reservation = {
+    ...reservation,
+    ledgerBalance: liveBalance,
+  };
+  const postReconcilePolicy = canCheckout(
+    hotel,
+    profile,
+    simulatedReconciledRes,
+    ledgerEntries,
+    customRoles
+  );
+  return postReconcilePolicy.allowed;
+};
+
 export const canCheckIn = (
   hotel: Hotel | null,
   profile: UserProfile | null,

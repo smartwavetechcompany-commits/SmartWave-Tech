@@ -2085,7 +2085,7 @@ export const processAutomatedBillingForReservation = async (
       });
 
       if (!exists && (postedRoomDebits.length + chargedCount) < maxAllowedTotalNights) {
-        const nightRateInfo = getNightlyRateForStayIndex(res, i, hotel, ledgerEntries);
+        const nightRateInfo = getNightlyRateForStayIndex(res, i, effectiveHotel, ledgerEntries);
         const nightRateToPost = nightRateInfo.rate;
         if (nightRateToPost > 0) {
           const segmentTag = nightRateInfo.segment === 'extension' ? ' [Extension]' : '';

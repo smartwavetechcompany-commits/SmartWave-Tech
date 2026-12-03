@@ -421,6 +421,25 @@ class CentralSettingsManager {
     });
   }
 
+  syncFromHotelSnapshot(settings: HotelSettings) {
+    if (safeStringify(this.currentSettings) === safeStringify(settings)) {
+      return;
+    }
+    this.currentSettings = { ...settings };
+    this.broadcast();
+
+    Object.keys(settings).forEach(group => {
+      const groupKey = group as keyof HotelSettings;
+      const subgroup = settings[groupKey];
+      if (subgroup && typeof subgroup === 'object') {
+        Object.keys(subgroup).forEach(key => {
+          const value = (subgroup as any)[key];
+          this.publish(`${groupKey}.${key}`, value);
+        });
+      }
+    });
+  }
+
   getSettings(): HotelSettings {
     return this.currentSettings;
   }
