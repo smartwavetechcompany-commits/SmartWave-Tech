@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { collection, query, doc, onSnapshot, writeBatch, increment, getDoc, setDoc, arrayUnion, where } from 'firebase/firestore';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { collection, query, doc, onSnapshot, writeBatch, increment, getDoc, getDocs, setDoc, arrayUnion, where } from 'firebase/firestore';
 import { db, handleFirestoreError } from '../firebase';
 import { database } from '../utils/database';
 import { ConfirmModal } from './ConfirmModal';
@@ -125,6 +125,10 @@ export function Rooms() {
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
+  const hotelWithCatalog = useMemo(
+    () => (hotel ? ({ ...hotel, rooms, roomTypes } as any) : null),
+    [hotel, rooms, roomTypes]
+  );
   const [returningGuestDebtModalData, setReturningGuestDebtModalData] = useState<{
     debts: any[];
     totalDebt: number;
@@ -777,7 +781,13 @@ export function Rooms() {
 
     // Comprehensive Check-Out logic
     if (status === 'checked_out') {
-      const policy = canCheckout(hotel, profile, res, undefined, customRoles);
+      const policy = canCheckout(
+        hotelWithCatalog,
+        profile,
+        res,
+        ledgerEntries.filter(e => e.reservationId === res.id),
+        customRoles
+      );
       if (!policy.allowed) {
         showPolicyBlockedToast(policy, 'Check-out denied by hotel policy');
         return;
@@ -788,15 +798,19 @@ export function Rooms() {
         const resRef = doc(db, 'hotels', hotel.id, 'reservations', res.id);
         const now = new Date();
         const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-        const billingState = calculateBilling(res, hotel, resLedger);
+        const billingState = calculateBilling(res, hotelWithCatalog, resLedger);
         const nightsStayed = billingState.nightsCount;
         // 1. Authoritative financial reconciliation & stay billing before checkout
         await reconcileAndRepairReservationFinancials(hotel.id, res.id);
         await processAutomatedBillingForReservation(hotel, res, profile.uid, now);
 
-        // 2. Fetch authoritative reconciled balance from reservation document
-        const freshResSnap = await getDoc(resRef);
+        // 2. Fetch authoritative reconciled balance & ledger from database
+        const [freshResSnap, freshLedgerSnap] = await Promise.all([
+          getDoc(resRef),
+          getDocs(query(collection(db, 'hotels', hotel.id, 'ledger'), where('reservationId', '==', res.id))),
+        ]);
         const freshResData = { ...(freshResSnap.data() || res), id: freshResSnap.id } as Reservation;
+        const freshLedger = freshLedgerSnap.docs.map(d => ({ id: d.id, ...d.data() } as LedgerEntry));
         const outstandingBalance = freshResData.ledgerBalance || 0;
         const totalDebits = freshResData.totalAmount || 0;
 
@@ -804,7 +818,13 @@ export function Rooms() {
         let blockMessage = '';
 
         if (!res.corporateId && outstandingBalance > 0.01) {
-          const policyResult = canCheckout(hotel, profile, { ...freshResData, ledgerBalance: outstandingBalance }, undefined, customRoles);
+          const policyResult = canCheckout(
+            hotelWithCatalog,
+            profile,
+            { ...freshResData, ledgerBalance: outstandingBalance },
+            freshLedger,
+            customRoles
+          );
           if (!policyResult.allowed) {
             blockCheckout = true;
             blockMessage = policyResult.message || `Full payment is required before checkout. Outstanding balance is ${formatCurrency(outstandingBalance, currency, exchangeRate)}.`;
@@ -1077,8 +1097,8 @@ export function Rooms() {
 
   const getCheckoutPreviewData = (res: Reservation) => {
     const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-    const billing = calculateBilling(res, hotel, resLedger);
-    const { checkOutDateTime, originalNights } = BillingService.calculateStayWindow(res, hotel);
+    const billing = calculateBilling(res, hotelWithCatalog, resLedger);
+    const { checkOutDateTime, originalNights } = BillingService.calculateStayWindow(res, hotelWithCatalog);
     const nightlyRate = res.nightlyRate || (originalNights > 0 ? (res.totalAmount / originalNights) : 0) || 0;
     
     const policy = hotel?.overstayPolicy || 'grace';
@@ -3129,7 +3149,13 @@ export function Rooms() {
                 )}
 
                 {selectedReservation.status === 'checked_in' && (() => {
-                  const policy = canCheckout(hotel, profile, selectedReservation, undefined, customRoles);
+                  const policy = canCheckout(
+                    hotelWithCatalog,
+                    profile,
+                    selectedReservation,
+                    ledgerEntries.filter(e => e.reservationId === selectedReservation.id),
+                    customRoles
+                  );
                   const isBlocked = !policy.allowed;
                   return (
                     <button 
@@ -3354,7 +3380,7 @@ export function Rooms() {
 
       {checkoutPreviewRes && (() => {
         const preview = getCheckoutPreviewData(checkoutPreviewRes);
-        const bal = getReservationLiveBalance(checkoutPreviewRes, hotel, ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id));
+        const bal = getReservationLiveBalance(checkoutPreviewRes, hotelWithCatalog, ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id));
         
         return (
           <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-[60]">
@@ -3482,7 +3508,13 @@ export function Rooms() {
                   Cancel
                 </button>
                 {(() => {
-                  const policy = canCheckout(hotel, profile, checkoutPreviewRes, undefined, customRoles);
+                  const policy = canCheckout(
+                    hotelWithCatalog,
+                    profile,
+                    checkoutPreviewRes,
+                    ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id),
+                    customRoles
+                  );
                   const isBlocked = !policy.allowed;
                   
                   return (

@@ -167,8 +167,14 @@ export function calculateReservationAccount(
       currentRoomNumber: res.roomNumber,
       reservationStatus: res.status,
     });
+    const reversedTransferUpgrade = Number(
+      Math.min(ledgerSummary.rateAdjustmentIncreases, ledgerSummary.rateAdjustmentReductions).toFixed(2)
+    );
     totalRateAdjustments = ledgerSummary.rateAdjustments;
-    rateAdjustmentReductions = ledgerSummary.rateAdjustmentReductions;
+    rateAdjustmentReductions = Math.max(
+      0,
+      Number((ledgerSummary.rateAdjustmentReductions - reversedTransferUpgrade).toFixed(2))
+    );
     const overstayNightly = BillingEngine.getOverstayNightlyRate(res, hotel, ledgerEntries);
     const maxLegitimateGrossRoom = calculateBookedRoomTotal(
       res,
@@ -310,8 +316,13 @@ export function calculateReservationAccount(
     totalServiceCharges = ancillarySum + exclusiveTaxDebitsSum;
     totalCharges = totalRoomCharges + totalServiceCharges;
 
-    // Synchronize with authoritative ledger debits sum (including tax/service entries)
-    const ledgerDebitsSum = resLedger.filter(e => e.type === 'debit' && e.category !== 'refund').reduce((sum, e) => sum + e.amount, 0);
+    if (reversedTransferUpgrade > 0) {
+      totalCredits = Math.max(0, Number((totalCredits - reversedTransferUpgrade).toFixed(2)));
+    }
+
+    // Synchronize with authoritative ledger debits sum (excluding reversed intermediate transfer upgrades)
+    const rawLedgerDebitsSum = resLedger.filter(e => e.type === 'debit' && e.category !== 'refund').reduce((sum, e) => sum + e.amount, 0);
+    const ledgerDebitsSum = Math.max(0, Number((rawLedgerDebitsSum - reversedTransferUpgrade).toFixed(2)));
     let unpostedStayCharges = 0;
     if (res.status === 'checked_in' && res.autoNightDeduction !== false) {
       const totalRoomStayRequired = baseRoom + overstayAmount;

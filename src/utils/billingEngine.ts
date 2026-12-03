@@ -4,7 +4,7 @@ import { calculateReservationAccount } from './financialUtils';
 import { calculateStayDuration, StayDuration, getGracePeriodInfo } from './dateUtils';
 import { calculateBookedRoomTotal, hasReservationRoomTransfer, resolveLegacyOriginalRate, resolveOverstayNightlyRate } from './rateSnapshot';
 import { isPostedPenaltyLedgerEntry } from './policyUtils';
-import { isRateAdjustmentEntry } from '../modules/shared/folioSummary';
+import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 
 /**
  * Safely parses a date string (YYYY-MM-DD) and optional time string (HH:MM)
@@ -306,12 +306,23 @@ export class BillingEngine {
       const refundDebits = resLedger.filter(e => e.type === 'debit' && e.category === 'refund');
       const creditEntries = resLedger.filter(e => e.type === 'credit');
 
+      const folioSummaryForRes = computeFolioSummary(resLedger, {
+        currentRoomNumber: res.roomNumber,
+        reservationStatus: res.status,
+      });
+      const reversedTransferUpgrade = Number(
+        Math.min(folioSummaryForRes.rateAdjustmentIncreases, folioSummaryForRes.rateAdjustmentReductions).toFixed(2)
+      );
+
       ancillaryTotal = ancillaryCharges.reduce((sum, e) => sum + e.amount, 0);
-      totalPayments = creditEntries.reduce((sum, e) => sum + e.amount, 0);
+      totalPayments = Math.max(0, creditEntries.reduce((sum, e) => sum + e.amount, 0) - reversedTransferUpgrade);
       totalRefunds = refundDebits.reduce((sum, e) => sum + e.amount, 0);
 
-      // Ledger debits total
-      totalCharges = resLedger.filter(e => e.type === 'debit' && e.category !== 'refund').reduce((sum, e) => sum + e.amount, 0);
+      // Ledger debits total (excluding reversed intermediate transfer upgrades)
+      totalCharges = Math.max(
+        0,
+        resLedger.filter(e => e.type === 'debit' && e.category !== 'refund').reduce((sum, e) => sum + e.amount, 0) - reversedTransferUpgrade
+      );
 
       const postedRoomChargesSum = roomDebits.reduce((sum, e) => sum + e.amount, 0);
       const postedTaxChargesSum = taxDebits.reduce((sum, e) => sum + e.amount, 0);

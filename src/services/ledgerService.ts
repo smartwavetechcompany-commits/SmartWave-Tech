@@ -7,7 +7,7 @@ import { parseLocalDateTime, BillingService, BillingEngine, getReservationLiveBa
 import { calculateStayDuration, getGracePeriodInfo } from '../utils/dateUtils';
 import { getNightlyRateForStayIndex, computeOverstayNightAmount, hasReservationRoomTransfer } from '../utils/rateSnapshot';
 import { calculateCorporateUnpostedStayCharge } from '../utils/financialUtils';
-import { isRateAdjustmentEntry } from '../modules/shared/folioSummary';
+import { isRateAdjustmentEntry, computeReconciledLedgerTotals } from '../modules/shared/folioSummary';
 
 import { validateLedgerTransaction, calculateGuestFinancialPosition } from './financialService';
 import {
@@ -824,52 +824,36 @@ export const recalculateReservationAccountFromLedger = async (
 ) => {
   if (!hotelId || !reservationId) return;
   try {
-    const q = query(
-      collection(db, 'hotels', hotelId, 'ledger'),
-      where('reservationId', '==', reservationId)
-    );
-    const snap = await getDocs(q);
+    const resRef = doc(db, 'hotels', hotelId, 'reservations', reservationId);
+    const [snap, resSnap] = await Promise.all([
+      getDocs(
+        query(
+          collection(db, 'hotels', hotelId, 'ledger'),
+          where('reservationId', '==', reservationId)
+        )
+      ),
+      getDoc(resRef),
+    ]);
+    if (!resSnap.exists()) return;
+
+    const resData = { ...resSnap.data(), id: resSnap.id } as Reservation;
     const validEntries = snap.docs
       .map(d => ({ id: d.id, ...d.data() } as LedgerEntry))
       .filter(e => validateLedgerTransaction(e).isValid);
 
-    let totalDebits = 0;
-    let totalCredits = 0;
-    let totalRefunds = 0;
-    let totalPaid = 0;
-
-    validEntries.forEach(e => {
-      if (e.type === 'debit') {
-        if (e.category === 'refund') {
-          totalRefunds += e.amount;
-          totalPaid -= e.amount;
-        } else {
-          totalDebits += e.amount;
-        }
-      } else if (e.type === 'credit') {
-        const cat = (e.category || '').toLowerCase();
-        if (cat === 'payment' || cat === 'transfer' || cat === 'city_ledger' || cat === 'corporate' || cat === 'discount') {
-          totalCredits += e.amount;
-          if (cat === 'payment') {
-            totalPaid += e.amount;
-          }
-        }
-      }
+    const metrics = computeReconciledLedgerTotals(validEntries, {
+      currentRoomNumber: resData.roomNumber,
+      reservationStatus: resData.status,
     });
 
-    totalDebits = Number(totalDebits.toFixed(2));
-    totalCredits = Number(totalCredits.toFixed(2));
-    totalRefunds = Number(totalRefunds.toFixed(2));
-    totalPaid = Math.max(0, Number(totalPaid.toFixed(2)));
-
-    const netCredits = Math.max(0, Number((totalCredits - totalRefunds).toFixed(2)));
-    const ledgerBalance = Number((totalDebits - netCredits).toFixed(2));
-
-    const resRef = doc(db, 'hotels', hotelId, 'reservations', reservationId);
-    const resSnap = await getDoc(resRef);
-    if (!resSnap.exists()) return;
-
-    const resData = resSnap.data() as Reservation;
+    const totalDebits = metrics.grossCharges;
+    const totalCredits = metrics.effectiveCredits;
+    const totalPaid = metrics.totalPayments;
+    const ledgerBalance = metrics.expectedBalance;
+    const nextTotalAmount =
+      metrics.netChargesBeforeDiscounts > 0
+        ? metrics.netChargesBeforeDiscounts
+        : (resData.totalAmount || 0);
 
     let paymentStatus: Reservation['paymentStatus'] = 'unpaid';
     if (ledgerBalance <= 0.01 && (totalPaid > 0 || totalCredits > 0 || totalDebits > 0)) {
@@ -892,7 +876,7 @@ export const recalculateReservationAccountFromLedger = async (
     await database.safeUpdate(resRef, {
       ledgerBalance,
       paidAmount: totalPaid,
-      totalAmount: totalDebits > 0 ? totalDebits : (resData.totalAmount || 0),
+      totalAmount: nextTotalAmount,
       paymentStatus,
       financialStatus
     }, {
@@ -904,10 +888,28 @@ export const recalculateReservationAccountFromLedger = async (
 
     if (resData.guestId) {
       const guestRef = doc(db, 'hotels', hotelId, 'guests', resData.guestId);
-      const guestSnap = await getDoc(guestRef);
+      const [guestSnap, guestResSnap] = await Promise.all([
+        getDoc(guestRef),
+        getDocs(query(collection(db, 'hotels', hotelId, 'reservations'), where('guestId', '==', resData.guestId))),
+      ]);
       if (guestSnap.exists()) {
+        const guestLedgerBalance =
+          guestResSnap.docs.length > 0
+            ? Number(
+                guestResSnap.docs
+                  .reduce((sum, d) => {
+                    const dData = d.data() as Reservation;
+                    if (d.id === reservationId) return sum + ledgerBalance;
+                    if (dData.status === 'cancelled' || dData.status === 'no_show') {
+                      return sum + (Number(dData.ledgerBalance) || 0);
+                    }
+                    return sum + (Number(dData.ledgerBalance) || 0);
+                  }, 0)
+                  .toFixed(2)
+              )
+            : ledgerBalance;
         await database.safeUpdate(guestRef, {
-          ledgerBalance
+          ledgerBalance: guestLedgerBalance
         }, {
           hotelId,
           module: 'Guest',
@@ -1683,7 +1685,10 @@ export const reconcileAndRepairReservationFinancials = async (
     }
   }
 
-  const nightlyRate = BillingEngine.getNightlyRate(res, effectiveHotel, ledgerEntries);
+  const isTransferredRes = hasReservationRoomTransfer(res, effectiveHotel, ledgerEntries);
+  const nightlyRate = isTransferredRes
+    ? (BillingEngine.getOverstayNightlyRate(res, effectiveHotel, ledgerEntries) || BillingEngine.getNightlyRate(res, effectiveHotel, ledgerEntries))
+    : BillingEngine.getNightlyRate(res, effectiveHotel, ledgerEntries);
 
   const duplicateIds: string[] = [];
 
@@ -1815,48 +1820,32 @@ export const reconcileAndRepairReservationFinancials = async (
   }
 
   // Remaining clean ledger entries
-  const cleanEntries = ledgerEntries.filter(e => !duplicateIds.includes((e as any).firestoreId || e.id));
+  const cleanEntries = ledgerEntries.filter(
+    e => !duplicateIds.includes((e as any).firestoreId || e.id) && validateLedgerTransaction(e).isValid
+  );
 
-  // Calculate authoritative balances according to RULE 2:
-  // Expected Balance = SUM(All Charges) - SUM(All Payments) - SUM(All Credits)
-  let totalCharges = 0;
-  let totalPayments = 0;
-  let totalCredits = 0;
-  let totalRefunds = 0;
-  let totalPaid = 0;
-
-  cleanEntries.forEach(e => {
-    if (e.type === 'debit') {
-      if (e.category === 'refund') {
-        totalRefunds += e.amount;
-        totalPaid -= e.amount;
-      } else {
-        totalCharges += e.amount;
-      }
-    } else if (e.type === 'credit') {
-      const cat = (e.category || '').toLowerCase();
-      if (cat === 'payment' || cat === 'transfer' || cat === 'city_ledger' || cat === 'corporate' || cat === 'discount') {
-        totalCredits += e.amount;
-        if (cat === 'payment') {
-          totalPaid += e.amount;
-        }
-      }
-    }
+  // Calculate authoritative balances using unified ledger totals (nets out reversed transfer upgrades,
+  // includes rate-adjustment & reversal credits, excludes non-cash credits from paidAmount)
+  const metrics = computeReconciledLedgerTotals(cleanEntries, {
+    currentRoomNumber: res.roomNumber,
+    reservationStatus: res.status,
   });
 
-  totalCharges = Number(totalCharges.toFixed(2));
-  totalCredits = Number(totalCredits.toFixed(2));
-  totalRefunds = Number(totalRefunds.toFixed(2));
-  totalPayments = Math.max(0, Number(totalPaid.toFixed(2)));
-  const netCredits = Math.max(0, Number((totalCredits - totalRefunds).toFixed(2)));
-  const expectedBalance = Number((totalCharges - netCredits).toFixed(2));
+  const totalCharges = metrics.grossCharges;
+  const totalCredits = metrics.effectiveCredits;
+  const totalPayments = metrics.totalPayments;
+  const expectedBalance = metrics.expectedBalance;
+  const reconciledTotalAmount =
+    metrics.netChargesBeforeDiscounts > 0
+      ? metrics.netChargesBeforeDiscounts
+      : (res.totalAmount || 0);
   const previousStoredBalance = res.ledgerBalance || 0;
   const discrepancy = Number((previousStoredBalance - expectedBalance).toFixed(2));
 
   // Update reservation document with authoritative reconciled numbers
   await database.safeUpdate(resRef, {
     ledgerBalance: expectedBalance,
-    totalAmount: totalCharges,
+    totalAmount: reconciledTotalAmount,
     paidAmount: totalPayments,
     nightlyRate,
     nights: bookedNights,
@@ -1873,15 +1862,30 @@ export const reconcileAndRepairReservationFinancials = async (
   // Update guest document
   if (res.guestId) {
     const guestRef = doc(db, 'hotels', hotelId, 'guests', res.guestId);
-    const guestSnap = await getDoc(guestRef);
+    const [guestSnap, guestResSnap] = await Promise.all([
+      getDoc(guestRef),
+      getDocs(query(collection(db, 'hotels', hotelId, 'reservations'), where('guestId', '==', res.guestId))),
+    ]);
     if (guestSnap.exists()) {
+      const guestLedgerBalance =
+        guestResSnap.docs.length > 0
+          ? Number(
+              guestResSnap.docs
+                .reduce((sum, d) => {
+                  const dData = d.data() as Reservation;
+                  if (d.id === reservationId) return sum + expectedBalance;
+                  return sum + (Number(dData.ledgerBalance) || 0);
+                }, 0)
+                .toFixed(2)
+            )
+          : expectedBalance;
       await database.safeUpdate(guestRef, {
-        ledgerBalance: expectedBalance
+        ledgerBalance: guestLedgerBalance
       }, {
         hotelId,
         module: 'Guest',
         action: 'GUEST_BALANCE_RECONCILE',
-        details: `Reconciled guest ${res.guestId} ledger balance to ${expectedBalance}`
+        details: `Reconciled guest ${res.guestId} ledger balance to ${guestLedgerBalance}`
       });
     }
   }

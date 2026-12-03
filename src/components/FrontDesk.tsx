@@ -2075,7 +2075,13 @@ export function FrontDesk() {
 
     if (eligibleReservations.length === 1) {
       const targetRes = eligibleReservations[0];
-      const policy = canCheckout(hotel, profile, targetRes, undefined, customRoles);
+      const policy = canCheckout(
+        hotelWithCatalog,
+        profile,
+        targetRes,
+        ledgerEntries.filter(e => e.reservationId === targetRes.id),
+        customRoles
+      );
       if (!policy.allowed) {
         showPolicyBlockedToast(policy, 'Check-out denied by hotel policy');
         return;
@@ -2093,7 +2099,13 @@ export function FrontDesk() {
       let skippedCount = 0;
 
       for (const res of eligibleReservations) {
-        const policy = canCheckout(hotel, profile, res, undefined, customRoles);
+        const policy = canCheckout(
+          hotelWithCatalog,
+          profile,
+          res,
+          ledgerEntries.filter(e => e.reservationId === res.id),
+          customRoles
+        );
         if (!policy.allowed) {
           skippedCount++;
           continue;
@@ -2787,7 +2799,13 @@ export function FrontDesk() {
     }
 
     if (status === 'checked_out') {
-      const policy = canCheckout(hotel, profile, res, undefined, customRoles);
+      const policy = canCheckout(
+        hotelWithCatalog,
+        profile,
+        res,
+        ledgerEntries.filter(e => e.reservationId === res.id),
+        customRoles
+      );
       if (!policy.allowed) {
         showPolicyBlockedToast(policy, 'Check-out denied by hotel policy');
         return;
@@ -3035,9 +3053,13 @@ export function FrontDesk() {
         await reconcileAndRepairReservationFinancials(hotel.id, res.id);
         await processAutomatedBillingForReservation(hotel, res, profile.uid, now);
 
-        // 2. Read true authoritative reconciled balance directly from database
-        const freshResSnap = await getDoc(resRef);
+        // 2. Read true authoritative reconciled balance & ledger directly from database
+        const [freshResSnap, freshLedgerSnap] = await Promise.all([
+          getDoc(resRef),
+          getDocs(query(collection(db, 'hotels', hotel.id, 'ledger'), where('reservationId', '==', res.id))),
+        ]);
         const freshResData = { ...(freshResSnap.data() || res), id: freshResSnap.id } as Reservation;
+        const freshLedger = freshLedgerSnap.docs.map(d => ({ id: d.id, ...d.data() } as LedgerEntry));
         
         // Calculate current ledger balance
         const outstandingBalance = freshResData.ledgerBalance || 0;
@@ -3048,7 +3070,13 @@ export function FrontDesk() {
         let blockMessage = '';
 
         if (!res.corporateId && outstandingBalance > 0.01) {
-          const policyResult = canCheckout(hotel, profile, { ...freshResData, ledgerBalance: outstandingBalance }, undefined, customRoles);
+          const policyResult = canCheckout(
+            hotelWithCatalog,
+            profile,
+            { ...freshResData, ledgerBalance: outstandingBalance },
+            freshLedger,
+            customRoles
+          );
           if (!policyResult.allowed) {
             blockCheckout = true;
             blockMessage = policyResult.message || `Full payment is required before checkout. Outstanding balance is ${formatCurrency(outstandingBalance, currency, exchangeRate)}.`;
@@ -5679,7 +5707,13 @@ export function FrontDesk() {
                     )}
                     {checkOutEligible.length > 0 && canCheckOutPerm && (() => {
                       const singlePolicy = checkOutEligible.length === 1
-                        ? canCheckout(hotel, profile, checkOutEligible[0], undefined, customRoles)
+                        ? canCheckout(
+                            hotelWithCatalog,
+                            profile,
+                            checkOutEligible[0],
+                            ledgerEntries.filter(e => e.reservationId === checkOutEligible[0].id),
+                            customRoles
+                          )
                         : null;
                       const isSingleBlocked = singlePolicy ? !singlePolicy.allowed : false;
                       return (
@@ -6182,8 +6216,8 @@ export function FrontDesk() {
                     <div className="flex flex-col">
                       <span className="font-bold text-zinc-50">
                         {formatCurrency(
-                          (billing.totalRateAdjustments || 0) < 0
-                            ? Math.max(0, billing.totalCharges + (billing.totalRateAdjustments || 0))
+                          (billing.totalRateAdjustments || 0) > 0
+                            ? Math.max(0, billing.totalCharges - (billing.totalRateAdjustments || 0))
                             : billing.totalCharges,
                           currency,
                           exchangeRate
@@ -6251,6 +6285,9 @@ export function FrontDesk() {
                                   {totalRateAdj < 0 ? 'Rate Adj:' : 'Rate Adj (Upgrade):'}{' '}
                                   {totalRateAdj > 0 ? '+' : ''}
                                   {formatCurrency(totalRateAdj, currency, exchangeRate)}
+                                  {billing.netCharges !== undefined && (
+                                    <span className="text-zinc-400"> • Net: {formatCurrency(billing.netCharges, currency, exchangeRate)}</span>
+                                  )}
                                 </span>
                               </div>
                             )}
@@ -6442,7 +6479,7 @@ export function FrontDesk() {
                                 );
                               })()}
                               {(hasPermission(profile, 'check_out_guests', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (() => {
-                                const policy = canCheckout(hotel, profile, res, undefined, customRoles);
+                                const policy = canCheckout(hotelWithCatalog, profile, res, resLedger, customRoles);
                                 const isBlocked = !policy.allowed;
                                 return (
                                   <button 
@@ -7502,7 +7539,13 @@ export function FrontDesk() {
                   Cancel
                 </button>
                 {(() => {
-                  const policy = canCheckout(hotel, profile, checkoutPreviewRes, undefined, customRoles);
+                  const policy = canCheckout(
+                    hotelWithCatalog,
+                    profile,
+                    checkoutPreviewRes,
+                    ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id),
+                    customRoles
+                  );
                   const isBlocked = !policy.allowed;
                   
                   return (

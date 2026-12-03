@@ -2603,7 +2603,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                       <span className="text-zinc-200 font-bold font-mono">
                         {formatCurrency(
                           folioSummary.rateAdjustments !== 0
-                            ? Math.max(0, totalDebits - folioSummary.rateAdjustmentIncreases)
+                            ? Math.max(0, totalDebits - Math.max(0, folioSummary.rateAdjustments))
                             : totalDebits,
                           currency,
                           exchangeRate
@@ -2631,7 +2631,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                           <span className="text-zinc-300 font-semibold">Net Stay Charges</span>
                           <span className="text-zinc-100 font-bold font-mono">
                             {formatCurrency(
-                              Math.max(0, totalDebits - folioSummary.rateAdjustmentReductions - folioSummary.discounts),
+                              Math.max(0, totalDebits - Math.max(0, -folioSummary.rateAdjustments) - folioSummary.discounts),
                               currency,
                               exchangeRate
                             )}

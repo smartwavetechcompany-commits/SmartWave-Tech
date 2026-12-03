@@ -758,3 +758,61 @@ export function computeFolioSummary(
     hasEntries: validEntries.length > 0,
   };
 }
+
+export interface ReconciledLedgerTotals {
+  grossCharges: number;
+  netChargesBeforeDiscounts: number;
+  netCharges: number;
+  reversedUpgradeAmount: number;
+  effectiveCredits: number;
+  totalPayments: number;
+  totalRefunds: number;
+  rateAdjustments: number;
+  reversals: number;
+  discounts: number;
+  cityLedgerTransfers: number;
+  expectedBalance: number;
+}
+
+/**
+ * Pure single source of truth for persisted & reconciled reservation financial totals.
+ * Nets out cancelled/reversed intermediate room-transfer upgrade debit/credit pairs,
+ * includes rate-adjustment & reversal credits in balance due, and counts only real money
+ * payments (never rate adjustments, reversals, discounts, or transfers) in totalPayments.
+ */
+export function computeReconciledLedgerTotals(
+  ledgerEntries: Array<Record<string, any>> = [],
+  options: ComputeFolioSummaryOptions = {}
+): ReconciledLedgerTotals {
+  const summary = computeFolioSummary(ledgerEntries, options);
+  const reversedUpgradeAmount = round2(
+    Math.min(summary.rateAdjustmentIncreases, summary.rateAdjustmentReductions)
+  );
+  const grossCharges = round2(
+    Math.max(0, summary.grossTotal + Math.max(0, summary.rateAdjustments))
+  );
+  const netChargesBeforeDiscounts = round2(
+    Math.max(0, summary.grossTotal + summary.rateAdjustments)
+  );
+  const effectiveCredits = round2(
+    Math.max(0, summary.rawLedgerCredits - reversedUpgradeAmount)
+  );
+  const totalRefunds = round2(summary.refunds + summary.linkedRoomAllocations);
+  const totalPayments = round2(Math.max(0, summary.paymentsReceived - totalRefunds));
+
+  return {
+    grossCharges,
+    netChargesBeforeDiscounts,
+    netCharges: summary.netCharges,
+    reversedUpgradeAmount,
+    effectiveCredits,
+    totalPayments,
+    totalRefunds,
+    rateAdjustments: summary.rateAdjustments,
+    reversals: summary.reversals,
+    discounts: summary.discounts,
+    cityLedgerTransfers: summary.cityLedgerTransfers,
+    expectedBalance: summary.balanceDue,
+  };
+}
+

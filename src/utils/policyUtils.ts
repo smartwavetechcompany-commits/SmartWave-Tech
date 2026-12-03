@@ -124,7 +124,7 @@ export const canCheckout = (
   if (!settings) return { allowed: true }; // Default behavior
 
 
-  const outstandingBalance = getReservationLiveBalance(reservation, hotel);
+  const outstandingBalance = getReservationLiveBalance(reservation, hotel, ledgerEntries);
 
   // Scenario 1: Guest Has Fully Paid
   if (outstandingBalance <= 0.01) {

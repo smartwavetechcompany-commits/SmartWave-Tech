@@ -291,8 +291,8 @@ test('2. Part 2: Folio, Account, and Booking/Live Balance reconcile Res #SF6QLW 
   assert.equal(account.totalRateAdjustments, -19700);
   assert.equal(account.netCharges, 263600);
   assert.equal(account.netAmountDue, 193600);
-  // Section 6 (untouched): ledgerDebitsSum preserves Odyssey Suite debit (₦2,654,500)
-  assert.equal(account.totalCharges, 2654500);
+  // Normalized gross charges exclude reversed Odyssey Suite upgrade debit (₦283,300 = 141,500 + 121,800 + 20,000)
+  assert.equal(account.totalCharges, 283300);
 
   const summary = computeFolioSummary(ledger, {
     currentRoomNumber: reservation.roomNumber,
