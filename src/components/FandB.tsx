@@ -21,6 +21,7 @@ import { notifyPlatformEvent } from '../services/transactionalEmailClient';
 import { printDocument, generatePdfExport } from '../utils/printUtils';
 import { getTransferInfoForReservation } from '../utils/fnbRoomTransferPresentation';
 import { RoomTransferActivityLogItem } from '../utils/receiptRoomTransferPresentation';
+import { resolveOrderFinancialPresentation } from '../utils/fnbOrderFinancialPresentation';
 import { 
   ChefHat, 
   Clock, 
@@ -1795,81 +1796,23 @@ export function FandB() {
   }, []);
 
   const getOrderPaymentBreakdown = React.useCallback((o: KitchenOrder) => {
-    const orderTotal = o.totalAmount || o.price || 0;
-    const paymentsList = Array.isArray(o.payments) ? o.payments : [];
-
-    const outletPayments = paymentsList.filter(
-      p => p.method !== 'room' && !isFrontDeskPayment(p) && (p.amount || 0) > 0
-    );
-    const frontDeskPayments = paymentsList.filter(
-      p => p.method !== 'room' && isFrontDeskPayment(p) && (p.amount || 0) > 0
-    );
-
-    const outletCash = outletPayments.filter(p => p.method === 'cash').reduce((s, p) => s + (p.amount || 0), 0);
-    const outletCard = outletPayments.filter(p => p.method === 'card').reduce((s, p) => s + (p.amount || 0), 0);
-    const outletTransfer = outletPayments.filter(p => p.method === 'transfer').reduce((s, p) => s + (p.amount || 0), 0);
-    const outletOther = outletPayments
-      .filter(p => p.method !== 'cash' && p.method !== 'card' && p.method !== 'transfer')
-      .reduce((s, p) => s + (p.amount || 0), 0);
-    const outletSum = outletCash + outletCard + outletTransfer + outletOther;
-
-    const roomFromArray = paymentsList
-      .filter(p => p.method === 'room')
-      .reduce((s, p) => s + (p.amount || 0), 0);
-    const frontDeskSettled = frontDeskPayments.reduce((s, p) => s + (p.amount || 0), 0);
-
-    const legacyIsRoomOrder =
-      paymentsList.length === 0 &&
-      o.roomChargedAmount === undefined &&
-      (o.paymentMethod === 'room' || o.financialStatus === 'posted_to_room');
-
-    const rawRoomCharged = o.roomChargedAmount !== undefined
-      ? o.roomChargedAmount
-      : (paymentsList.length > 0
-          ? roomFromArray
-          : (legacyIsRoomOrder ? Math.max(0, orderTotal - (o.directPaidAmount || 0)) : 0));
-    const roomCharged = Math.max(rawRoomCharged, frontDeskSettled);
-
-    let directPaid = 0;
-    let cash = outletCash;
-    let card = outletCard;
-    let transfer = outletTransfer;
-
-    if (paymentsList.length > 0) {
-      // payments array is authoritative: never fall back to o.directPaidAmount if payments only contain room / Front Desk entries
-      directPaid = outletSum;
-    } else if (o.directPaidAmount !== undefined) {
-      directPaid = o.directPaidAmount;
-      if (directPaid > 0) {
-        const m = o.paymentMethod === 'room' ? 'cash' : (o.paymentMethod || 'cash');
-        if (m === 'cash') cash = directPaid;
-        else if (m === 'card') card = directPaid;
-        else if (m === 'transfer') transfer = directPaid;
-      }
-    } else if (o.paidAmount !== undefined && o.paidAmount > 0 && o.paymentMethod !== 'room' && frontDeskSettled === 0 && o.financialStatus !== 'posted_to_room') {
-      directPaid = o.paidAmount;
-      const m = o.paymentMethod || 'cash';
-      if (m === 'cash') cash = directPaid;
-      else if (m === 'card') card = directPaid;
-      else if (m === 'transfer') transfer = directPaid;
-    } else if (roomCharged === 0 && frontDeskSettled === 0 && o.status === 'paid' && o.paymentMethod !== 'room') {
-      directPaid = orderTotal;
-      const m = o.paymentMethod || 'cash';
-      if (m === 'cash') cash = directPaid;
-      else if (m === 'card') card = directPaid;
-      else if (m === 'transfer') transfer = directPaid;
-    }
-
+    const resList = allReservationsForTransfer.length > 0 ? allReservationsForTransfer : reservations;
+    const resolved = resolveOrderFinancialPresentation(o, resList);
     return {
-      orderTotal,
-      cash,
-      card,
-      transfer,
-      directPaid,
-      roomCharged,
-      frontDeskSettled
+      orderTotal: resolved.orderTotal,
+      cash: resolved.cash,
+      card: resolved.card,
+      transfer: resolved.transfer,
+      deposit: resolved.deposit,
+      otherOutlet: resolved.otherOutlet,
+      directPaid: resolved.directPaid,
+      roomCharged: resolved.roomCharged,
+      frontDeskSettled: resolved.frontDeskSettled,
+      roomPendingOnFolio: resolved.roomPendingOnFolio,
+      totalPaidOrSettled: resolved.totalPaidOrSettled,
+      isCompletelySettled: resolved.isCompletelySettled,
     };
-  }, [isFrontDeskPayment]);
+  }, [allReservationsForTransfer, reservations]);
 
   const isOrderHandledByUser = React.useCallback((o: KitchenOrder) => {
     if (!profile?.uid) return false;
@@ -1924,15 +1867,17 @@ export function FandB() {
     let totalCash = 0;
     let totalCard = 0;
     let totalTransfer = 0;
+    let totalDeposit = 0;
     let totalRoomCharged = 0;
 
     for (const o of matchingOrders) {
-      const { orderTotal, cash, card, transfer, directPaid, roomCharged } = getOrderPaymentBreakdown(o);
+      const { orderTotal, cash, card, transfer, deposit, directPaid, roomCharged } = getOrderPaymentBreakdown(o);
       totalGenerated += orderTotal;
       totalDirectPaid += directPaid;
       totalCash += cash;
       totalCard += card;
       totalTransfer += transfer;
+      totalDeposit += deposit;
       totalRoomCharged += roomCharged;
     }
 
@@ -1945,6 +1890,7 @@ export function FandB() {
       totalCash,
       totalCard,
       totalTransfer,
+      totalDeposit,
       totalRoomCharged,
       byOutlet: Object.values(byOutlet).sort((a, b) => b.total - a.total)
     };
@@ -2485,48 +2431,18 @@ export function FandB() {
                 </div>
               ) : (
                 paginatedOrders.map((order) => {
-                  const orderTotal = order.totalAmount || order.price || 0;
-                  
-                  // Gather payments
-                  let paymentsList: { amount: number; method: string; settlementSource?: string; reference?: string }[] = [];
-                  if (Array.isArray(order.payments) && order.payments.length > 0) {
-                    paymentsList = order.payments;
-                  } else if (order.paidAmount !== undefined && order.paidAmount > 0) {
-                    paymentsList = [{ amount: order.paidAmount, method: order.paymentMethod || 'cash' }];
-                    if (order.paymentMethod === 'room' && order.paidAmount < orderTotal) {
-                      paymentsList.push({ amount: orderTotal - order.paidAmount, method: 'room' });
-                    }
-                  } else if (order.paymentMethod) {
-                    paymentsList = [{ amount: orderTotal, method: order.paymentMethod }];
-                  }
-
-                  // 1. Direct payments collected at F&B outlet (cash, transfer, card, POS)
-                  const outletDirectPaid = paymentsList
-                    .filter(p => p.method !== 'room' && !isFrontDeskPayment(p))
-                    .reduce((sum, p) => sum + (p.amount || 0), 0);
-
-                  // 2. Portion settled via Front Desk room folio payment
-                  const frontDeskSettled = paymentsList
-                    .filter(p => isFrontDeskPayment(p))
-                    .reduce((sum, p) => sum + (p.amount || 0), 0);
-
-                  // 3. Portion charged to room folio (preserve Front Desk settled portion even if roomChargedAmount was cleared)
-                  const rawRoomCharged = order.roomChargedAmount !== undefined
-                    ? order.roomChargedAmount
-                    : paymentsList.filter(p => p.method === 'room').reduce((sum, p) => sum + (p.amount || 0), 0);
-                  const roomCharged = Math.max(rawRoomCharged, frontDeskSettled);
-
-                  // Total payments received for this order (capped at orderTotal)
-                  const totalPaidByGuest = Math.min(orderTotal, outletDirectPaid + frontDeskSettled);
-                  const isCompletelySettled = (outletDirectPaid + frontDeskSettled >= orderTotal - 0.01) || order.financialStatus === 'paid' || order.status === 'paid';
-
-                  // Change owed is STRICTLY excess cash tendered at the outlet
-                  const weOweGuest = Math.max(0, outletDirectPaid - orderTotal);
-
-                  // Accounted at checkout vs remaining
-                  const totalAccounted = outletDirectPaid + roomCharged + frontDeskSettled;
-                  const unsettledBalance = isCompletelySettled ? 0 : Math.max(0, orderTotal - (outletDirectPaid + frontDeskSettled));
-                  const balanceOwing = isCompletelySettled || unsettledBalance <= 0.01 ? 0 : Math.max(0, orderTotal - totalAccounted);
+                  const resList = allReservationsForTransfer.length > 0 ? allReservationsForTransfer : reservations;
+                  const resolved = resolveOrderFinancialPresentation(order, resList);
+                  const orderTotal = resolved.orderTotal;
+                  const outletDirectPaid = resolved.directPaid;
+                  const frontDeskSettled = resolved.frontDeskSettled;
+                  const roomCharged = resolved.roomCharged;
+                  const roomPendingOnFolio = resolved.roomPendingOnFolio;
+                  const totalPaidByGuest = resolved.totalPaidOrSettled;
+                  const isCompletelySettled = resolved.isCompletelySettled;
+                  const weOweGuest = resolved.weOweGuest;
+                  const unsettledBalance = isCompletelySettled ? 0 : resolved.balanceDue;
+                  const balanceOwing = resolved.balanceOwingUnposted;
                   const orderTransferInfo = resolveTransferInfo({
                     reservationId: order.reservationId,
                     orderRoomNumber: order.roomNumber,
@@ -2665,50 +2581,75 @@ export function FandB() {
                                   <span className="text-sm font-black text-emerald-400">{formatCurrency(orderTotal, currency, exchangeRate)}</span>
                                 </div>
 
-                                <div className="text-zinc-400">
-                                  <div className="flex items-center justify-between">
-                                    <span className="text-[10px] font-semibold uppercase tracking-wider">Amount Paid</span>
-                                    <span className={cn("font-bold text-xs", totalPaidByGuest > 0 ? "text-emerald-400" : "text-zinc-500")}>
-                                      {formatCurrency(totalPaidByGuest, currency, exchangeRate)}
-                                    </span>
-                                  </div>
-                                  {paymentsList.filter(p => p.method !== 'room' && (p.amount || 0) > 0).length > 0 && (
-                                    <div className="flex flex-wrap gap-1 mt-1 justify-end">
-                                      {paymentsList.filter(p => p.method !== 'room' && (p.amount || 0) > 0).map((p: any, idx: number) => {
-                                        const isFD = p.settlementSource === 'Front Desk' || (p.reference && String(p.reference).includes('Front Desk'));
-                                        return (
+                                {(outletDirectPaid > 0 || !resolved.hasRoomLinkage) && (
+                                  <div className="text-zinc-400">
+                                    <div className="flex items-center justify-between">
+                                      <span className="text-[10px] font-semibold uppercase tracking-wider">Paid at Outlet</span>
+                                      <span className={cn("font-bold text-xs", outletDirectPaid > 0 ? "text-emerald-400" : "text-zinc-500")}>
+                                        {formatCurrency(outletDirectPaid, currency, exchangeRate)}
+                                      </span>
+                                    </div>
+                                    {resolved.outletPayments.length > 0 && (
+                                      <div className="flex flex-wrap gap-1 mt-1 justify-end">
+                                        {resolved.outletPayments.map((p, idx) => (
                                           <span key={idx} className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-800 text-[9px] text-zinc-300 border border-zinc-750">
                                             <span className="capitalize">{p.method}</span>
-                                            <span className={cn(
-                                              "text-[8px] font-bold px-1 rounded",
-                                              isFD ? "bg-blue-500/20 text-blue-400" : "bg-zinc-700 text-emerald-400"
-                                            )}>
-                                              {isFD ? 'Front Desk' : (p.settlementSource || 'F&B Outlet')}
+                                            <span className="text-[8px] font-bold px-1 rounded bg-zinc-700 text-emerald-400">
+                                              {p.settlementSource || 'F&B Outlet'}
                                             </span>
                                           </span>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
 
                                 {roomCharged > 0 && (
-                                  <div className="flex items-center justify-between text-zinc-400">
-                                    <span className="text-[10px] font-semibold uppercase tracking-wider">Charged to Room</span>
-                                    <span className="font-bold text-xs text-blue-400">
-                                      {formatCurrency(roomCharged, currency, exchangeRate)}
+                                  <div className="text-zinc-400">
+                                    <div className="flex items-center justify-between">
+                                      <span className="text-[10px] font-semibold uppercase tracking-wider">Charged to Room</span>
+                                      <span className="font-bold text-xs text-blue-400">
+                                        {formatCurrency(roomCharged, currency, exchangeRate)}
+                                      </span>
+                                    </div>
+                                    <div className="flex flex-wrap gap-1 mt-1 justify-end">
+                                      {frontDeskSettled > 0 && (
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-500/10 text-[9px] text-blue-300 border border-blue-500/20">
+                                          Settled at Front Desk: {formatCurrency(frontDeskSettled, currency, exchangeRate)}
+                                        </span>
+                                      )}
+                                      {roomPendingOnFolio > 0.01 && (
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-[9px] text-amber-300 border border-amber-500/20">
+                                          Pending on Folio: {formatCurrency(roomPendingOnFolio, currency, exchangeRate)}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {totalPaidByGuest > 0 && (roomCharged > 0 || !isCompletelySettled) && (
+                                  <div className="flex items-center justify-between text-zinc-300 pt-1 border-t border-zinc-800/40">
+                                    <span className="text-[10px] font-bold uppercase tracking-wider">Total Paid / Settled</span>
+                                    <span className="font-black text-xs text-emerald-400">
+                                      {formatCurrency(totalPaidByGuest, currency, exchangeRate)}
                                     </span>
                                   </div>
                                 )}
 
-                                {isCompletelySettled || unsettledBalance <= 0.01 ? (
+                                {isCompletelySettled ? (
                                   <div className="flex items-center justify-between p-1.5 mt-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
                                     <span className="flex items-center gap-1">
                                       <CheckCircle2 size={12} /> Completely Settled
                                     </span>
-                                    <span>{frontDeskSettled > 0 ? 'Settled via Front Desk' : 'Fully Paid'}</span>
+                                    <span>
+                                      {frontDeskSettled > 0 && outletDirectPaid > 0
+                                        ? 'Outlet & Front Desk'
+                                        : frontDeskSettled > 0
+                                        ? 'Settled via Front Desk'
+                                        : 'Fully Paid'}
+                                    </span>
                                   </div>
-                                ) : balanceOwing > 0 ? (
+                                ) : balanceOwing > 0.01 ? (
                                   <div className="flex items-center justify-between p-2 mt-1 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 font-bold">
                                     <span className="text-[10px] uppercase tracking-wider flex items-center gap-1">
                                       <AlertCircle size={12} /> Owing / Balance Due
@@ -2728,7 +2669,7 @@ export function FandB() {
                                       </button>
                                     </div>
                                   </div>
-                                ) : roomCharged > 0 && !isCompletelySettled ? (
+                                ) : roomPendingOnFolio > 0.01 ? (
                                   <div className="flex items-center justify-between p-2 mt-1 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400 font-bold">
                                     <div className="flex flex-col">
                                       <span className="text-[10px] uppercase tracking-wider flex items-center gap-1 font-bold text-amber-400">
@@ -2753,7 +2694,7 @@ export function FandB() {
                                       </button>
                                     </div>
                                   </div>
-                                ) : weOweGuest > 0 ? (
+                                ) : weOweGuest > 0.01 ? (
                                   <div className="flex items-center justify-between p-2 mt-1 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-400 font-bold">
                                     <span className="text-[10px] uppercase tracking-wider flex items-center gap-1">
                                       <CheckCircle2 size={12} /> We Owe Guest (Change)
@@ -3028,7 +2969,7 @@ export function FandB() {
                   </div>
                   <div className="text-2xl font-black text-emerald-400">{formatCurrency(myScopedStats.totalDirectPaid, currency, exchangeRate)}</div>
                   <div className="text-[10px] text-zinc-500 mt-1">
-                    Cash: {formatCurrency(myScopedStats.totalCash, currency, exchangeRate)} · Card: {formatCurrency(myScopedStats.totalCard, currency, exchangeRate)} · Transfer: {formatCurrency(myScopedStats.totalTransfer, currency, exchangeRate)}
+                    Cash: {formatCurrency(myScopedStats.totalCash, currency, exchangeRate)} · Card: {formatCurrency(myScopedStats.totalCard, currency, exchangeRate)} · Transfer: {formatCurrency(myScopedStats.totalTransfer, currency, exchangeRate)}{myScopedStats.totalDeposit > 0 ? ` · Deposit: ${formatCurrency(myScopedStats.totalDeposit, currency, exchangeRate)}` : ''}
                   </div>
                 </div>
 
@@ -3296,7 +3237,7 @@ export function FandB() {
               const bd = getOrderPaymentBreakdown(o);
               return acc + Math.min(bd.roomCharged, bd.frontDeskSettled);
             }, 0);
-            const totalRoomPending = Math.max(0, totalRoomCharged - totalRoomSettledFD);
+            const totalRoomPending = validOrders.reduce((acc, o) => acc + getOrderPaymentBreakdown(o).roomPendingOnFolio, 0);
             const totalVoided = rangeOrders.filter(o => o.status === 'cancelled').reduce((acc, o) => acc + (o.totalAmount || o.price || 0), 0);
 
             return (
@@ -3316,7 +3257,7 @@ export function FandB() {
                     <DollarSign size={16} className="text-emerald-400" />
                   </div>
                   <div className="text-2xl font-black text-emerald-400">{formatCurrency(totalDirectPaid, currency, exchangeRate)}</div>
-                  <div className="text-[10px] text-zinc-500 mt-1">Cash, Card & Transfer at POS</div>
+                  <div className="text-[10px] text-zinc-500 mt-1">Cash, Card, Transfer &amp; Deposit at POS</div>
                 </div>
 
                 <div className="bg-zinc-900 border border-zinc-800 p-5 rounded-2xl">
@@ -3363,6 +3304,7 @@ export function FandB() {
               cash: number;
               card: number;
               transfer: number;
+              deposit: number;
               direct: number;
               room: number;
               total: number;
@@ -3386,18 +3328,20 @@ export function FandB() {
                   cash: 0,
                   card: 0,
                   transfer: 0,
+                  deposit: 0,
                   direct: 0,
                   room: 0,
                   total: 0
                 };
               }
 
-              const { orderTotal, cash, card, transfer, directPaid, roomCharged } = getOrderPaymentBreakdown(order);
+              const { orderTotal, cash, card, transfer, deposit, directPaid, roomCharged } = getOrderPaymentBreakdown(order);
 
               userOutletMap[key].count += 1;
               userOutletMap[key].cash += cash;
               userOutletMap[key].card += card;
               userOutletMap[key].transfer += transfer;
+              userOutletMap[key].deposit += deposit;
               userOutletMap[key].direct += directPaid;
               userOutletMap[key].room += roomCharged;
               userOutletMap[key].total += orderTotal;
@@ -3537,6 +3481,7 @@ export function FandB() {
                             Cash: r.cash,
                             Card: r.card,
                             Transfer: r.transfer,
+                            Deposit: r.deposit,
                             'Direct POS Total': r.direct,
                             'Room Charges': r.room,
                             'Total Generated': r.total
@@ -3559,6 +3504,7 @@ export function FandB() {
                           <th className="p-4 text-right">Cash</th>
                           <th className="p-4 text-right">Card</th>
                           <th className="p-4 text-right">Transfer</th>
+                          <th className="p-4 text-right">Deposit</th>
                           <th className="p-4 text-right">Direct POS</th>
                           <th className="p-4 text-right">Room Charge</th>
                           <th className="p-4 text-right">Total Generated</th>
@@ -3567,7 +3513,7 @@ export function FandB() {
                       <tbody className="divide-y divide-zinc-800 text-zinc-300">
                         {pagedUserOutletRows.length === 0 ? (
                           <tr>
-                            <td colSpan={9} className="p-8 text-center text-zinc-500">No user outlet sales found for this period.</td>
+                            <td colSpan={10} className="p-8 text-center text-zinc-500">No user outlet sales found for this period.</td>
                           </tr>
                         ) : pagedUserOutletRows.map(row => (
                           <tr key={row.key} className="hover:bg-zinc-800/40 transition-colors">
@@ -3581,6 +3527,7 @@ export function FandB() {
                             <td className="p-4 text-right text-zinc-300">{formatCurrency(row.cash, currency, exchangeRate)}</td>
                             <td className="p-4 text-right text-zinc-300">{formatCurrency(row.card, currency, exchangeRate)}</td>
                             <td className="p-4 text-right text-zinc-300">{formatCurrency(row.transfer, currency, exchangeRate)}</td>
+                            <td className="p-4 text-right text-zinc-300">{formatCurrency(row.deposit, currency, exchangeRate)}</td>
                             <td className="p-4 text-right font-bold text-emerald-400">{formatCurrency(row.direct, currency, exchangeRate)}</td>
                             <td className="p-4 text-right font-bold text-amber-400">{formatCurrency(row.room, currency, exchangeRate)}</td>
                             <td className="p-4 text-right font-black text-zinc-100">{formatCurrency(row.total, currency, exchangeRate)}</td>
@@ -3618,11 +3565,12 @@ export function FandB() {
               cash: { count: 0, amount: 0 },
               card: { count: 0, amount: 0 },
               transfer: { count: 0, amount: 0 },
+              deposit: { count: 0, amount: 0 },
               room: { count: 0, amount: 0 }
             };
 
             for (const order of validOrders) {
-              const { cash, card, transfer, roomCharged } = getOrderPaymentBreakdown(order);
+              const { cash, card, transfer, deposit, otherOutlet, roomCharged } = getOrderPaymentBreakdown(order);
               if (cash > 0) {
                 methodTotals.cash.count += 1;
                 methodTotals.cash.amount += cash;
@@ -3634,6 +3582,10 @@ export function FandB() {
               if (transfer > 0) {
                 methodTotals.transfer.count += 1;
                 methodTotals.transfer.amount += transfer;
+              }
+              if (deposit + otherOutlet > 0) {
+                methodTotals.deposit.count += 1;
+                methodTotals.deposit.amount += deposit + otherOutlet;
               }
               if (roomCharged > 0) {
                 methodTotals.room.count += 1;
@@ -3664,6 +3616,7 @@ export function FandB() {
                         { key: 'cash', label: 'Cash', dest: 'F&B Outlet Cash Drawer' },
                         { key: 'card', label: 'Card / POS Terminal', dest: 'F&B Merchant Account' },
                         { key: 'transfer', label: 'Bank Transfer', dest: 'Hotel Corporate Bank Account' },
+                        { key: 'deposit', label: 'Guest Account Deposit (Outlet)', dest: 'Guest Deposit Wallet' },
                         { key: 'room', label: 'Charge to Room Folio', dest: 'Transferred to Front Desk Ledger' }
                       ].map(row => {
                         const data = methodTotals[row.key] || { count: 0, amount: 0 };
@@ -3675,6 +3628,7 @@ export function FandB() {
                               {row.key === 'cash' && <DollarSign size={14} className="text-emerald-400" />}
                               {row.key === 'card' && <CreditCard size={14} className="text-blue-400" />}
                               {row.key === 'transfer' && <RefreshCw size={14} className="text-purple-400" />}
+                              {row.key === 'deposit' && <Wallet size={14} className="text-cyan-400" />}
                               {row.key === 'room' && <Building2 size={14} className="text-amber-400" />}
                               {row.label}
                             </td>
@@ -3811,6 +3765,7 @@ export function FandB() {
                     </thead>
                     <tbody className="divide-y divide-zinc-800 text-zinc-300">
                       {pagedRoomOrders.map(order => {
+                        const bd = getOrderPaymentBreakdown(order);
                         const auditTransferInfo = resolveTransferInfo({
                           reservationId: order.reservationId,
                           orderRoomNumber: order.roomNumber,
@@ -3836,7 +3791,7 @@ export function FandB() {
                           <td className="p-4 text-zinc-300 font-medium">{order.outletName || 'Restaurant'}</td>
                           <td className="p-4 text-zinc-400 max-w-xs truncate">{order.items}</td>
                           <td className="p-4 text-right font-black text-amber-400">
-                            {formatCurrency(getOrderPaymentBreakdown(order).roomCharged || order.totalAmount || order.price, currency, exchangeRate)}
+                            {formatCurrency(bd.roomCharged || order.totalAmount || order.price, currency, exchangeRate)}
                           </td>
                           <td className="p-4 font-mono text-[10px] text-zinc-400">
                             {order.ledgerEntryId ? `LED-${order.ledgerEntryId.slice(-6).toUpperCase()}` : `REF-${order.id.slice(-6).toUpperCase()}`}
@@ -3845,10 +3800,17 @@ export function FandB() {
                             <span className={cn(
                               "px-2 py-0.5 rounded text-[10px] font-bold uppercase",
                               order.status === 'cancelled' ? "bg-red-500/10 text-red-400" :
-                              order.financialStatus === 'paid' ? "bg-emerald-500/10 text-emerald-400" :
+                              bd.isCompletelySettled ? "bg-emerald-500/10 text-emerald-400" :
+                              bd.frontDeskSettled > 0 ? "bg-blue-500/10 text-blue-400" :
                               "bg-amber-500/10 text-amber-400"
                             )}>
-                              {order.status === 'cancelled' ? 'Voided' : order.financialStatus || order.status}
+                              {order.status === 'cancelled'
+                                ? 'Voided'
+                                : bd.isCompletelySettled
+                                ? 'Paid / Settled'
+                                : bd.frontDeskSettled > 0
+                                ? 'Partially Settled'
+                                : order.financialStatus || order.status}
                             </span>
                           </td>
                         </tr>
@@ -4101,6 +4063,12 @@ export function FandB() {
                         <span>Subtotal:</span>
                         <span>{formatCurrency(printingOrder.price, currency, exchangeRate)}</span>
                       </div>
+                      {printingOrder.discount && printingOrder.discount > 0 ? (
+                        <div className="flex justify-between text-[10px]">
+                          <span>Discount:</span>
+                          <span>-{formatCurrency(printingOrder.discount, currency, exchangeRate)}</span>
+                        </div>
+                      ) : null}
                       {printingOrder.serviceChargeAmount && printingOrder.serviceChargeAmount > 0 ? (
                         <div className="flex justify-between text-[10px]">
                           <span>Service Charge ({printingOrder.serviceChargePercentage || 10}%):</span>
@@ -4113,20 +4081,40 @@ export function FandB() {
                           <span>{tax.isInclusive ? '' : '+'}{formatCurrency(tax.amount, currency, exchangeRate)}</span>
                         </div>
                       ))}
-                      <div className="flex justify-between font-black text-xs pt-1 border-t border-black">
-                        <span>Total Bill:</span>
-                        <span>{formatCurrency(printingOrder.totalAmount || printingOrder.price, currency, exchangeRate)}</span>
-                      </div>
-                      {printingOrder.directPaidAmount && printingOrder.directPaidAmount > 0 ? (
-                        <div className="flex justify-between font-bold text-[11px]">
-                          <span>Paid at Outlet (Direct):</span>
-                          <span>-{formatCurrency(printingOrder.directPaidAmount, currency, exchangeRate)}</span>
-                        </div>
-                      ) : null}
-                      <div className="flex justify-between font-black text-xs pt-1 border-t-2 border-black">
-                        <span>CHARGED TO FOLIO:</span>
-                        <span>{formatCurrency(printingOrder.roomChargedAmount || printingOrder.totalAmount || printingOrder.price, currency, exchangeRate)}</span>
-                      </div>
+                      {(() => {
+                        const resList = allReservationsForTransfer.length > 0 ? allReservationsForTransfer : reservations;
+                        const rv = resolveOrderFinancialPresentation(printingOrder, resList);
+                        return (
+                          <>
+                            <div className="flex justify-between font-black text-xs pt-1 border-t border-black">
+                              <span>Total Bill:</span>
+                              <span>{formatCurrency(rv.orderTotal, currency, exchangeRate)}</span>
+                            </div>
+                            {rv.directPaid > 0 && (
+                              <div className="flex justify-between font-bold text-[11px]">
+                                <span>Paid at Outlet (Direct):</span>
+                                <span>-{formatCurrency(rv.directPaid, currency, exchangeRate)}</span>
+                              </div>
+                            )}
+                            <div className="flex justify-between font-black text-xs pt-1 border-t-2 border-black">
+                              <span>CHARGED TO FOLIO:</span>
+                              <span>{formatCurrency(rv.roomCharged || rv.orderTotal, currency, exchangeRate)}</span>
+                            </div>
+                            {rv.frontDeskSettled > 0 && (
+                              <>
+                                <div className="flex justify-between font-bold text-[10px] pt-0.5">
+                                  <span>Settled via Front Desk:</span>
+                                  <span>-{formatCurrency(rv.frontDeskSettled, currency, exchangeRate)}</span>
+                                </div>
+                                <div className="flex justify-between font-black text-[11px] border-t border-black pt-0.5">
+                                  <span>Folio Balance Due:</span>
+                                  <span>{formatCurrency(rv.roomPendingOnFolio, currency, exchangeRate)}</span>
+                                </div>
+                              </>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -4205,6 +4193,12 @@ export function FandB() {
                         <span>Subtotal:</span>
                         <span>{formatCurrency(printingOrder.price, currency, exchangeRate)}</span>
                       </div>
+                      {printingOrder.discount && printingOrder.discount > 0 ? (
+                        <div className="flex justify-between text-[10px]">
+                          <span>Discount:</span>
+                          <span>-{formatCurrency(printingOrder.discount, currency, exchangeRate)}</span>
+                        </div>
+                      ) : null}
                       {printingOrder.serviceChargeAmount && printingOrder.serviceChargeAmount > 0 ? (
                         <div className="flex justify-between text-[10px]">
                           <span>Service Charge ({printingOrder.serviceChargePercentage || 10}%):</span>
@@ -4224,50 +4218,63 @@ export function FandB() {
 
                       {/* Payment Methods Breakdown */}
                       {(() => {
-                        const pTotal = printingOrder.totalAmount || printingOrder.price || 0;
-                        let pPayments: { amount: number; method: string; settlementSource?: string; reference?: string }[] = [];
-                        if (Array.isArray(printingOrder.payments) && printingOrder.payments.length > 0) {
-                          pPayments = printingOrder.payments;
-                        } else if (printingOrder.paidAmount !== undefined && printingOrder.paidAmount > 0) {
-                          pPayments = [{ amount: printingOrder.paidAmount, method: printingOrder.paymentMethod || 'cash' }];
-                        } else if (printingOrder.paymentMethod) {
-                          pPayments = [{ amount: pTotal, method: printingOrder.paymentMethod }];
-                        }
-
-                        const pOutletPayments = pPayments.filter(p => p.method !== 'room' && p.settlementSource !== 'Front Desk' && !p.reference?.includes('Front Desk') && (p.amount || 0) > 0);
-                        const pFrontDeskPayments = pPayments.filter(p => (p.settlementSource === 'Front Desk' || p.reference?.includes('Front Desk')) && (p.amount || 0) > 0);
-                        const pRoomCharged = printingOrder.roomChargedAmount !== undefined
-                          ? printingOrder.roomChargedAmount
-                          : pPayments.filter(p => p.method === 'room').reduce((sum, p) => sum + (p.amount || 0), 0);
-
-                        const pOutletPaid = pOutletPayments.reduce((s, p) => s + (p.amount || 0), 0);
-                        const pFrontDeskSettled = pFrontDeskPayments.reduce((s, p) => s + (p.amount || 0), 0);
-                        const isSettled = (pOutletPaid + pFrontDeskSettled >= pTotal - 0.01) || printingOrder.financialStatus === 'paid';
+                        const resList = allReservationsForTransfer.length > 0 ? allReservationsForTransfer : reservations;
+                        const pr = resolveOrderFinancialPresentation(printingOrder, resList);
 
                         return (
                           <div className="pt-1.5 border-t border-black space-y-1 text-black">
-                            {pOutletPayments.map((pay, idx) => (
+                            {pr.outletPayments.map((pay, idx) => (
                               <div key={idx} className="flex justify-between font-bold text-[10px]">
                                 <span className="uppercase">PAID ({pay.method} - OUTLET):</span>
                                 <span>{formatCurrency(pay.amount, currency, exchangeRate)}</span>
                               </div>
                             ))}
-                            {pFrontDeskPayments.map((pay, idx) => (
+                            {pr.frontDeskPayments.map((pay, idx) => (
                               <div key={`fd-${idx}`} className="flex justify-between font-bold text-[10px]">
-                                <span className="uppercase">SETTLED (FRONT DESK):</span>
+                                <span className="uppercase">SETTLED (FRONT DESK - {pay.method}):</span>
                                 <span>{formatCurrency(pay.amount, currency, exchangeRate)}</span>
                               </div>
                             ))}
-                            {pRoomCharged > 0 && !isSettled && (
+                            {pr.folioAdjustmentSettled > 0.01 && (
                               <div className="flex justify-between font-bold text-[10px]">
-                                <span>ROOM CHARGE (FOLIO):</span>
-                                <span>{formatCurrency(pRoomCharged, currency, exchangeRate)}</span>
+                                <span className="uppercase">SETTLED (FRONT DESK FOLIO):</span>
+                                <span>{formatCurrency(pr.folioAdjustmentSettled, currency, exchangeRate)}</span>
                               </div>
                             )}
+                            {pr.roomPendingOnFolio > 0.01 && (
+                              <div className="flex justify-between font-bold text-[10px]">
+                                <span className="uppercase">CHARGED TO ROOM FOLIO (DUE):</span>
+                                <span>{formatCurrency(pr.roomPendingOnFolio, currency, exchangeRate)}</span>
+                              </div>
+                            )}
+                            {pr.balanceOwingUnposted > 0.01 && (
+                              <div className="flex justify-between font-bold text-[10px]">
+                                <span className="uppercase">UNPAID BALANCE DUE:</span>
+                                <span>{formatCurrency(pr.balanceOwingUnposted, currency, exchangeRate)}</span>
+                              </div>
+                            )}
+                            <div className="pt-1 mt-1 border-t border-black space-y-0.5">
+                              <div className="flex justify-between font-black text-[11px]">
+                                <span className="uppercase">TOTAL PAID / SETTLED:</span>
+                                <span>{formatCurrency(pr.totalPaidOrSettled, currency, exchangeRate)}</span>
+                              </div>
+                              <div className="flex justify-between font-black text-[11px]">
+                                <span className="uppercase">BALANCE DUE:</span>
+                                <span>{formatCurrency(pr.balanceDue, currency, exchangeRate)}</span>
+                              </div>
+                            </div>
                             <div className="pt-1.5 text-center font-black text-[10px] uppercase tracking-wider">
-                              {isSettled 
-                                ? (pFrontDeskSettled > 0 ? '[SETTLED VIA FRONT DESK FOLIO]' : '[PAID IN FULL]') 
-                                : (pRoomCharged > 0 && pOutletPaid > 0 ? '[PARTIAL OUTLET - BALANCE ON FOLIO]' : '[CHARGED TO ROOM FOLIO]')}
+                              {pr.isCompletelySettled
+                                ? (pr.frontDeskSettled > 0 && pr.directPaid > 0
+                                    ? '[SETTLED IN FULL • OUTLET & FRONT DESK]'
+                                    : pr.frontDeskSettled > 0
+                                    ? '[SETTLED VIA FRONT DESK FOLIO]'
+                                    : '[PAID IN FULL]')
+                                : (pr.roomPendingOnFolio > 0.01 && pr.directPaid > 0
+                                    ? '[PARTIAL OUTLET - BALANCE ON FOLIO]'
+                                    : pr.roomPendingOnFolio > 0.01
+                                    ? '[CHARGED TO ROOM FOLIO]'
+                                    : '[PAYMENT PENDING / BALANCE DUE]')}
                             </div>
                           </div>
                         );
