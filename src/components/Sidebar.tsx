@@ -27,6 +27,7 @@ import {
   Tag
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { useSettings } from '../hooks/useSettings';
 import { useModuleAccess } from './PermissionGuard';
 import { cn } from '../utils';
 import { isModuleEnabled } from '../utils/plans';
@@ -40,6 +41,8 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
   const navigate = useNavigate();
   const { t } = useTranslation();
   const { profile, hotel, isSubscriptionActive, systemSettings, setSelectedHotelId, customRoles } = useAuth();
+  const { settings: liveSettings } = useSettings(hotel?.id);
+  const liveFinancialSettings = liveSettings?.financial || hotel?.settings?.financial;
   const { canAccessModule, canAccessPMSModule } = useModuleAccess();
   const location = useLocation();
 
@@ -102,7 +105,7 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
       if (!hasFinancialVisibility(profile, customRoles)) {
         return false;
       }
-      const allowed = hotel?.settings?.financial?.allowFinancialReportViewing ?? true;
+      const allowed = liveFinancialSettings?.allowFinancialReportViewing ?? true;
       if (!allowed) {
         return false;
       }

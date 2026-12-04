@@ -1574,6 +1574,7 @@ export interface OutstandingDebt {
   originalDebt: number;
   outstandingAmount: number;
   status: DebtStatus;
+  classification?: 'receivable' | 'bad_debt';
   agingDays?: number;
   notes?: string;
   corporateId?: string;

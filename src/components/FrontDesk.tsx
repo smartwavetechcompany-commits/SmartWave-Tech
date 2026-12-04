@@ -74,8 +74,9 @@ import { fuzzySearch } from '../utils/searchUtils';
 import { roomService } from '../services/roomService';
 import { validatePromotion, recordPromotionRedemption, subscribePromotions } from '../services/promotionService';
 import { hasPermission } from '../utils/permissions';
-import { canCheckout, canCheckIn, canEditReservation, canCancelReservation, canMarkNoShow, canApplyDiscount, isCheckoutBlockedOnlyByPendingReconciliation } from '../utils/policyUtils';
+import { canCheckout, canCheckIn, canEditReservation, canCancelReservation, canMarkNoShow, canApplyDiscount, isCheckoutBlockedOnlyByPendingReconciliation, resolvePaymentStaffMetadata, canPerformSensitiveAction } from '../utils/policyUtils';
 import { showPolicyBlockedToast } from '../utils/policyToast';
+import { createNotification } from './Notifications';
 import { canManageRoomRestaurantPosting, isRoomRestaurantPostingBlocked } from '../utils/restaurantPostingGuard';
 import { logActivity } from '../utils/activityLogger';
 import { getRoomDisplayStatus, isRoomAvailable, checkStayExtensionConflict } from '../utils/roomUtils';
@@ -272,7 +273,7 @@ export function FrontDesk() {
       initialPayment: 0,
       paymentMethod: 'cash',
       payments: [{ amount: 0, method: 'cash' }],
-      autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
+      autoNightDeduction: (hotelWithCatalog?.settings || hotel?.settings)?.reservations?.autoNightDeduction ?? true,
       numberOfGuests: Math.min(Math.max(1, room.capacity || 1), 2),
       mealPlan: 'Bed & Breakfast',
       breakfastEntitlement: 'Standard Breakfast Included',
@@ -314,7 +315,7 @@ export function FrontDesk() {
     initialPayment: 0,
     paymentMethod: 'cash' as 'cash' | 'card' | 'transfer',
     payments: [{ amount: 0, method: 'cash' as 'cash' | 'card' | 'transfer' | 'deposit' }],
-    autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true, // Controlled via Admin Controls
+    autoNightDeduction: liveSettings?.reservations?.autoNightDeduction ?? hotel?.settings?.reservations?.autoNightDeduction ?? true, // Controlled via Admin Controls
     numberOfGuests: 1,
     mealPlan: 'Bed & Breakfast',
     breakfastEntitlement: 'Standard Breakfast Included',
@@ -855,7 +856,7 @@ export function FrontDesk() {
   // Evaluate Live Automated Policies (auto-release no-shows, auto-cancel unpaid buffer)
   useEffect(() => {
     if (!hotel || !hotel.id || reservations.length === 0) return;
-    const rules = hotel.settings?.reservations || ({} as any);
+    const rules = (hotelWithCatalog?.settings || hotel.settings)?.reservations || ({} as any);
     const autoReleaseNoShowEnabled = rules.autoReleaseNoShow !== false;
     const now = new Date();
     const todayStr = format(now, 'yyyy-MM-dd');
@@ -886,7 +887,7 @@ export function FrontDesk() {
             details: `Auto-cancelled unpaid reservation ${res.id} after buffer expiry`
           }).then(async () => {
             await applyPolicyPenaltyForReservation(
-              hotel,
+              hotelWithCatalog || hotel,
               res,
               'cancellation_fee',
               profile?.uid || 'system',
@@ -936,7 +937,7 @@ export function FrontDesk() {
             }
             // Enforce Admin Control No-Show Penalty policy if enabled (safe no-op if disabled)
             await applyPolicyPenaltyForReservation(
-              hotel,
+              hotelWithCatalog || hotel,
               res,
               'no_show_penalty',
               profile?.uid || 'system',
@@ -957,7 +958,7 @@ export function FrontDesk() {
           console.error("Failed automated policies execution:", err);
         });
     }
-  }, [hotel?.id, reservations, rooms, hotel?.settings?.reservations]);
+  }, [hotel?.id, reservations, rooms, liveSettings?.reservations, hotel?.settings?.reservations]);
 
   // Fetch rates when corporate account is selected
   useEffect(() => {
@@ -1251,7 +1252,8 @@ export function FrontDesk() {
     }
 
     // Check blacklist (DNR)
-    if (hotel.settings?.guests?.allowBlacklisting) {
+    const activeSettings = hotelWithCatalog?.settings || hotel.settings;
+    if (activeSettings?.guests?.allowBlacklisting) {
       for (const stay of allStays) {
         if (stay.guestId) {
           const guestObj = guests.find(g => g.id === stay.guestId);
@@ -1264,8 +1266,8 @@ export function FrontDesk() {
     }
 
     // Check for blocked rooms and occupancy
-    const preventOverbooking = hotel.settings?.reservations?.preventOverbooking ?? true;
-    const allowDoubleBookingOverride = hotel.settings?.reservations?.allowDoubleBookingOverride ?? false;
+    const preventOverbooking = activeSettings?.reservations?.preventOverbooking ?? true;
+    const allowDoubleBookingOverride = activeSettings?.reservations?.allowDoubleBookingOverride ?? false;
     const canOverrideDoubleBooking = allowDoubleBookingOverride && (
       profile.role === 'hotelAdmin' ||
       profile.role === 'superAdmin' ||
@@ -1273,7 +1275,7 @@ export function FrontDesk() {
     );
     
     for (const stay of allStays) {
-      if (preventOverbooking && !canOverrideDoubleBooking && !isRoomAvailable(stay.roomId, stay.checkIn, stay.checkOut, reservations, roomBlockings, hotel)) {
+      if (preventOverbooking && !canOverrideDoubleBooking && !isRoomAvailable(stay.roomId, stay.checkIn, stay.checkOut, reservations, roomBlockings, hotelWithCatalog || hotel)) {
         const room = rooms.find(r => r.id === stay.roomId);
         const activeRes = reservations.find(r => r.roomId === stay.roomId && r.status === 'checked_in');
         if (activeRes) {
@@ -1531,7 +1533,7 @@ export function FrontDesk() {
           nightlyRate: pricePerNight,
           originalNightlyRate: pricePerNight,
           rateSnapshot: initialRateSnapshot,
-          autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
+          autoNightDeduction: (hotelWithCatalog?.settings || hotel?.settings)?.reservations?.autoNightDeduction ?? true,
           numberOfGuests: stay.numberOfGuests || newBooking.numberOfGuests || 1,
           mealPlan: stay.mealPlan || newBooking.mealPlan || 'Bed & Breakfast',
           breakfastEntitlement: stay.breakfastEntitlement || newBooking.breakfastEntitlement || 'Standard Breakfast Included',
@@ -1655,11 +1657,13 @@ export function FrontDesk() {
       }
 
       const totalPayment = newBooking.payments.reduce((acc: number, p: any) => acc + (p.amount || 0), 0);
-      const bookingStaffCtx = {
-        uid: profile.uid,
-        email: profile.email,
-        displayName: profile.displayName || (profile as any).name || profile.email || 'Staff',
-        role: profile.role || 'staff',
+      const activeHotelPolicy = hotelWithCatalog || hotel;
+      const paymentStaff = resolvePaymentStaffMetadata(activeHotelPolicy, profile);
+      const bookingStaffCtx = paymentStaff.userContext || {
+        uid: 'system',
+        email: '',
+        displayName: 'Station Staff',
+        role: 'staff',
       };
       if (totalPayment > 0 && stayTargets.length > 0) {
         if (stayTargets.length === 1) {
@@ -1679,7 +1683,7 @@ export function FrontDesk() {
                   }
                 );
               } else {
-                await settleLedger(hotel.id, singleStay.guestId, singleStay.resId, pay.amount, pay.method as any, profile.uid, singleStay.corporateId);
+                await settleLedger(hotel.id, singleStay.guestId, singleStay.resId, pay.amount, pay.method as any, paymentStaff.postedBy, singleStay.corporateId, undefined, undefined, paymentStaff.userContext);
               }
             }
           }
@@ -1816,6 +1820,18 @@ export function FrontDesk() {
         );
       }
 
+      // Admin Controls -> Notifications -> New Booking Alerts
+      if (createdStays.length > 0 && activeHotelPolicy?.settings?.notifications?.sendReservationAlerts !== false) {
+        const roomsLabel = createdStays.map(s => `Room ${s.roomNumber}`).join(', ');
+        void createNotification(hotel.id, {
+          title: 'New Booking Alert',
+          message: `Reservation created for ${newBooking.guestName} (${roomsLabel}, ${newBooking.checkIn} to ${newBooking.checkOut}).`,
+          type: 'info',
+          userId: 'all',
+          route: '/front-desk',
+        });
+      }
+
       // Additive: Trigger transactional booking confirmation email for every created stay
       // (server authoritatively resolves email from either the returning guest profile or reservation record)
       if (createdStays.length > 0) {
@@ -1863,7 +1879,7 @@ export function FrontDesk() {
         initialPayment: 0,
         paymentMethod: 'cash',
         payments: [{ amount: 0, method: 'cash' }],
-        autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
+        autoNightDeduction: (hotelWithCatalog?.settings || hotel?.settings)?.reservations?.autoNightDeduction ?? true,
         numberOfGuests: 1,
         mealPlan: 'Bed & Breakfast',
         breakfastEntitlement: 'Standard Breakfast Included',
@@ -1885,6 +1901,12 @@ export function FrontDesk() {
     const isAdminUser = profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin' || hasPermission(profile, 'delete_reservation', customRoles) || hasPermission(profile, 'delete_reservations', customRoles);
     if (!isAdminUser) {
       toast.error('Only administrators can delete reservations');
+      return;
+    }
+
+    const highRiskCheck = canPerformSensitiveAction(hotelWithCatalog || hotel, profile, customRoles, 'permanently deleting a reservation');
+    if (!highRiskCheck.allowed) {
+      showPolicyBlockedToast(highRiskCheck, 'High-risk action requires administrator authorization');
       return;
     }
 
@@ -1939,14 +1961,15 @@ export function FrontDesk() {
     }
 
     // Check if new dates conflict with another reservation or active stay in this room
-    const preventOverbooking = hotel.settings?.reservations?.preventOverbooking ?? true;
-    const allowDoubleBookingOverride = hotel.settings?.reservations?.allowDoubleBookingOverride ?? false;
+    const activeEditSettings = hotelWithCatalog?.settings || hotel.settings;
+    const preventOverbooking = activeEditSettings?.reservations?.preventOverbooking ?? true;
+    const allowDoubleBookingOverride = activeEditSettings?.reservations?.allowDoubleBookingOverride ?? false;
     const canOverrideDoubleBooking = allowDoubleBookingOverride && (
       profile.role === 'hotelAdmin' ||
       profile.role === 'superAdmin' ||
       hasPermission(profile, 'bypass_inventory_limits', customRoles)
     );
-    if (!isRoomAvailable(editingReservation.roomId, editForm.checkIn, editForm.checkOut, reservations, roomBlockings, hotel, editingReservation.id)) {
+    if (!isRoomAvailable(editingReservation.roomId, editForm.checkIn, editForm.checkOut, reservations, roomBlockings, hotelWithCatalog || hotel, editingReservation.id)) {
       const room = rooms.find(r => r.id === editingReservation.roomId);
       const activeRes = reservations.find(r => r.roomId === editingReservation.roomId && r.status === 'checked_in' && r.id !== editingReservation.id);
       if (activeRes) {
@@ -2037,7 +2060,7 @@ export function FrontDesk() {
       for (const res of eligibleReservations) {
         const room = rooms.find(r => r.id === res.roomId);
         const guest = guests.find(g => g.id === res.guestId);
-        const policy = canCheckIn(hotel, profile, res, room, guest, reservations, customRoles);
+        const policy = canCheckIn(hotelWithCatalog || hotel, profile, res, room, guest, reservations, customRoles);
         
         if (!policy.allowed) {
           skippedCount++;
@@ -2810,7 +2833,7 @@ export function FrontDesk() {
 
       const room = rooms.find(r => r.id === res.roomId);
       const guest = guests.find(g => g.id === res.guestId);
-      const policy = canCheckIn(hotel, profile, res, room, guest, reservations, customRoles);
+      const policy = canCheckIn(hotelWithCatalog || hotel, profile, res, room, guest, reservations, customRoles);
       if (!policy.allowed) {
         showPolicyBlockedToast(policy, 'Check-in denied by hotel policy');
         return;
@@ -3120,7 +3143,7 @@ export function FrontDesk() {
 
         // Warning Popup Check
         if (!blockCheckout && outstandingBalance > 0.01) {
-          if (hotel.settings?.checkout?.enableUnpaidWarningPopup) {
+          if ((hotelWithCatalog?.settings || hotel.settings)?.checkout?.enableUnpaidWarningPopup) {
             const confirmOut = window.confirm(`WARNING: Guest has an outstanding balance of ${formatCurrency(outstandingBalance, currency, exchangeRate)}. Are you sure you want to proceed with checking them out?`);
             if (!confirmOut) {
               setLoading(false);
@@ -3169,7 +3192,7 @@ export function FrontDesk() {
         );
 
         // 4. Mark room as dirty or clean based on sync settings
-        const syncStatus = hotel.settings?.housekeeping?.autoSyncStatusAfterCheckout ?? true;
+        const syncStatus = (hotelWithCatalog?.settings || hotel.settings)?.housekeeping?.autoSyncStatusAfterCheckout ?? true;
         const roomRef = doc(db, 'hotels', hotel.id, 'rooms', res.roomId);
         await database.safeUpdate(roomRef, { 
           status: syncStatus ? 'dirty' : 'clean',
@@ -3222,13 +3245,24 @@ export function FrontDesk() {
         // Paying a balance is a financial action.
         // A guest checkout must NEVER automatically settle, clear, write off, or reduce any outstanding balance.
         if (outstandingBalance > 0.01) {
-          await recordOutstandingDebt(hotel.id, {
-            ...res,
-            totalAmount: totalDebits,
-            paidAmount: res.paidAmount || 0,
-            checkOut: format(now, 'yyyy-MM-dd'),
-            ledgerBalance: outstandingBalance
-          }, outstandingBalance, profile, 'Preserved at operational checkout');
+          await recordOutstandingDebt(
+            hotel.id,
+            {
+              ...res,
+              totalAmount: totalDebits,
+              paidAmount: res.paidAmount || 0,
+              checkOut: format(now, 'yyyy-MM-dd'),
+              ledgerBalance: outstandingBalance
+            },
+            outstandingBalance,
+            profile,
+            'Preserved at operational checkout',
+            {
+              classification: (hotelWithCatalog?.settings || hotel.settings)?.checkout?.autoMarkUnpaidAsDebt
+                ? 'bad_debt'
+                : 'receivable'
+            }
+          );
 
           toast.success(`Guest checked out successfully. Active outstanding balance of ${formatCurrency(outstandingBalance, currency, exchangeRate)} preserved in Outstanding Guest Ledger.`);
         } else {
@@ -3274,7 +3308,7 @@ export function FrontDesk() {
           );
         }
 
-        if (outstandingBalance > 0.01 && hotel.settings?.checkout?.autoGenerateOutstandingInvoice) {
+        if (outstandingBalance > 0.01 && (hotelWithCatalog?.settings || hotel.settings)?.checkout?.autoGenerateOutstandingInvoice) {
           toast.success(`Outstanding invoice generated and sent to guest email (${res.guestEmail || 'on file'}).`);
         }
 
@@ -3344,7 +3378,7 @@ export function FrontDesk() {
         if (res.status !== 'checked_out') {
           try {
             void notifyReservationEmailEvent(hotel.id, res.id, 'checked_out');
-            if (outstandingBalance > 0.01 && hotel.settings?.checkout?.autoGenerateOutstandingInvoice) {
+            if (outstandingBalance > 0.01 && (hotelWithCatalog?.settings || hotel.settings)?.checkout?.autoGenerateOutstandingInvoice) {
               void notifyPlatformEvent({
                 hotelId: hotel.id,
                 eventType: 'invoice.issued',
@@ -3469,14 +3503,18 @@ export function FrontDesk() {
       } else if (res.guestId) {
         // Use settleLedger to record payment and update guest balance
         // settleLedger also updates reservation.paidAmount and paymentStatus automatically
+        const paymentStaff = resolvePaymentStaffMetadata(hotelWithCatalog || hotel, profile);
         await settleLedger(
           hotel.id, 
           res.guestId, 
           res.id, 
           amount, 
           'cash', 
-          profile.uid,
-          res.corporateId
+          paymentStaff.postedBy,
+          res.corporateId,
+          undefined,
+          undefined,
+          paymentStaff.userContext
         );
 
         try {
@@ -3916,7 +3954,7 @@ export function FrontDesk() {
     const nightlyRate = res.nightlyRate || (originalNights > 0 ? (res.totalAmount / originalNights) : 0) || 0;
     
     const policy = hotel?.overstayPolicy || 'grace';
-    const gracePeriodMinutes = hotel?.settings?.checkout?.gracePeriod ?? 0;
+    const gracePeriodMinutes = (hotelWithCatalog?.settings || hotel?.settings)?.checkout?.gracePeriod ?? 0;
     
     const currentTime = new Date();
     const minutesPast = Math.max(0, (currentTime.getTime() - checkOutDateTime.getTime()) / (1000 * 60));
@@ -3948,7 +3986,7 @@ export function FrontDesk() {
           <p className="text-xs sm:text-sm text-zinc-500">Manage bookings and guest check-ins</p>
         </div>
         <div className="flex items-center gap-3">
-          {(hotel?.settings?.reporting?.allowExports ?? true) && (hasPermission(profile, 'export_reports', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
+          {((hotelWithCatalog?.settings || hotel?.settings)?.reporting?.allowExports ?? true) && (hasPermission(profile, 'export_reports', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
             <div className="relative group">
               <button className="flex items-center gap-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-50 px-4 py-2 rounded-xl font-medium transition-all active:scale-95">
                 <Download size={18} />
@@ -3975,7 +4013,7 @@ export function FrontDesk() {
               <RefreshCw size={18} className={cn(isAuditing && "animate-spin")} />
             </button>
           )}
-          {(hotel?.settings?.reservations?.allowWalkIn ?? true) && hasPermission(profile, 'create_reservations', customRoles) && (
+          {((hotelWithCatalog?.settings || hotel?.settings)?.reservations?.allowWalkIn ?? true) && hasPermission(profile, 'create_reservations', customRoles) && (
             <>
               <button 
                 onClick={() => setShowAvailableRooms(true)}
@@ -4017,7 +4055,7 @@ export function FrontDesk() {
                     initialPayment: 0,
                     paymentMethod: 'cash',
                     payments: [{ amount: 0, method: 'cash' }],
-                    autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
+                    autoNightDeduction: (hotelWithCatalog?.settings || hotel?.settings)?.reservations?.autoNightDeduction ?? true,
                     numberOfGuests: 1,
                     mealPlan: 'Bed & Breakfast',
                     breakfastEntitlement: 'Standard Breakfast Included',
@@ -4064,7 +4102,7 @@ export function FrontDesk() {
                     initialPayment: 0,
                     paymentMethod: 'cash',
                     payments: [{ amount: 0, method: 'cash' }],
-                    autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
+                    autoNightDeduction: (hotelWithCatalog?.settings || hotel?.settings)?.reservations?.autoNightDeduction ?? true,
                     numberOfGuests: 1,
                     mealPlan: 'Bed & Breakfast',
                     breakfastEntitlement: 'Standard Breakfast Included',
@@ -4595,8 +4633,8 @@ export function FrontDesk() {
                 <div>
                   <label className="block text-xs font-semibold text-zinc-500 uppercase mb-1">Room</label>
                   {(() => {
-                    const preventOverbooking = hotel?.settings?.reservations?.preventOverbooking ?? true;
-                    const allowDoubleBookingOverride = hotel?.settings?.reservations?.allowDoubleBookingOverride ?? false;
+                    const preventOverbooking = (hotelWithCatalog?.settings || hotel?.settings)?.reservations?.preventOverbooking ?? true;
+                    const allowDoubleBookingOverride = (hotelWithCatalog?.settings || hotel?.settings)?.reservations?.allowDoubleBookingOverride ?? false;
                     const canOverrideDoubleBooking = allowDoubleBookingOverride && (
                       profile?.role === 'hotelAdmin' ||
                       profile?.role === 'superAdmin' ||
@@ -4605,7 +4643,7 @@ export function FrontDesk() {
                     const availableRoomsList = (!preventOverbooking || canOverrideDoubleBooking)
                       ? rooms
                       : rooms.filter(r =>
-                          isRoomAvailable(r.id, newBooking.checkIn, newBooking.checkOut, reservations, roomBlockings, hotel) || r.id === newBooking.roomId
+                          isRoomAvailable(r.id, newBooking.checkIn, newBooking.checkOut, reservations, roomBlockings, hotelWithCatalog || hotel) || r.id === newBooking.roomId
                         );
                     const getRoomPricingLabel = (room: Room) => {
                       let displayPrice = room.price;
@@ -5449,8 +5487,8 @@ export function FrontDesk() {
                       <div>
                         <label className="block text-xs font-semibold text-zinc-500 uppercase mb-1">Room</label>
                         {(() => {
-                          const preventOverbooking = hotel?.settings?.reservations?.preventOverbooking ?? true;
-                          const allowDoubleBookingOverride = hotel?.settings?.reservations?.allowDoubleBookingOverride ?? false;
+                          const preventOverbooking = (hotelWithCatalog?.settings || hotel?.settings)?.reservations?.preventOverbooking ?? true;
+                          const allowDoubleBookingOverride = (hotelWithCatalog?.settings || hotel?.settings)?.reservations?.allowDoubleBookingOverride ?? false;
                           const canOverrideDoubleBooking = allowDoubleBookingOverride && (
                             profile?.role === 'hotelAdmin' ||
                             profile?.role === 'superAdmin' ||
@@ -5459,7 +5497,7 @@ export function FrontDesk() {
                           const availableStayRooms = (!preventOverbooking || canOverrideDoubleBooking)
                             ? rooms
                             : rooms.filter(r =>
-                                isRoomAvailable(r.id, stay.checkIn, stay.checkOut, reservations, roomBlockings, hotel) || r.id === stay.roomId
+                                isRoomAvailable(r.id, stay.checkIn, stay.checkOut, reservations, roomBlockings, hotelWithCatalog || hotel) || r.id === stay.roomId
                               );
                           const getStayRoomPricingLabel = (room: Room) => {
                             let displayPrice = room.price;
@@ -5629,7 +5667,7 @@ export function FrontDesk() {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
         {roomTypes.map(type => {
           const totalRooms = rooms.filter(r => r.type === type.name).length;
-          const availableRooms = rooms.filter(r => r.type === type.name && isRoomAvailable(r.id, format(new Date(), 'yyyy-MM-dd'), format(addDays(new Date(), 1), 'yyyy-MM-dd'), reservations, roomBlockings, hotel)).length;
+          const availableRooms = rooms.filter(r => r.type === type.name && isRoomAvailable(r.id, format(new Date(), 'yyyy-MM-dd'), format(addDays(new Date(), 1), 'yyyy-MM-dd'), reservations, roomBlockings, hotelWithCatalog || hotel)).length;
           return (
             <div key={type.id} className="bg-zinc-900 border border-zinc-800 p-3 rounded-xl">
               <div className="text-[9px] font-bold text-zinc-500 uppercase tracking-widest mb-1">{type.name}</div>
@@ -6599,7 +6637,7 @@ export function FrontDesk() {
                               >
                                 <History size={18} />
                               </button>
-                              {(hotel.settings?.reservations?.allowConfirmation ?? true) && (hasPermission(profile, 'edit_reservations', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
+                              {((hotelWithCatalog?.settings || hotel.settings)?.reservations?.allowConfirmation ?? true) && (hasPermission(profile, 'edit_reservations', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
                                 <button 
                                   onClick={() => updateReservationStatus(res, 'confirmed')}
                                   className="p-2 text-blue-500 hover:bg-blue-500/10 rounded-lg transition-all active:scale-90"
@@ -6631,13 +6669,13 @@ export function FrontDesk() {
                                     if (activeStay) return `Room ${res.roomNumber} is currently occupied by "${activeStay.guestName}". They must check out first.`;
                                     const room = rooms.find(r => r.id === res.roomId);
                                     const guest = guests.find(g => g.id === res.guestId);
-                                    const policy = canCheckIn(hotel, profile, res, room, guest, reservations, customRoles);
+                                    const policy = canCheckIn(hotelWithCatalog || hotel, profile, res, room, guest, reservations, customRoles);
                                     return policy.allowed ? "Check In" : policy.message;
                                   })()}
                                   disabled={loading || (() => {
                                     const activeStay = reservations.find(r => r.roomId === res.roomId && r.status === 'checked_in' && r.id !== res.id);
                                     if (activeStay) return true;
-                                    return !canCheckIn(hotel, profile, res, rooms.find(r => r.id === res.roomId), guests.find(g => g.id === res.guestId), reservations, customRoles).allowed;
+                                    return !canCheckIn(hotelWithCatalog || hotel, profile, res, rooms.find(r => r.id === res.roomId), guests.find(g => g.id === res.guestId), reservations, customRoles).allowed;
                                   })()}
                                 >
                                   <CheckCircle2 size={18} />
@@ -6890,7 +6928,7 @@ export function FrontDesk() {
                   <option value="">Select clean / ready room</option>
                   {rooms.filter(r => {
                     if (r.id === showTransferModal.roomId) return false;
-                    const policy = canCheckIn(hotel, profile, showTransferModal, r, null, reservations, customRoles);
+                    const policy = canCheckIn(hotelWithCatalog || hotel, profile, showTransferModal, r, null, reservations, customRoles);
                     return policy.allowed && r.status !== 'occupied';
                   }).map(room => (
                     <option key={room.id} value={room.id}>
@@ -7410,7 +7448,7 @@ export function FrontDesk() {
         isOpen={!!showConfirmAction}
         title={showConfirmAction?.action === 'delete' ? 'Delete Reservation' : showConfirmAction?.action === 'no_show' ? 'Mark No-Show' : 'Cancel Reservation'}
         message={showConfirmAction?.action === 'delete'
-          ? `Are you sure you want to permanently delete the reservation for ${showConfirmAction?.res.guestName}? This action cannot be undone.`
+          ? `Are you sure you want to permanently delete the reservation for ${showConfirmAction?.res.guestName}? This action cannot be undone.${(hotelWithCatalog?.settings || hotel?.settings)?.security?.requireApprovalForSensitiveActions ? ' [Admin High-Risk Security Consent Active]' : ''}`
           : showConfirmAction?.action === 'no_show' 
             ? `Are you sure you want to mark ${showConfirmAction?.res.guestName} as No-Show?`
             : `Are you sure you want to cancel the reservation for ${showConfirmAction?.res.guestName}?`

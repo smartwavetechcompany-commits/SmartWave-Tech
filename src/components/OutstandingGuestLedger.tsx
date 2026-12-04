@@ -51,6 +51,7 @@ import { toast } from 'sonner';
 import { format, parseISO } from 'date-fns';
 import { printDocument } from '../utils/printUtils';
 import { Pagination } from './Pagination';
+import { useSettings } from '../hooks/useSettings';
 
 interface OutstandingGuestLedgerProps {
   hotel: any;
@@ -65,6 +66,7 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
   currency = 'NGN',
   exchangeRate = 1
 }) => {
+  const { settings: liveSettings } = useSettings();
   const [debts, setDebts] = useState<OutstandingDebt[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
@@ -995,19 +997,30 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
 
                       {/* Status */}
                       <td className="py-3.5 px-4 text-center">
-                        <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold inline-block capitalize ${
-                          debt.status === 'paid'
-                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                            : debt.status === 'partially_paid'
-                            ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20'
-                            : debt.status === 'transferred'
-                            ? 'bg-purple-500/10 text-purple-400 border border-purple-500/20'
-                            : debt.status === 'written_off'
-                            ? 'bg-zinc-800 text-zinc-400 border border-zinc-700'
-                            : 'bg-red-500/10 text-red-400 border border-red-500/20'
-                        }`}>
-                          {debt.status.replace('_', ' ')}
-                        </span>
+                        <div className="flex flex-col items-center gap-1">
+                          <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold inline-block capitalize ${
+                            debt.status === 'paid'
+                              ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                              : debt.status === 'partially_paid'
+                              ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20'
+                              : debt.status === 'transferred'
+                              ? 'bg-purple-500/10 text-purple-400 border border-purple-500/20'
+                              : debt.status === 'written_off'
+                              ? 'bg-zinc-800 text-zinc-400 border border-zinc-700'
+                              : 'bg-red-500/10 text-red-400 border border-red-500/20'
+                          }`}>
+                            {debt.status.replace('_', ' ')}
+                          </span>
+                          {(debt.classification === 'bad_debt' ||
+                            (!debt.classification &&
+                              (debt.status === 'outstanding' || debt.status === 'partially_paid') &&
+                              debt.outstandingAmount > 0.01 &&
+                              (liveSettings?.checkout?.autoMarkUnpaidAsDebt ?? hotel?.settings?.checkout?.autoMarkUnpaidAsDebt))) && (
+                            <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-rose-500/15 text-rose-400 border border-rose-500/30">
+                              Bad Debt
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* Actions */}

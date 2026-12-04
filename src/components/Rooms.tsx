@@ -6,7 +6,7 @@ import { ConfirmModal } from './ConfirmModal';
 import { GuestFolio } from './GuestFolio';
 import { SafeModalBoundary } from './SafeModalBoundary';
 import { recordOutstandingDebt, checkReturningGuestDebt, syncOutstandingDebtWithReservation } from '../services/debtService';
-import { notifyReservationEmailEvent } from '../services/transactionalEmailClient';
+import { notifyReservationEmailEvent, notifyPlatformEvent } from '../services/transactionalEmailClient';
 import { ReturningGuestDebtModal } from './ReturningGuestDebtModal';
 import { useAuth } from '../contexts/AuthContext';
 import { Room, OperationType, RoomType, Reservation, UserProfile, RoomBlocking, RateConfiguration, InventoryConsumptionRule, InventoryItem, LedgerEntry } from '../types';
@@ -86,7 +86,7 @@ export function Rooms() {
   const isRoomBlocked = (roomId: string, date?: Date) => {
     const targetDate = startOfDay(date || new Date());
     const targetDay = targetDate.getDay();
-    const autoExpire = hotel?.settings?.roomBlocking?.autoExpireTempBlocks ?? true;
+    const autoExpire = (liveSettings || hotel?.settings)?.roomBlocking?.autoExpireTempBlocks ?? true;
     const now = new Date();
 
     return blockings.some(b => {
@@ -282,7 +282,7 @@ export function Rooms() {
   // Move missed arrivals directly to 'no_show' so they never occupy calendar space
   useEffect(() => {
     if (!hotel?.id || reservations.length === 0) return;
-    const autoReleaseNoShowEnabled = hotel.settings?.reservations?.autoReleaseNoShow !== false;
+    const autoReleaseNoShowEnabled = (hotelWithCatalog?.settings || hotel.settings)?.reservations?.autoReleaseNoShow !== false;
     if (!autoReleaseNoShowEnabled) return;
 
     const now = new Date();
@@ -325,7 +325,7 @@ export function Rooms() {
         }
         // Enforce Admin Control No-Show Penalty policy if enabled (safe no-op if disabled)
         await applyPolicyPenaltyForReservation(
-          hotel,
+          hotelWithCatalog || hotel,
           res,
           'no_show_penalty',
           profile?.uid || 'system',
@@ -340,7 +340,7 @@ export function Rooms() {
         console.error('Failed Rooms Calendar auto no-show release:', err);
       });
     }
-  }, [hotel?.id, reservations, rooms, hotel?.settings?.reservations?.autoReleaseNoShow]);
+  }, [hotel?.id, reservations, rooms, liveSettings?.reservations?.autoReleaseNoShow, hotel?.settings?.reservations?.autoReleaseNoShow]);
 
   useEffect(() => {
     if (!hotel?.id || !profile) return;
@@ -848,7 +848,7 @@ export function Rooms() {
         }
 
         if (!res.corporateId && outstandingBalance > 0.01) {
-          if (hotel.settings?.checkout?.enableUnpaidWarningPopup) {
+          if ((hotelWithCatalog?.settings || hotel.settings)?.checkout?.enableUnpaidWarningPopup) {
             const confirmOut = window.confirm(`WARNING: Guest has an outstanding balance of ${formatCurrency(outstandingBalance, currency, exchangeRate)}. Are you sure you want to proceed with checking them out?`);
             if (!confirmOut) {
               toast.dismiss(toastId);
@@ -883,7 +883,7 @@ export function Rooms() {
         });
 
         // Mark room as dirty
-        const syncStatus = hotel.settings?.housekeeping?.autoSyncStatusAfterCheckout ?? true;
+        const syncStatus = (hotelWithCatalog?.settings || hotel.settings)?.housekeeping?.autoSyncStatusAfterCheckout ?? true;
         const roomRef = doc(db, 'hotels', hotel.id, 'rooms', res.roomId);
         await database.safeUpdate(roomRef, { 
           status: syncStatus ? 'dirty' : 'clean',
@@ -969,13 +969,24 @@ export function Rooms() {
         // CRITICAL FINANCIAL LOGIC: DECOUPLE CHECKOUT FROM BALANCE SETTLEMENT
         // Operational checkout releases room inventory; balances are never automatically cleared.
         if (outstandingBalance > 0.01) {
-          await recordOutstandingDebt(hotel.id, {
-            ...res,
-            totalAmount: totalDebits,
-            paidAmount: res.paidAmount || 0,
-            checkOut: format(now, 'yyyy-MM-dd'),
-            ledgerBalance: outstandingBalance
-          }, outstandingBalance, profile, 'Preserved at operational checkout');
+          await recordOutstandingDebt(
+            hotel.id,
+            {
+              ...res,
+              totalAmount: totalDebits,
+              paidAmount: res.paidAmount || 0,
+              checkOut: format(now, 'yyyy-MM-dd'),
+              ledgerBalance: outstandingBalance
+            },
+            outstandingBalance,
+            profile,
+            'Preserved at operational checkout',
+            {
+              classification: (hotelWithCatalog?.settings || hotel.settings)?.checkout?.autoMarkUnpaidAsDebt
+                ? 'bad_debt'
+                : 'receivable'
+            }
+          );
 
           toast.success(`Guest checked out successfully. Active outstanding balance of ${formatCurrency(outstandingBalance, currency, exchangeRate)} preserved in Outstanding Guest Ledger.`, { id: toastId });
         } else {
@@ -1018,9 +1029,25 @@ export function Rooms() {
           reconcileCorporateAccountBalance(hotel.id, res.corporateId).catch(() => {});
         }
 
-        // Additive: Trigger guest check-out summary email (non-blocking, matching FrontDesk.tsx)
+        // Additive: Trigger guest check-out summary email & auto outstanding invoice (non-blocking, matching FrontDesk.tsx)
         try {
           void notifyReservationEmailEvent(hotel.id, res.id, 'checked_out');
+          if (outstandingBalance > 0.01 && (hotelWithCatalog?.settings || hotel.settings)?.checkout?.autoGenerateOutstandingInvoice) {
+            toast.success(`Outstanding invoice generated and sent to guest email (${res.guestEmail || 'on file'}).`);
+            void notifyPlatformEvent({
+              hotelId: hotel.id,
+              eventType: 'invoice.issued',
+              entityId: `checkout_inv_${res.id}`,
+              reservationId: res.id,
+              guestId: res.guestId,
+              corporateId: res.corporateId,
+              metadata: {
+                amount: totalDebits,
+                outstandingBalance,
+                roomNumber: res.roomNumber,
+              },
+            });
+          }
         } catch {
           // Non-blocking
         }
@@ -1113,7 +1140,7 @@ export function Rooms() {
     const nightlyRate = res.nightlyRate || (originalNights > 0 ? (res.totalAmount / originalNights) : 0) || 0;
     
     const policy = hotel?.overstayPolicy || 'grace';
-    const gracePeriodMinutes = hotel?.settings?.checkout?.gracePeriod ?? 0;
+    const gracePeriodMinutes = (hotelWithCatalog?.settings || hotel?.settings)?.checkout?.gracePeriod ?? 0;
     
     const currentTime = new Date();
     const minutesPast = Math.max(0, (currentTime.getTime() - checkOutDateTime.getTime()) / (1000 * 60));

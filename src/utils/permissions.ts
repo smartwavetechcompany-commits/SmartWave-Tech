@@ -884,21 +884,98 @@ const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
   ]
 };
 
+const DEPARTMENT_ALLOWED_MODULES: Record<string, string[]> = {
+  'front office': ['dashboard', 'reservations', 'frontDesk', 'rooms', 'guests', 'corporate'],
+  'front desk': ['dashboard', 'reservations', 'frontDesk', 'rooms', 'guests', 'corporate'],
+  'reception': ['dashboard', 'reservations', 'frontDesk', 'rooms', 'guests', 'corporate'],
+  'housekeeping': ['housekeeping'],
+  'food & beverage': ['kitchen', 'inventory'],
+  'f&b': ['kitchen', 'inventory'],
+  'f & b': ['kitchen', 'inventory'],
+  'kitchen': ['kitchen', 'inventory'],
+  'restaurant': ['kitchen', 'inventory'],
+  'maintenance / engineering': ['maintenance'],
+  'maintenance': ['maintenance'],
+  'engineering': ['maintenance'],
+  'finance & accounting': ['dashboard', 'finance', 'reports', 'audits', 'corporate'],
+  'finance': ['dashboard', 'finance', 'reports', 'audits', 'corporate'],
+  'accounting': ['dashboard', 'finance', 'reports', 'audits', 'corporate'],
+  'sales & marketing': ['dashboard', 'reservations', 'guests', 'corporate', 'reports'],
+  'sales': ['dashboard', 'reservations', 'guests', 'corporate', 'reports'],
+  'human resources': ['dashboard', 'staff'],
+  'hr': ['dashboard', 'staff'],
+  'security': ['dashboard', 'rooms', 'guests', 'reports'],
+};
+
+/**
+ * Enforces Admin Controls -> Staff & Permissions -> Department Silos (staff.restrictByDepartment).
+ * When disabled or for unrestricted administrative/management roles, returns true.
+ */
+export const isDepartmentModuleAllowed = (
+  profile: any,
+  moduleId: string,
+  hotelOrSettings?: any
+): boolean => {
+  if (!profile) return false;
+  const staffSettings =
+    hotelOrSettings?.settings?.staff ??
+    hotelOrSettings?.staff ??
+    hotelOrSettings;
+
+  if (!staffSettings?.restrictByDepartment) {
+    return true;
+  }
+
+  // Administrators and Managers retain cross-departmental oversight
+  if (
+    profile.role === 'superAdmin' ||
+    profile.role === 'hotelAdmin' ||
+    profile.role === 'admin' ||
+    profile.staffRole === 'admin' ||
+    profile.staffRole === 'manager'
+  ) {
+    return true;
+  }
+
+  const normalizedDept = String(profile.department || '').trim().toLowerCase();
+  if (!normalizedDept || normalizedDept === 'management' || normalizedDept === 'general' || normalizedDept === 'all') {
+    return true;
+  }
+
+  const allowedModules = DEPARTMENT_ALLOWED_MODULES[normalizedDept];
+  if (!allowedModules) {
+    return true;
+  }
+
+  // Personal account settings remain accessible if RBAC permits
+  if (moduleId === 'settings') {
+    return true;
+  }
+
+  return allowedModules.includes(moduleId);
+};
+
 /**
  * Checks whether a given PMS module is visible to a user profile (Module Visibility).
  * Rule 1:
  * - If user has any permission within the module, the module is visible.
+ * - When Department Silos (`staff.restrictByDepartment`) is active, cross-department modules are hidden.
  * - However, individual actions inside the module must still pass their own action permission check.
  */
 export const isPMSModuleAssigned = (
   profile: any,
   moduleId: string,
-  customRoles: any[] = []
+  customRoles: any[] = [],
+  hotelOrSettings?: any
 ): boolean => {
   if (!profile) return false;
   if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.role === 'admin') return true;
 
   if (profile.status === 'suspended' || profile.status === 'inactive') return false;
+
+  if (!isDepartmentModuleAllowed(profile, moduleId, hotelOrSettings)) {
+    return false;
+  }
 
   // Granular check: User MUST have at least one valid action permission belonging to this module
   const perms = MODULE_ACTION_PERMISSIONS[moduleId];

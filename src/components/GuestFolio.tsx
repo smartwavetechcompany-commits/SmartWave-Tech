@@ -21,8 +21,9 @@ import { principalRoomService, GroupFinancialSummary } from '../services/princip
 import { validatePromotion, recordPromotionRedemption, subscribePromotions } from '../services/promotionService';
 import { logActivity } from '../utils/activityLogger';
 import { validateLedgerTransaction } from '../services/financialService';
-import { canEditInvoice, canVoidTransaction, canApplyDiscount, canProcessRefund, getNoShowPenaltyPolicy, getCancellationFeePolicy, calculatePolicyPenaltyAmount, hasExistingPostedPenalty } from '../utils/policyUtils';
+import { canEditInvoice, canVoidTransaction, canApplyDiscount, canProcessRefund, validateCheckoutPartialPayment, getNoShowPenaltyPolicy, getCancellationFeePolicy, calculatePolicyPenaltyAmount, hasExistingPostedPenalty, resolvePaymentStaffMetadata, canPerformSensitiveAction } from '../utils/policyUtils';
 import { showPolicyBlockedToast } from '../utils/policyToast';
+import { useSettings } from '../hooks/useSettings';
 import { ReceiptGenerator, processLedgerTaxes } from './ReceiptGenerator';
 import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 import { DiscountApplication } from './DiscountApplication';
@@ -87,6 +88,7 @@ interface GuestFolioProps {
 
 export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioProps) {
   const { hotel, currency, exchangeRate, profile, customRoles } = useAuth();
+  const { settings: liveSettings } = useSettings();
   const { executeRequest, isPending } = useRequestManager();
   const [currentReservation, setCurrentReservation] = useState<Reservation>(reservation);
   const reservationRef = useRef<Reservation>(reservation);
@@ -260,11 +262,12 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     if (!hotel) return hotel;
     return {
       ...hotel,
+      settings: liveSettings || hotel.settings,
       rooms: catalogRooms.length > 0 ? catalogRooms : (hotel as any).rooms,
       roomTypes: catalogRoomTypes.length > 0 ? catalogRoomTypes : (hotel as any).roomTypes,
       corporateRates: catalogCorporateRates.length > 0 ? catalogCorporateRates : (hotel as any).corporateRates,
     } as any;
-  }, [hotel, catalogRooms, catalogRoomTypes, catalogCorporateRates]);
+  }, [hotel, liveSettings, catalogRooms, catalogRoomTypes, catalogCorporateRates]);
 
   const handleClearModalPromo = () => {
     setModalPromoCode('');
@@ -648,11 +651,12 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
         const depositSplits = validSplits.filter(s => s.method === 'deposit');
         const standardSplits = validSplits.filter(s => s.method !== 'deposit');
         const effectiveGuestId = guest?.id || currentReservation.guestId;
-        const staffContext = {
-          uid: profile.uid,
-          email: profile.email,
-          displayName: profile.displayName || (profile as any)?.name || profile.email || 'Staff',
-          role: profile.role || 'staff',
+        const paymentStaff = resolvePaymentStaffMetadata(hotelWithCatalog || hotel, profile);
+        const staffContext = paymentStaff.userContext || {
+          uid: 'system',
+          email: '',
+          displayName: paymentStaff.postedByName,
+          role: 'staff',
         };
 
         if (isMasterWithLinks) {
@@ -712,16 +716,11 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                 currentReservation.id, 
                 split.amount, 
                 split.method, 
-                profile.uid, 
+                paymentStaff.postedBy, 
                 currentReservation.corporateId || undefined,
                 (split as any).referenceCode,
                 (split as any).proofUrl,
-                {
-                  uid: profile?.uid,
-                  email: profile?.email,
-                  role: profile?.role || 'staff',
-                  displayName: profile?.displayName || (profile as any)?.name || 'Staff'
-                }
+                paymentStaff.userContext
               );
             }
           }
@@ -745,7 +744,8 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     e.preventDefault();
     if (!hotel?.id || !profile) return;
 
-    const policy = canEditInvoice(hotel, profile, currentReservation, customRoles);
+    const activeHotel = hotelWithCatalog || hotel;
+    const policy = canEditInvoice(activeHotel, profile, currentReservation, customRoles);
     if (!policy.allowed) {
       showPolicyBlockedToast(policy, 'Invoice is locked');
       return;
@@ -811,10 +811,26 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
       }
     }
 
-    // Validation hook: Detect when a payment amount exceeds the calculated net total (balance or consolidated group balance)
+    // Validation hook: Enforce Allow Partial Payment Checkout when guest is checked in & due out
     const settlementTargetBalance = (isMasterWithLinks && groupFinancialSummary)
       ? groupFinancialSummary.groupNetBalance
       : balance;
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const isDepartureCheckoutFlow =
+      currentReservation.status === 'checked_in' &&
+      Boolean(currentReservation.checkOut && currentReservation.checkOut <= todayStr);
+    const partialCheckoutPolicy = validateCheckoutPartialPayment(
+      activeHotel,
+      totalAmount,
+      settlementTargetBalance,
+      isDepartureCheckoutFlow
+    );
+    if (!partialCheckoutPolicy.allowed) {
+      showPolicyBlockedToast(partialCheckoutPolicy, 'Full settlement required at checkout');
+      return;
+    }
+
+    // Validation hook: Detect when a payment amount exceeds the calculated net total (balance or consolidated group balance)
     if (totalAmount > settlementTargetBalance + 0.01) {
       setShowOverpaymentWarning(true);
       return;
@@ -1557,9 +1573,20 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
       return;
     }
 
-    const policy = canVoidTransaction(hotel, profile, confirmDelete, customRoles);
+    const policy = canVoidTransaction(hotelWithCatalog || hotel, profile, confirmDelete, customRoles);
     if (!policy.allowed) {
       showPolicyBlockedToast(policy, 'Voiding denied');
+      return;
+    }
+
+    const highRiskConsent = canPerformSensitiveAction(
+      hotelWithCatalog || hotel,
+      profile,
+      customRoles,
+      'voiding a financial transaction'
+    );
+    if (!highRiskConsent.allowed) {
+      showPolicyBlockedToast(highRiskConsent, 'High-risk action requires administrator authorization');
       return;
     }
 
@@ -3776,6 +3803,39 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                           {formatCurrency(settleData.splits.reduce((acc, s) => acc + s.amount, 0), currency, exchangeRate)}
                         </span>
                       </div>
+
+                      {(() => {
+                        const targetDue = Math.max(0, isMasterWithLinks && groupFinancialSummary ? groupFinancialSummary.groupNetBalance : balance);
+                        const todayStr = format(new Date(), 'yyyy-MM-dd');
+                        const partialDisabled =
+                          (hotelWithCatalog?.settings?.checkout?.allowPartialPaymentCheckout === false) &&
+                          currentReservation.status === 'checked_in' &&
+                          Boolean(currentReservation.checkOut && currentReservation.checkOut <= todayStr) &&
+                          targetDue > 0.01;
+                        if (!partialDisabled) return null;
+                        return (
+                          <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-center justify-between gap-2">
+                            <p className="text-[11px] text-amber-300 leading-snug">
+                              Partial checkout payment is disabled by Admin Control Policy. Full balance must be collected.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => setSettleData({
+                                ...settleData,
+                                splits: [{
+                                  amount: Number(targetDue.toFixed(2)),
+                                  method: settleData.splits[0]?.method || 'cash',
+                                  referenceCode: settleData.splits[0]?.referenceCode || '',
+                                  proofUrl: settleData.splits[0]?.proofUrl || '',
+                                }],
+                              })}
+                              className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-black rounded-lg text-[10px] font-black uppercase shrink-0 cursor-pointer"
+                            >
+                              Full Balance
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
                   <div className="p-6 bg-zinc-950 border-t border-zinc-800 flex gap-3">
@@ -4040,6 +4100,14 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                                 {entry.isVirtual ? 'Virtual Forecast Reference' : `Ref: ${String((entry as any).referenceCode || entry.id || (entry as any).firestoreId || '').slice(-10).toUpperCase()}`}
                               </span>
                               {(() => {
+                                const isPaymentRow = entry.type === 'credit' && String(entry.category || '').toLowerCase() === 'payment';
+                                if (isPaymentRow && (hotelWithCatalog?.settings || hotel?.settings)?.payments?.trackPaymentStaff === false) {
+                                  return (
+                                    <span className="text-[9px] text-zinc-500 font-medium">
+                                      • Posted by: <strong className="text-zinc-400 font-semibold">Station Staff</strong>
+                                    </span>
+                                  );
+                                }
                                 const rawPostedName = (entry as any).postedByName || (entry as any).processedByName || (entry as any).processedBy?.name || (entry as any).createdByName;
                                 const postedName = rawPostedName && rawPostedName !== 'Staff' ? rawPostedName : undefined;
                                 const rawP = entry.postedBy;
@@ -4552,7 +4620,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
       <ConfirmModal
         isOpen={!!confirmDelete}
         title="Void Transaction"
-        message={`Are you sure you want to void the transaction "${confirmDelete?.description}"? This will create a reversal entry in the ledger to maintain the audit trail.`}
+        message={`Are you sure you want to void the transaction "${confirmDelete?.description}"? This will create a reversal entry in the ledger to maintain the audit trail.${(hotelWithCatalog?.settings || hotel?.settings)?.security?.requireApprovalForSensitiveActions ? ' [Admin High-Risk Security Consent Active]' : ''}`}
         onConfirm={handleVoidEntry}
         onCancel={() => setConfirmDelete(null)}
         confirmText="Void Transaction"

@@ -11,6 +11,7 @@ import { ExternalLink, CreditCard, Info, Eye, EyeOff, ArrowLeft, CheckCircle2, X
 import { cn } from '../utils';
 import { playNotificationSound } from '../utils/notificationSound';
 import { notifyTrackingCodeRequestAlert, notifyPlatformEvent } from '../services/transactionalEmailClient';
+import { evaluateLoginLockout } from '../utils/policyUtils';
 
 interface AuthPageProps {
   initialEmail?: string;
@@ -192,30 +193,77 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
 
     try {
       if (isLogin) {
-        console.log("Attempting login for:", formData.email);
-        
-        // 1. Check account status prior to authentication (suspended check)
+        const normalizedLoginEmail = formData.email.trim().toLowerCase();
+        console.log("Attempting login for:", normalizedLoginEmail);
+
+        let maxLockoutThreshold = 5;
+        const lockoutStorageKey = `pms_login_lockout_${normalizedLoginEmail}`;
+        const readLocalLockout = (): { attempts: number; lockedUntilMs: number | null } => {
+          try {
+            if (typeof localStorage === 'undefined') return { attempts: 0, lockedUntilMs: null };
+            const raw = localStorage.getItem(lockoutStorageKey);
+            if (!raw) return { attempts: 0, lockedUntilMs: null };
+            const parsed = JSON.parse(raw);
+            return {
+              attempts: Number(parsed?.attempts || 0),
+              lockedUntilMs: parsed?.lockedUntilMs ? Number(parsed.lockedUntilMs) : null,
+            };
+          } catch {
+            return { attempts: 0, lockedUntilMs: null };
+          }
+        };
+
+        // 1. Check account status & Admin Controls Max Lockout Threshold prior to authentication
         try {
           const staffPreQuery = query(
             collection(db, 'users'),
-            where('email', '==', formData.email.trim().toLowerCase())
+            where('email', '==', normalizedLoginEmail)
           );
           const staffPreSnap = await getDocs(staffPreQuery);
           if (!staffPreSnap.empty) {
             const matchedProfile = staffPreSnap.docs[0].data() as UserProfile;
-            if (matchedProfile.status === 'suspended') {
-              throw new Error('Your account has been suspended. Please contact your Hotel Administrator for assistance.');
+            if (matchedProfile.status === 'suspended' || matchedProfile.isLocked) {
+              throw new Error(
+                matchedProfile.lockedReason ||
+                'Your account has been suspended or locked. Please contact your Hotel Administrator for assistance.'
+              );
+            }
+            if (matchedProfile.hotelId && matchedProfile.hotelId !== 'system') {
+              try {
+                const hotelSnap = await getDoc(doc(db, 'hotels', matchedProfile.hotelId));
+                if (hotelSnap.exists()) {
+                  const hotelCfg = (hotelSnap.data() as Hotel)?.settings?.security;
+                  if (typeof hotelCfg?.lockAccountAfterFailedAttempts === 'number') {
+                    maxLockoutThreshold = hotelCfg.lockAccountAfterFailedAttempts;
+                  }
+                }
+              } catch {
+                // Ignore if pre-auth hotel rules disallow read
+              }
             }
           }
         } catch (preCheckErr: any) {
-          if (preCheckErr.message?.includes('suspended')) {
+          if (preCheckErr.message?.includes('suspended') || preCheckErr.message?.includes('locked')) {
             throw preCheckErr;
           }
           console.warn("Pre-auth status check bypassed:", preCheckErr?.message);
         }
 
+        const existingLockout = readLocalLockout();
+        if (existingLockout.lockedUntilMs && existingLockout.lockedUntilMs > Date.now() && maxLockoutThreshold > 0) {
+          const minsLeft = Math.max(1, Math.ceil((existingLockout.lockedUntilMs - Date.now()) / 60000));
+          throw new Error(
+            `Account temporarily locked after reaching the maximum failed login attempts (${maxLockoutThreshold}). Try again in ${minsLeft} minute${minsLeft === 1 ? '' : 's'} or contact your Hotel Administrator.`
+          );
+        }
+
         try {
           const userCredential = await signInWithEmailAndPassword(auth, formData.email, formData.password);
+          try {
+            if (typeof localStorage !== 'undefined') {
+              localStorage.removeItem(lockoutStorageKey);
+            }
+          } catch {}
           const loggedInUser = userCredential.user;
           console.log("Login successful in AuthPage for UID:", loggedInUser.uid);
 
@@ -342,6 +390,28 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
             }
           }
         } catch (authErr: any) {
+          if (
+            authErr?.code === 'auth/invalid-credential' ||
+            authErr?.code === 'auth/wrong-password'
+          ) {
+            const prev = readLocalLockout();
+            const baseAttempts = prev.lockedUntilMs && prev.lockedUntilMs <= Date.now() ? 0 : prev.attempts;
+            const nextAttempts = baseAttempts + 1;
+            const evalLock = evaluateLoginLockout(nextAttempts, maxLockoutThreshold, null, Date.now());
+            try {
+              if (typeof localStorage !== 'undefined') {
+                localStorage.setItem(
+                  lockoutStorageKey,
+                  JSON.stringify({
+                    attempts: nextAttempts,
+                    lockedUntilMs: evalLock.lockedUntilMs,
+                  })
+                );
+              }
+            } catch {}
+            authErr._lockoutEval = evalLock;
+            authErr._maxLockoutThreshold = maxLockoutThreshold;
+          }
           throw authErr;
         }
       } else {
@@ -613,7 +683,13 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
       } catch (e) {
         // Not a JSON error, use raw message
         if (err.code === 'auth/invalid-credential' || err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-email') {
-          errorMessage = 'The email or password you entered is incorrect. Please try again.';
+          if (err._lockoutEval?.shouldLock) {
+            errorMessage = `Maximum failed login threshold (${err._maxLockoutThreshold || 5}) reached. Login is temporarily locked for 15 minutes per Hotel Security policy.`;
+          } else if (typeof err._lockoutEval?.remainingAttempts === 'number' && Number.isFinite(err._lockoutEval.remainingAttempts)) {
+            errorMessage = `The email or password you entered is incorrect (${err._lockoutEval.remainingAttempts} attempt${err._lockoutEval.remainingAttempts === 1 ? '' : 's'} remaining before temporary lockout).`;
+          } else {
+            errorMessage = 'The email or password you entered is incorrect. Please try again.';
+          }
         } else if (err.code === 'auth/too-many-requests') {
           errorMessage = 'Too many failed login attempts. Your account has been temporarily locked for security. Please try again later or reset your password.';
         } else if (err.code === 'auth/network-request-failed') {

@@ -1,9 +1,14 @@
 import React from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { useSettings } from './hooks/useSettings';
+import { isPasswordExpired } from './utils/policyUtils';
+import { EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
+import { auth } from './firebase';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Sidebar } from './components/Sidebar';
-import { WifiOff, RefreshCw, ShieldCheck } from 'lucide-react';
+import { WifiOff, RefreshCw, ShieldCheck, ShieldAlert } from 'lucide-react';
+import { toast } from 'sonner';
 import { AuthPage } from './components/AuthPage';
 import { Dashboard } from './components/Dashboard';
 import { SuperAdmin } from './components/SuperAdmin';
@@ -102,9 +107,14 @@ function DashboardRoute() {
 
 function AppContent() {
   const { user, loading, profile, hotel, isSubscriptionActive, isOffline, retryConnection, hasHotelError, theme } = useAuth();
+  const { settings: liveSettings } = useSettings(hotel?.id || (profile?.hotelId && profile.hotelId !== 'system' ? profile.hotelId : undefined));
   const { canAccessPMSModule } = useModuleAccess();
   const [sidebarOpen, setSidebarOpen] = React.useState(false);
   const [resetCompletedInfo, setResetCompletedInfo] = React.useState<{ email?: string; message?: string } | null>(null);
+  const [showAdminMfaModal, setShowAdminMfaModal] = React.useState(false);
+  const [mfaPassword, setMfaPassword] = React.useState('');
+  const [verifyingMfa, setVerifyingMfa] = React.useState(false);
+  const [mfaSessionVersion, setMfaSessionVersion] = React.useState(0);
   const location = useLocation();
 
   const searchParams = new URLSearchParams(location.search);
@@ -118,6 +128,9 @@ function AppContent() {
 
   const currency: 'NGN' | 'USD' = hotel?.defaultCurrency || 'NGN';
   const exchangeRate: number = hotel?.exchangeRate || 1500;
+  const activeSecuritySettings = liveSettings?.security || hotel?.settings?.security;
+  const scheduledReportsAllowed =
+    (liveSettings?.reporting?.allowScheduledReports ?? hotel?.settings?.reporting?.allowScheduledReports) === true;
 
   // Dynamic branding: Update document title to Hotel Name so browser tab and print headers reflect their hotel
   React.useEffect(() => {
@@ -134,6 +147,7 @@ function AppContent() {
   }, [location.pathname]);
 
   // Silent background heartbeat for Automated Daily Operations Report schedule
+  // Strictly gated by Admin Controls -> Reporting -> Automated Email Reports (`allowScheduledReports`).
   const dailyOpsActiveHotelId =
     hotel?.id || (profile?.hotelId && profile.hotelId !== 'system' ? profile.hotelId : '');
   const canTriggerDailyOpsHeartbeat = Boolean(
@@ -141,6 +155,7 @@ function AppContent() {
       profile &&
       profile.status === 'active' &&
       !profile.forcePasswordChange &&
+      scheduledReportsAllowed &&
       dailyOpsActiveHotelId &&
       (profile.role === 'hotelAdmin' ||
         profile.role === 'superAdmin' ||
@@ -244,8 +259,9 @@ function AppContent() {
     );
   }
 
-  // If user must change password on first login or after admin reset, lock into modal
-  if (profile.forcePasswordChange) {
+  // If user must change password on first login, after admin reset, OR password expiry policy elapsed
+  const passwordExpiryStatus = isPasswordExpired(profile, activeSecuritySettings?.forcePasswordResetDays);
+  if (profile.forcePasswordChange || (passwordExpiryStatus.expired && profile.role !== 'superAdmin')) {
     return (
       <>
         <Toaster position="top-right" theme="dark" richColors />
@@ -315,6 +331,97 @@ function AppContent() {
         <div className="print:hidden">
           <TopBar onMenuClick={() => setSidebarOpen(true)} />
         </div>
+        {(() => {
+          const isAdminAccount = profile.role === 'hotelAdmin' || profile.staffRole === 'admin';
+          const mfaRequired = activeSecuritySettings?.require2FAForAdmins === true && isAdminAccount;
+          const mfaStorageKey = `pms_admin_mfa_verified_${user.uid}`;
+          const hasMfaVerified =
+            mfaSessionVersion >= 0 &&
+            typeof sessionStorage !== 'undefined' &&
+            sessionStorage.getItem(mfaStorageKey) === '1';
+          if (!mfaRequired || hasMfaVerified) return null;
+          return (
+            <div className="print:hidden px-4 py-2 bg-amber-500/10 border-b border-amber-500/30 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-amber-200">
+                <ShieldAlert size={15} className="text-amber-400 shrink-0" />
+                <span>
+                  <strong className="font-bold">Admin MFA Enforcement Active:</strong> Verify your administrator session credentials per Admin Controls → Hardened Security.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAdminMfaModal(true)}
+                className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold shrink-0 cursor-pointer transition-colors"
+              >
+                Verify Session
+              </button>
+            </div>
+          );
+        })()}
+        {showAdminMfaModal && (
+          <div className="fixed inset-0 z-[120] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!auth.currentUser || !user?.email || !mfaPassword) return;
+                setVerifyingMfa(true);
+                try {
+                  const cred = EmailAuthProvider.credential(user.email, mfaPassword);
+                  await reauthenticateWithCredential(auth.currentUser, cred);
+                  if (typeof sessionStorage !== 'undefined') {
+                    sessionStorage.setItem(`pms_admin_mfa_verified_${user.uid}`, '1');
+                  }
+                  setMfaSessionVersion((v) => v + 1);
+                  setShowAdminMfaModal(false);
+                  setMfaPassword('');
+                  toast.success('Administrator session credentials verified.');
+                } catch (err: any) {
+                  toast.error(err?.message || 'Verification failed. Please check your password.');
+                } finally {
+                  setVerifyingMfa(false);
+                }
+              }}
+              className="w-full max-w-md bg-zinc-900 border border-zinc-800 rounded-2xl p-6 space-y-4 shadow-2xl"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-400 flex items-center justify-center">
+                  <ShieldCheck size={20} />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-zinc-100">Verify Administrator Session</h3>
+                  <p className="text-xs text-zinc-400">Re-authenticate {user.email} for Admin Controls MFA compliance.</p>
+                </div>
+              </div>
+              <input
+                type="password"
+                required
+                value={mfaPassword}
+                onChange={(e) => setMfaPassword(e.target.value)}
+                placeholder="Enter current administrator password"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 focus:outline-none focus:border-amber-500"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAdminMfaModal(false);
+                    setMfaPassword('');
+                  }}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                >
+                  Later
+                </button>
+                <button
+                  type="submit"
+                  disabled={verifyingMfa || !mfaPassword}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-zinc-950 text-xs font-bold cursor-pointer"
+                >
+                  {verifyingMfa ? 'Verifying...' : 'Confirm Identity'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
         <div className="flex-1 overflow-y-auto relative print:overflow-visible print:h-auto">
           <ModuleErrorBoundary key={location.pathname}>
             <AnimatePresence mode="wait">

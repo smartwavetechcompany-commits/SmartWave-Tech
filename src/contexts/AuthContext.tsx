@@ -5,8 +5,9 @@ import { auth, db, handleFirestoreError } from '../firebase';
 import { database } from '../utils/database';
 import { UserProfile, Hotel, SystemSettings, OperationType, HotelSettings, CustomRole, ActiveSession } from '../types';
 import { DEFAULT_SETTINGS } from '../constants';
-import { settingsManager } from '../services/settingsManager';
+import { settingsManager, mergeHotelSettings } from '../services/settingsManager';
 import { Permission, hasPermission as checkUserPermission } from '../utils/permissions';
+import { logActivity } from '../utils/activityLogger';
 import { toast } from 'sonner';
 import { queryClient } from '../queryClient';
 import { safeStringify } from '../utils';
@@ -450,18 +451,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (snap.exists()) {
         const data = snap.data() as Hotel;
-        const settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) as HotelSettings;
-        if (data.settings) {
-          Object.keys(DEFAULT_SETTINGS).forEach(group => {
-            const groupKey = group as keyof HotelSettings;
-            if (data.settings![groupKey]) {
-              settings[groupKey] = {
-                ...(DEFAULT_SETTINGS[groupKey] as any),
-                ...(data.settings![groupKey] as any)
-              };
-            }
-          });
-        }
+        const settings = mergeHotelSettings(data.settings);
         
         settingsManager.syncFromHotelSnapshot(settings);
         setHotel({ id: snap.id, ...data, settings } as Hotel);
@@ -561,6 +551,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const info = getClientDeviceInfo();
 
     const initSession = async () => {
+      const liveSec = settingsManager.getSecuritySettings() || hotel?.settings?.security;
+      const trackDeviceAndIp = liveSec?.enableIpTracking !== false;
+      const blockMultipleLogins = liveSec?.restrictMultipleLogins === true;
+
       // Register/activate session before attaching revocation listener to avoid stale revoked snapshots
       try {
         await setDoc(sessionDocRef, {
@@ -570,13 +564,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           userName: profile.displayName || profile.email.split('@')[0],
           userRole: profile.staffRole || profile.role,
           hotelId,
-          device: info.device,
-          browser: info.browser,
-          os: info.os,
+          device: trackDeviceAndIp ? info.device : 'Private (Tracking Disabled)',
+          browser: trackDeviceAndIp ? info.browser : 'Private',
+          os: trackDeviceAndIp ? info.os : 'Private',
           loginAt: new Date().toISOString(),
           lastActivityAt: new Date().toISOString(),
           status: 'active'
         }, { merge: true });
+
+        if (trackDeviceAndIp) {
+          void logActivity(
+            hotelId,
+            profile,
+            'SESSION_LOGIN',
+            'Auth',
+            `Session started on ${info.device} (${info.browser} / ${info.os})`,
+            sessionId,
+            null,
+            { device: info.device, browser: info.browser, os: info.os, screen: info.screen },
+            { metadata: { deviceInfo: info, sessionId } }
+          );
+        }
+
+        // Enforce Security -> Block Simultaneous Logins (restrictMultipleLogins)
+        if (blockMultipleLogins) {
+          const activeSessQuery = query(
+            collection(db, 'hotels', hotelId, 'sessions'),
+            where('userId', '==', userId),
+            where('status', '==', 'active')
+          );
+          const activeSessSnap = await getDocs(activeSessQuery);
+          const revokeTasks = activeSessSnap.docs
+            .filter(d => d.id !== sessionId)
+            .map(d =>
+              updateDoc(d.ref, {
+                status: 'revoked',
+                revokedReason: 'New login started (Block Simultaneous Logins policy)',
+                lastActivityAt: new Date().toISOString()
+              }).catch(() => {})
+            );
+          await Promise.all(revokeTasks);
+        }
       } catch (err) {
         console.warn("Session doc registration notice:", err);
       }
@@ -593,7 +621,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               sessionStorage.removeItem('pms_session_id');
             }
             setCurrentSessionId(null);
-            toast.error("Your session has been revoked by an administrator.");
+            toast.error((sessData as any).revokedReason || "Your session has been revoked by an administrator.");
             fbSignOut(auth);
           }
         }

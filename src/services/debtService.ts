@@ -37,7 +37,8 @@ export const recordOutstandingDebt = async (
   reservation: Reservation,
   outstandingAmount: number,
   profile: any,
-  notes?: string
+  notes?: string,
+  options?: { classification?: 'receivable' | 'bad_debt' }
 ): Promise<OutstandingDebt> => {
   const debtRef = doc(db, 'hotels', hotelId, 'outstanding_debt_ledger', reservation.id);
   const existingSnap = await getDoc(debtRef);
@@ -48,12 +49,15 @@ export const recordOutstandingDebt = async (
 
   const userName = profile?.displayName || profile?.name || profile?.email || 'Front Desk Staff';
   const roundedAmount = Number(outstandingAmount.toFixed(2));
+  const resolvedClassification: 'receivable' | 'bad_debt' =
+    options?.classification === 'bad_debt' ? 'bad_debt' : 'receivable';
 
   if (existingSnap.exists()) {
     const existing = existingSnap.data() as OutstandingDebt;
     const updatedDebt: Partial<OutstandingDebt> = {
       outstandingAmount: roundedAmount,
       status: roundedAmount <= 0.01 ? 'paid' : (reservation.paidAmount > 0 ? 'partially_paid' : 'outstanding'),
+      classification: options?.classification || existing.classification || 'receivable',
       updatedAt: now.toISOString()
     };
     await database.safeUpdate(debtRef, updatedDebt, {
@@ -76,7 +80,7 @@ export const recordOutstandingDebt = async (
     amount: roundedAmount,
     previousBalance: 0,
     newBalance: roundedAmount,
-    details: `Debt registered at operational check-out for Room ${reservation.roomNumber} (Folio ${folioNum})`
+    details: `Debt registered at operational check-out for Room ${reservation.roomNumber} (Folio ${folioNum})${resolvedClassification === 'bad_debt' ? ' [Auto-marked Bad Debt]' : ''}`
   };
 
   const newDebt: OutstandingDebt = {
@@ -94,6 +98,7 @@ export const recordOutstandingDebt = async (
     originalDebt: roundedAmount,
     outstandingAmount: roundedAmount,
     status: (reservation.paidAmount || 0) > 0 ? 'partially_paid' : 'outstanding',
+    classification: resolvedClassification,
     notes: notes || 'Guest checked out with active outstanding balance.',
     auditHistory: [initialAudit],
     createdAt: now.toISOString(),

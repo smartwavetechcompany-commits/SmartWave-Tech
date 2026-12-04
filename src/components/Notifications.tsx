@@ -3,6 +3,7 @@ import { collection, getDocs, query, where, orderBy, limit, doc, writeBatch, onS
 import { db, handleFirestoreError } from '../firebase';
 import { database } from '../utils/database';
 import { useAuth } from '../contexts/AuthContext';
+import { useSettings } from '../hooks/useSettings';
 import { OperationType } from '../types';
 import { useNavigate } from 'react-router-dom';
 import { 
@@ -35,6 +36,7 @@ interface Notification {
 
 export function Notifications() {
   const { hotel, profile } = useAuth();
+  const { settings: liveSettings } = useSettings(hotel?.id);
   const navigate = useNavigate();
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [isOpen, setIsOpen] = useState(false);
@@ -68,6 +70,75 @@ export function Notifications() {
       } catch (_) {}
     };
   }, [hotel?.id, profile?.uid]);
+
+  // Collection Alerts (Admin Controls -> Notifications -> sendOverduePaymentAlerts):
+  // Daily debounced digest for authorized finance/management/front-desk users when aging debt exists.
+  const sendOverduePaymentAlerts =
+    liveSettings?.notifications?.sendOverduePaymentAlerts ??
+    hotel?.settings?.notifications?.sendOverduePaymentAlerts ??
+    true;
+
+  useEffect(() => {
+    if (!hotel?.id || !profile?.uid || !sendOverduePaymentAlerts) return;
+    const isAuthorized =
+      profile.role === 'hotelAdmin' ||
+      profile.role === 'superAdmin' ||
+      profile.staffRole === 'admin' ||
+      profile.staffRole === 'manager' ||
+      profile.staffRole === 'accountant' ||
+      profile.staffRole === 'frontDesk';
+    if (!isAuthorized) return;
+
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const storageKey = `pms_overdue_alert_${hotel.id}_${profile.uid}_${todayKey}`;
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem(storageKey)) {
+        return;
+      }
+    } catch (_) {}
+
+    let cancelled = false;
+    const checkAgingDebts = async () => {
+      try {
+        const debtSnap = await getDocs(
+          query(
+            collection(db, 'hotels', hotel.id!, 'debts'),
+            where('status', 'in', ['active', 'pending', 'partial']),
+            limit(25)
+          )
+        );
+        if (cancelled) return;
+        const activeCount = debtSnap.docs.filter((d) => {
+          const data = d.data() as any;
+          return Number(data?.remainingBalance ?? data?.amountOwed ?? 0) > 0.01;
+        }).length;
+
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(storageKey, '1');
+          }
+        } catch (_) {}
+
+        if (activeCount > 0) {
+          await createNotification(hotel.id!, {
+            title: 'Collection Alert: Aging Folios',
+            message: `${activeCount} guest debt ledger account${activeCount === 1 ? '' : 's'} require payment follow-up.`,
+            type: 'warning',
+            userId: profile.uid,
+            route: '/debt-ledger',
+          });
+        }
+      } catch (_) {
+        // Non-blocking
+      }
+    };
+
+    const timer = window.setTimeout(checkAgingDebts, 2500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [hotel?.id, profile?.uid, profile?.role, profile?.staffRole, sendOverduePaymentAlerts]);
 
   const markAsRead = async (id: string) => {
     if (!hotel?.id) return;

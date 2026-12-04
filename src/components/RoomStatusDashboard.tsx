@@ -33,6 +33,9 @@ import { SafeModalBoundary } from './SafeModalBoundary';
 import { toast } from 'sonner';
 import { createAuditLog } from '../utils/database';
 import { Pagination } from './Pagination';
+import { useSettings } from '../hooks/useSettings';
+import { canUpdateRoomStatus } from '../utils/policyUtils';
+import { showPolicyBlockedToast } from '../utils/policyToast';
 
 export type OperationalRoomStatus = 
   | 'occupied' 
@@ -46,6 +49,11 @@ export type OperationalRoomStatus =
 
 export function RoomStatusDashboard() {
   const { hotel, profile, customRoles } = useAuth();
+  const { settings: liveSettings } = useSettings();
+  const effectiveHotel = useMemo(
+    () => (hotel ? { ...hotel, settings: liveSettings || hotel.settings } : hotel),
+    [hotel, liveSettings]
+  );
   const [rooms, setRooms] = useState<Room[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
 
@@ -379,6 +387,12 @@ export function RoomStatusDashboard() {
       return;
     }
 
+    const statusPolicy = canUpdateRoomStatus(effectiveHotel, profile, activeRoom, newStatus, customRoles);
+    if (!statusPolicy.allowed) {
+      showPolicyBlockedToast(statusPolicy, 'Status update blocked by hotel policy');
+      return;
+    }
+
     try {
       const roomRef = doc(db, 'hotels', hotel.id, 'rooms', activeRoom.id);
       const now = new Date().toISOString();
@@ -395,7 +409,10 @@ export function RoomStatusDashboard() {
       } else if (newStatus === 'cleaning') {
         updatePayload.housekeepingStatus = 'cleaning';
       } else if (newStatus === 'inspected') {
-        updatePayload.housekeepingStatus = 'awaiting_inspection';
+        updatePayload.housekeepingStatus =
+          (liveSettings?.housekeeping?.requireConfirmationForAvailability ?? hotel?.settings?.housekeeping?.requireConfirmationForAvailability)
+            ? 'inspected'
+            : 'awaiting_inspection';
       }
       await updateDoc(roomRef, updatePayload);
 
@@ -409,6 +426,7 @@ export function RoomStatusDashboard() {
         profile ? { uid: profile.uid, displayName: profile.displayName || profile.email } : undefined
       );
 
+      setActiveRoom({ ...activeRoom, ...updatePayload });
       toast.success(`Room ${activeRoom.roomNumber} updated to ${newStatus}`);
       setShowStatusModal(false);
     } catch (err: any) {
@@ -783,7 +801,11 @@ export function RoomStatusDashboard() {
                     )}
                   </div>
                   <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider", visuals.badgeBg)}>
-                    {visuals.label}
+                    {effectiveStatus === 'inspected' && room.housekeepingStatus === 'inspected'
+                      ? 'Hand-off Pending'
+                      : effectiveStatus === 'inspected' && room.housekeepingStatus === 'awaiting_inspection'
+                      ? 'Awaiting Insp.'
+                      : visuals.label}
                   </span>
                 </div>
 
@@ -963,6 +985,17 @@ export function RoomStatusDashboard() {
                   <div className="text-xs font-bold text-zinc-100">Create Work Order</div>
                   <div className="text-[10px] text-zinc-400">Report issue / maintenance</div>
                 </button>
+
+                {activeRoom.status === 'inspected' && canChangeRoomStatus && (
+                  <button
+                    onClick={() => handleQuickStatusUpdate('clean')}
+                    className="p-3 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 rounded-xl text-left transition-all col-span-2 cursor-pointer"
+                  >
+                    <CheckCircle2 size={18} className="text-cyan-400 mb-1" />
+                    <div className="text-xs font-bold text-cyan-200">Accept Housekeeping Hand-off (Mark Ready)</div>
+                    <div className="text-[10px] text-cyan-300/80">Room is inspected — confirm Clean & Ready for guest check-in</div>
+                  </button>
+                )}
 
                 {canChangeRoomStatus ? (
                   <button

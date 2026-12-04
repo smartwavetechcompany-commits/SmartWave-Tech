@@ -38,6 +38,8 @@ import {
   type DailyOpsReportSectionsConfig,
 } from "../shared/dailyOpsTypes";
 import { emailCustomizationApi } from "./apiClient";
+import { useAuth } from "../../../contexts/AuthContext";
+import { useSettings } from "../../../hooks/useSettings";
 
 interface DailyOperationsReportPanelProps {
   hotelId: string;
@@ -112,6 +114,12 @@ export function DailyOperationsReportPanel({
   canManage,
   callerEmail,
 }: DailyOperationsReportPanelProps) {
+  const { hotel } = useAuth();
+  const { settings: liveSettings } = useSettings(hotelId);
+  const scheduledReportsAllowed =
+    (liveSettings?.reporting?.allowScheduledReports ??
+      hotel?.settings?.reporting?.allowScheduledReports) === true;
+
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [config, setConfig] = useState<DailyOpsReportConfig | null>(null);
@@ -293,11 +301,17 @@ export function DailyOperationsReportPanel({
 
   const handleToggleScheduleEnabled = async () => {
     if (!canManage || !config || saving) return;
+    const nextEnabled = !config.enabled;
+    if (nextEnabled && !scheduledReportsAllowed) {
+      toast.error(
+        'Automated Email Reports are disabled in Admin Controls → Reporting. Enable "Automated Email Reports" there first.'
+      );
+      return;
+    }
     if (scheduledTimeSaveTimerRef.current !== null) {
       window.clearTimeout(scheduledTimeSaveTimerRef.current);
       scheduledTimeSaveTimerRef.current = null;
     }
-    const nextEnabled = !config.enabled;
     const nextConfig: DailyOpsReportConfig = { ...config, enabled: nextEnabled };
     await handleSaveConfig(
       nextConfig,
@@ -366,9 +380,9 @@ export function DailyOperationsReportPanel({
     }
   };
 
-  // Live 15-second due check while automation is enabled so scheduled deliveries trigger on time and update UI immediately
+  // Live 15-second due check while automation is enabled AND permitted by Admin Controls -> Reporting
   useEffect(() => {
-    if (!config?.enabled || !canManage || !hotelId) return;
+    if (!scheduledReportsAllowed || !config?.enabled || !canManage || !hotelId) return;
     let cancelled = false;
 
     const checkDueNow = async () => {
@@ -748,8 +762,20 @@ export function DailyOperationsReportPanel({
     ? COMMON_IANA_TIMEZONES
     : [{ value: config.timezone, label: config.timezone }, ...COMMON_IANA_TIMEZONES];
 
+  const effectiveAutomationActive = Boolean(config.enabled && scheduledReportsAllowed);
+
   return (
     <div className="space-y-6">
+      {!scheduledReportsAllowed && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 flex items-start gap-3">
+          <AlertCircle size={16} className="text-amber-400 shrink-0 mt-0.5" />
+          <div className="text-xs text-amber-200 leading-relaxed">
+            <strong className="font-bold">Automated Email Reports Disabled by Admin Controls:</strong> Scheduled daily report dispatches are paused because{" "}
+            <span className="font-semibold">Admin Controls → Reporting → Automated Email Reports</span> is turned OFF. You can still run Dry-Run diagnostics or send manual reports below.
+          </div>
+        </div>
+      )}
+
       {/* Top Status Overview Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-4">
@@ -759,13 +785,19 @@ export function DailyOperationsReportPanel({
           <div className="mt-1.5 flex items-center gap-2">
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border ${
-                config.enabled
+                effectiveAutomationActive
                   ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
-                  : "bg-zinc-800 text-zinc-400 border-zinc-700"
+                  : config.enabled && !scheduledReportsAllowed
+                    ? "bg-amber-500/10 text-amber-300 border-amber-500/30"
+                    : "bg-zinc-800 text-zinc-400 border-zinc-700"
               }`}
             >
-              {config.enabled ? <CheckCircle2 size={12} /> : <Clock size={12} />}
-              {config.enabled ? "Enabled (Automated)" : "Disabled"}
+              {effectiveAutomationActive ? <CheckCircle2 size={12} /> : <Clock size={12} />}
+              {effectiveAutomationActive
+                ? "Enabled (Automated)"
+                : config.enabled && !scheduledReportsAllowed
+                  ? "Paused (Admin Controls)"
+                  : "Disabled"}
             </span>
           </div>
           <div className="text-[11px] text-zinc-500 mt-2">
@@ -778,10 +810,10 @@ export function DailyOperationsReportPanel({
             Next Scheduled Delivery
           </div>
           <div className="text-sm font-bold text-zinc-100 mt-1.5">
-            {config.enabled && nextScheduled ? nextScheduled.localDisplay : "Paused (Disabled)"}
+            {effectiveAutomationActive && nextScheduled ? nextScheduled.localDisplay : "Paused (Disabled)"}
           </div>
           <div className="text-[11px] text-zinc-500 mt-1">
-            {config.enabled && nextScheduled
+            {effectiveAutomationActive && nextScheduled
               ? `Covers preceding day (${nextScheduled.targetReportDate})`
               : `Default schedule: ${config.scheduledTime || DEFAULT_DAILY_OPS_TIME} (${config.timezone})`}
           </div>

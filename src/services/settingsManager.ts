@@ -1,16 +1,90 @@
 import { doc, onSnapshot, collection, addDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { HotelSettings, Tax, BookingSource } from '../types';
-import { DEFAULT_SETTINGS, DEFAULT_BOOKING_SOURCES } from '../constants';
+import { DEFAULT_SETTINGS, DEFAULT_BOOKING_SOURCES, DEFAULT_LOYALTY_LEVELS } from '../constants';
 import { safeStringify } from '../utils';
 
 type SettingsSubscriber = (settings: HotelSettings) => void;
 type EventCallback = (data: any) => void;
 
+function deepCloneSettings<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val));
+}
+
+export function mergeHotelSettings(rawSettings?: Partial<HotelSettings> | Record<string, any> | null): HotelSettings {
+  const merged = deepCloneSettings(DEFAULT_SETTINGS) as HotelSettings;
+  if (rawSettings && typeof rawSettings === 'object') {
+    (Object.keys(DEFAULT_SETTINGS) as Array<keyof HotelSettings>).forEach((groupKey) => {
+      const defaultGroup = (DEFAULT_SETTINGS[groupKey] as any) || {};
+      const remoteGroup = (rawSettings as any)[groupKey];
+      if (remoteGroup && typeof remoteGroup === 'object') {
+        (merged as any)[groupKey] = {
+          ...deepCloneSettings(defaultGroup),
+          ...deepCloneSettings(remoteGroup),
+        };
+      }
+    });
+  }
+
+  // Keep coupled checkout toggles consistent for partial/legacy Firestore documents
+  if (merged.checkout) {
+    const rawCheckout = (rawSettings as any)?.checkout;
+    if (rawCheckout?.allowBalanceOutstanding === true && rawCheckout?.preventOwingGuestCheckout === undefined) {
+      merged.checkout.preventOwingGuestCheckout = false;
+    }
+    if (rawCheckout?.requireFullPaymentBeforeCheckout === true && rawCheckout?.allowBalanceOutstanding === undefined) {
+      merged.checkout.allowBalanceOutstanding = false;
+    }
+  }
+
+  // Normalize booking sources & defaultBookingSourceId consistently
+  const rawSources = rawSettings?.reservations?.bookingSources;
+  const normalizedSources: BookingSource[] =
+    Array.isArray(rawSources) && rawSources.length > 0
+      ? deepCloneSettings(rawSources)
+      : deepCloneSettings(DEFAULT_BOOKING_SOURCES);
+
+  if (merged.reservations) {
+    merged.reservations.bookingSources = normalizedSources;
+    const configuredDefaultId = merged.reservations.defaultBookingSourceId;
+    const hasValidConfiguredDefault =
+      typeof configuredDefaultId === 'string' &&
+      normalizedSources.some((s) => s.id === configuredDefaultId && s.isActive !== false);
+    if (!hasValidConfiguredDefault) {
+      const fallbackDefault =
+        normalizedSources.find((s) => s.isDefault && s.isActive !== false) ||
+        normalizedSources.find((s) => s.isActive !== false) ||
+        normalizedSources[0];
+      merged.reservations.defaultBookingSourceId = fallbackDefault?.id || 'walk-in';
+    }
+  }
+
+  // Normalize loyalty membership levels safely
+  if (merged.loyalty) {
+    const rawLevels = rawSettings?.loyalty?.membershipLevels;
+    merged.loyalty.membershipLevels =
+      Array.isArray(rawLevels) && rawLevels.length > 0
+        ? deepCloneSettings(rawLevels)
+        : deepCloneSettings(DEFAULT_LOYALTY_LEVELS);
+  }
+
+  // Normalize notification role array safely
+  if (merged.notifications) {
+    const rawRoles = (rawSettings?.notifications as any)?.lowBalanceAlertRoles;
+    if (!Array.isArray(rawRoles)) {
+      (merged.notifications as any).lowBalanceAlertRoles = deepCloneSettings(
+        (DEFAULT_SETTINGS.notifications as any).lowBalanceAlertRoles || ['hotelAdmin', 'manager', 'accountant']
+      );
+    }
+  }
+
+  return merged;
+}
+
 class CentralSettingsManager {
-  private currentSettings: HotelSettings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+  private currentSettings: HotelSettings = deepCloneSettings(DEFAULT_SETTINGS);
   private currentTaxes: Tax[] = [];
-  private currentBookingSources: BookingSource[] = JSON.parse(JSON.stringify(DEFAULT_BOOKING_SOURCES));
+  private currentBookingSources: BookingSource[] = deepCloneSettings(DEFAULT_BOOKING_SOURCES);
   private currentRateConfigs: any[] = [];
   private currentHotelDetails: any = null;
   private currentHotelId: string | null = null;
@@ -155,35 +229,20 @@ class CentralSettingsManager {
         this.currentHotelDetails = data;
         
         // Assemble and merge settings safely with defaults to prevent broken / old properties
-        const settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) as HotelSettings;
-        let hasMissingGroup = false;
-        if (data && data.settings) {
-          Object.keys(DEFAULT_SETTINGS).forEach(group => {
-            const groupKey = group as keyof HotelSettings;
-            if (data.settings[groupKey]) {
-              settings[groupKey] = {
-                ...(DEFAULT_SETTINGS[groupKey] as any),
-                ...(data.settings[groupKey] as any)
-              };
-            } else {
+        const settings = mergeHotelSettings(data?.settings);
+        let hasMissingGroup = !data?.settings;
+        if (data?.settings) {
+          (Object.keys(DEFAULT_SETTINGS) as Array<keyof HotelSettings>).forEach((groupKey) => {
+            if (!data.settings[groupKey]) {
               hasMissingGroup = true;
             }
           });
-        } else {
-          hasMissingGroup = true;
         }
-
-        // Parse booking sources safely
         const rawSources = data?.settings?.reservations?.bookingSources;
-        if (Array.isArray(rawSources) && rawSources.length > 0) {
-          this.currentBookingSources = rawSources;
-        } else {
-          this.currentBookingSources = JSON.parse(JSON.stringify(DEFAULT_BOOKING_SOURCES));
+        if (!Array.isArray(rawSources) || rawSources.length === 0) {
           hasMissingGroup = true;
         }
-        if (settings.reservations) {
-          settings.reservations.bookingSources = this.currentBookingSources;
-        }
+        this.currentBookingSources = deepCloneSettings(settings.reservations.bookingSources || DEFAULT_BOOKING_SOURCES);
 
         // Auto-heal missing settings structure in Firestore
         if (hasMissingGroup && !snap.metadata.hasPendingWrites && !this.clientInitiatedUpdate) {
@@ -405,13 +464,17 @@ class CentralSettingsManager {
 
   setSettings(settings: HotelSettings) {
     this.clientInitiatedUpdate = true;
-    this.currentSettings = { ...settings };
+    const normalized = mergeHotelSettings(settings);
+    this.currentSettings = normalized;
+    this.currentBookingSources = deepCloneSettings(
+      normalized.reservations?.bookingSources || DEFAULT_BOOKING_SOURCES
+    );
     this.broadcast();
     
     // Broadcast specific key updates to event bus
-    Object.keys(settings).forEach(group => {
+    Object.keys(normalized).forEach(group => {
       const groupKey = group as keyof HotelSettings;
-      const subgroup = settings[groupKey];
+      const subgroup = normalized[groupKey];
       if (subgroup && typeof subgroup === 'object') {
         Object.keys(subgroup).forEach(key => {
           const value = (subgroup as any)[key];
@@ -419,18 +482,23 @@ class CentralSettingsManager {
         });
       }
     });
+    this.publish('booking_sources', this.currentBookingSources);
   }
 
   syncFromHotelSnapshot(settings: HotelSettings) {
-    if (safeStringify(this.currentSettings) === safeStringify(settings)) {
+    const normalized = mergeHotelSettings(settings);
+    if (safeStringify(this.currentSettings) === safeStringify(normalized)) {
       return;
     }
-    this.currentSettings = { ...settings };
+    this.currentSettings = normalized;
+    this.currentBookingSources = deepCloneSettings(
+      normalized.reservations?.bookingSources || DEFAULT_BOOKING_SOURCES
+    );
     this.broadcast();
 
-    Object.keys(settings).forEach(group => {
+    Object.keys(normalized).forEach(group => {
       const groupKey = group as keyof HotelSettings;
-      const subgroup = settings[groupKey];
+      const subgroup = normalized[groupKey];
       if (subgroup && typeof subgroup === 'object') {
         Object.keys(subgroup).forEach(key => {
           const value = (subgroup as any)[key];
@@ -438,6 +506,7 @@ class CentralSettingsManager {
         });
       }
     });
+    this.publish('booking_sources', this.currentBookingSources);
   }
 
   getSettings(): HotelSettings {
@@ -469,12 +538,18 @@ class CentralSettingsManager {
 
   setBookingSources(sources: BookingSource[]) {
     this.clientInitiatedUpdate = true;
-    this.currentBookingSources = [...sources];
+    const clonedSources = deepCloneSettings(sources);
+    this.currentBookingSources = clonedSources;
     if (this.currentSettings.reservations) {
-      this.currentSettings.reservations.bookingSources = [...sources];
+      this.currentSettings.reservations.bookingSources = deepCloneSettings(clonedSources);
+      const activeDefault = clonedSources.find(s => s.isDefault && s.isActive !== false);
+      if (activeDefault) {
+        this.currentSettings.reservations.defaultBookingSourceId = activeDefault.id;
+        this.publish('reservations.defaultBookingSourceId', activeDefault.id);
+      }
     }
-    this.publish('booking_sources', sources);
-    this.publish('reservations.bookingSources', sources);
+    this.publish('booking_sources', clonedSources);
+    this.publish('reservations.bookingSources', clonedSources);
     this.broadcast();
   }
 

@@ -31,26 +31,40 @@ export function useBookingSources() {
   const [bookingSources, setBookingSourcesState] = useState<BookingSource[]>(() => {
     return settingsManager.getBookingSources();
   });
+  const [defaultSourceId, setDefaultSourceIdState] = useState<string | undefined>(() => {
+    return settingsManager.getReservationSettings()?.defaultBookingSourceId;
+  });
 
   useEffect(() => {
-    const unsub = settingsManager.subscribeToKey('booking_sources', (sources) => {
+    const unsubSources = settingsManager.subscribeToKey('booking_sources', (sources) => {
       if (Array.isArray(sources) && sources.length > 0) {
         setBookingSourcesState(sources);
       }
     });
-    return unsub;
+    const unsubDefaultId = settingsManager.subscribeToKey('reservations.defaultBookingSourceId', (nextId) => {
+      setDefaultSourceIdState(typeof nextId === 'string' ? nextId : undefined);
+    });
+    return () => {
+      unsubSources();
+      unsubDefaultId();
+    };
   }, []);
 
   const activeBookingSources = (bookingSources && bookingSources.length > 0 ? bookingSources : DEFAULT_BOOKING_SOURCES)
     .filter(s => s.isActive !== false)
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
-  const defaultBookingSource = activeBookingSources.find(s => s.isDefault) || activeBookingSources[0] || DEFAULT_BOOKING_SOURCES[0];
+  const defaultBookingSource =
+    (defaultSourceId ? activeBookingSources.find(s => s.id === defaultSourceId) : undefined) ||
+    activeBookingSources.find(s => s.isDefault) ||
+    activeBookingSources[0] ||
+    DEFAULT_BOOKING_SOURCES[0];
 
   return {
     bookingSources: bookingSources && bookingSources.length > 0 ? bookingSources : DEFAULT_BOOKING_SOURCES,
     activeBookingSources: activeBookingSources.length > 0 ? activeBookingSources : [DEFAULT_BOOKING_SOURCES[0]],
     defaultBookingSource,
+    defaultBookingSourceId: defaultSourceId || defaultBookingSource.id,
     setBookingSources: (newSources: BookingSource[]) => {
       settingsManager.setBookingSources(newSources);
     }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -44,18 +44,75 @@ import { cn, safeStringify } from '../utils';
 import { toast } from 'sonner';
 
 import { useSettings } from '../hooks/useSettings';
-import { settingsManager } from '../services/settingsManager';
+import { settingsManager, mergeHotelSettings } from '../services/settingsManager';
 import { hasPermission } from '../utils/permissions';
 
 const DEFAULT_SETTINGS_LOCAL = DEFAULT_SETTINGS;
+
+interface SettingsPatch {
+  group: keyof HotelSettings;
+  key: string;
+  value: any;
+}
+
+function expandCoupledPatches(patches: SettingsPatch[]): SettingsPatch[] {
+  const expanded: SettingsPatch[] = [];
+  const seen = new Set<string>();
+
+  const pushPatch = (patch: SettingsPatch) => {
+    const id = `${String(patch.group)}.${patch.key}`;
+    // Overwrite earlier entry for same key so explicit ordering wins
+    const existingIdx = expanded.findIndex(p => `${String(p.group)}.${p.key}` === id);
+    if (existingIdx >= 0) {
+      expanded[existingIdx] = patch;
+    } else {
+      expanded.push(patch);
+    }
+    seen.add(id);
+  };
+
+  for (const patch of patches) {
+    pushPatch(patch);
+    if (patch.group === 'checkout') {
+      if (patch.key === 'allowBalanceOutstanding' && patch.value === true) {
+        pushPatch({ group: 'checkout', key: 'preventOwingGuestCheckout', value: false });
+        pushPatch({ group: 'checkout', key: 'requireFullPaymentBeforeCheckout', value: false });
+      } else if (patch.key === 'preventOwingGuestCheckout' && patch.value === true) {
+        pushPatch({ group: 'checkout', key: 'allowBalanceOutstanding', value: false });
+      } else if (patch.key === 'requireFullPaymentBeforeCheckout' && patch.value === true) {
+        pushPatch({ group: 'checkout', key: 'allowBalanceOutstanding', value: false });
+        pushPatch({ group: 'checkout', key: 'preventOwingGuestCheckout', value: true });
+      }
+    }
+    if (patch.key === 'lockInvoicesAfterCheckout') {
+      pushPatch({ group: 'checkout', key: 'lockInvoicesAfterCheckout', value: patch.value });
+      pushPatch({ group: 'financial', key: 'lockInvoicesAfterCheckout', value: patch.value });
+    }
+  }
+
+  return expanded;
+}
 
 export function AdminSettings() {
   const { hotel, profile, customRoles = [] } = useAuth();
   const [activeTab, setActiveTab ] = useState<keyof HotelSettings>('checkout');
   const { settings, setSettings } = useSettings();
-  const [localSettings, setLocalSettings] = useState<HotelSettings>(settings);
+  const [localSettings, setLocalSettings] = useState<HotelSettings>(() => mergeHotelSettings(settings));
   const [isSaving, setIsSaving] = useState(false);
   const [hasChanges, setHasChanges] = useState(false);
+
+  const settingsRef = useRef<HotelSettings>(mergeHotelSettings(settings));
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
+  const saveQueueRef = useRef<Promise<any>>(Promise.resolve());
+  const pendingWritesRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const isAdmin = profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin';
   const canEdit = hasPermission(profile, 'edit_settings', customRoles) || 
@@ -79,69 +136,161 @@ export function AdminSettings() {
     benefits: string;
   }>({ name: '', minPoints: '0', color: '#f59e0b', benefits: '' });
 
-  // Sync with remote settings from real-time hook when no pending local edits
+  // Sync with remote settings from real-time hook while preserving only active unblurred input keys
   useEffect(() => {
-    if (!hasChanges) {
-      setLocalSettings(settings);
+    const incoming = mergeHotelSettings(settings);
+    const currentLocal = settingsRef.current;
+    if (dirtyKeysRef.current.size > 0) {
+      dirtyKeysRef.current.forEach((fullKey) => {
+        const dotIdx = fullKey.indexOf('.');
+        if (dotIdx <= 0) return;
+        const groupKey = fullKey.slice(0, dotIdx) as keyof HotelSettings;
+        const fieldKey = fullKey.slice(dotIdx + 1);
+        if (groupKey && fieldKey && (currentLocal as any)[groupKey]) {
+          if (!(incoming as any)[groupKey]) (incoming as any)[groupKey] = {};
+          (incoming as any)[groupKey][fieldKey] = (currentLocal[groupKey] as any)[fieldKey];
+        }
+      });
     }
-  }, [settings, hasChanges]);
+    settingsRef.current = incoming;
+    setLocalSettings(incoming);
+    setHasChanges(dirtyKeysRef.current.size > 0);
+  }, [settings]);
 
-  const saveSettings = async (updatedSettings: HotelSettings, group?: keyof HotelSettings, key? : string) => {
+  const enqueueSettingsPatch = (
+    rawPatches: SettingsPatch[],
+    options?: { toastMessage?: string; details?: string }
+  ): Promise<boolean> => {
+    if (!hotel?.id) return Promise.resolve(false);
+    if (!canEdit) {
+      toast.error('Permission denied: Modifying hotel settings requires edit_settings permission.');
+      return Promise.resolve(false);
+    }
+    const touchesAutoNight = rawPatches.some(
+      (p) => p.group === 'reservations' && p.key === 'autoNightDeduction'
+    );
+    if (touchesAutoNight && !isAdmin) {
+      toast.error('Permission denied: Only an Admin can change Auto Night Deduction.');
+      return Promise.resolve(false);
+    }
+
+    const patches = expandCoupledPatches(rawPatches).filter(
+      (p) => !(p.group === 'reservations' && p.key === 'autoNightDeduction' && !isAdmin)
+    );
+    if (patches.length === 0) return Promise.resolve(false);
+
+    const run = saveQueueRef.current.then(async () => {
+      const prevSnapshot = mergeHotelSettings(settingsRef.current);
+      const nextSettings = mergeHotelSettings(prevSnapshot);
+
+      const updateData: Record<string, any> = {};
+      for (const patch of patches) {
+        if (!(nextSettings as any)[patch.group]) {
+          (nextSettings as any)[patch.group] = {};
+        }
+        (nextSettings as any)[patch.group][patch.key] = patch.value;
+        updateData[`settings.${String(patch.group)}.${patch.key}`] = patch.value;
+      }
+
+      // Optimistic local & central manager sync
+      settingsRef.current = nextSettings;
+      if (isMountedRef.current) {
+        setLocalSettings(nextSettings);
+      }
+      setSettings(nextSettings);
+      if (patches.some((p) => p.group === 'reservations' && p.key === 'bookingSources')) {
+        settingsManager.setBookingSources(nextSettings.reservations.bookingSources || DEFAULT_BOOKING_SOURCES);
+      }
+
+      pendingWritesRef.current += 1;
+      if (isMountedRef.current) {
+        setIsSaving(true);
+      }
+
+      try {
+        const primaryPatch = patches[0];
+        const writeRes = await database.safeUpdate(doc(db, 'hotels', hotel.id), updateData, {
+          hotelId: hotel.id,
+          module: 'Admin Settings',
+          action: 'UPDATE_ADMIN_SETTINGS',
+          details:
+            options?.details ||
+            `Updated hotel operational controls (${patches.map((p) => `${String(p.group)}.${p.key}`).join(', ')})`,
+          metadata: {
+            group: primaryPatch?.group,
+            key: primaryPatch?.key,
+            value: primaryPatch?.value,
+            patches: patches.map((p) => ({ group: p.group, key: p.key, value: p.value })),
+          },
+        });
+
+        if ((writeRes as any)?.success === false) {
+          settingsRef.current = prevSnapshot;
+          if (isMountedRef.current) {
+            setLocalSettings(prevSnapshot);
+          }
+          setSettings(prevSnapshot);
+          toast.error(
+            (writeRes as any)?.quotaExhausted
+              ? 'Database write quota exceeded; setting change reverted.'
+              : 'Failed to save settings.'
+          );
+          return false;
+        }
+
+        for (const patch of patches) {
+          dirtyKeysRef.current.delete(`${String(patch.group)}.${patch.key}`);
+        }
+        if (isMountedRef.current) {
+          setHasChanges(dirtyKeysRef.current.size > 0);
+        }
+        toast.success(options?.toastMessage || 'Settings updated in real-time');
+        return true;
+      } catch (err: any) {
+        console.error('Save admin settings error:', err);
+        settingsRef.current = prevSnapshot;
+        if (isMountedRef.current) {
+          setLocalSettings(prevSnapshot);
+        }
+        setSettings(prevSnapshot);
+        toast.error('Failed to update settings');
+        return false;
+      } finally {
+        pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+        if (isMountedRef.current && pendingWritesRef.current === 0) {
+          setIsSaving(false);
+        }
+      }
+    });
+
+    saveQueueRef.current = run.catch(() => false);
+    return run;
+  };
+
+  const flushDirtySettings = async () => {
     if (!hotel?.id) return;
     if (!canEdit) {
       toast.error('Permission denied: Modifying hotel settings requires edit_settings permission.');
       return;
     }
-    if (group === 'reservations' && key === 'autoNightDeduction' && !isAdmin) {
-      toast.error('Permission denied: Only an Admin can change Auto Night Deduction.');
+    const dirtyEntries = Array.from(dirtyKeysRef.current);
+    const patches: SettingsPatch[] = [];
+    for (const fullKey of dirtyEntries) {
+      const dotIdx = fullKey.indexOf('.');
+      if (dotIdx <= 0) continue;
+      const group = fullKey.slice(0, dotIdx) as keyof HotelSettings;
+      const key = fullKey.slice(dotIdx + 1);
+      const val = (settingsRef.current?.[group] as any)?.[key];
+      if (val !== undefined) {
+        patches.push({ group, key, value: val });
+      }
+    }
+    if (patches.length === 0) {
+      toast.success('All settings already synced');
+      setHasChanges(false);
       return;
     }
-    setIsSaving(true);
-    try {
-      // Preserve admin-only autoNightDeduction value if a non-admin staff member saves other settings
-      const safeUpdatedSettings: HotelSettings = !isAdmin
-        ? {
-            ...updatedSettings,
-            reservations: {
-              ...updatedSettings.reservations,
-              autoNightDeduction:
-                settings?.reservations?.autoNightDeduction ??
-                DEFAULT_SETTINGS_LOCAL.reservations.autoNightDeduction ??
-                true,
-            },
-          }
-        : updatedSettings;
-
-      // Use Firestore dot notation to update nesting safely without overwriting other groups
-      const updateData: any = {};
-      if (group && key) {
-        updateData[`settings.${group}.${key}`] = (safeUpdatedSettings[group] as any)[key];
-      } else if (group) {
-        updateData[`settings.${group}`] = safeUpdatedSettings[group];
-      } else {
-        updateData.settings = safeUpdatedSettings;
-      }
-
-      await database.safeUpdate(doc(db, 'hotels', hotel.id), updateData, {
-        hotelId: hotel.id,
-        module: 'Admin Settings',
-        action: 'UPDATE_ADMIN_SETTINGS',
-        details: `Updated hotel operational controls${group ? ` (${group})` : ''}`,
-        metadata: {
-          group,
-          key,
-          value: group && key ? (safeUpdatedSettings[group] as any)[key] : undefined
-        }
-      });
-      setSettings(safeUpdatedSettings);
-      toast.success('Settings updated in real-time');
-      setHasChanges(false);
-    } catch (err: any) {
-      console.error("Save admin settings error:", err);
-      toast.error('Failed to update settings');
-    } finally {
-      setIsSaving(false);
-    }
+    await enqueueSettingsPatch(patches);
   };
 
   const handleToggle = (group: keyof HotelSettings, key: string) => {
@@ -153,33 +302,12 @@ export function AdminSettings() {
       toast.error('Permission denied: Modifying operational controls requires edit_settings permission.');
       return;
     }
-    const isSpecialLock = key === 'lockInvoicesAfterCheckout';
     const currentGroup = {
       ...((DEFAULT_SETTINGS_LOCAL[group] as any) || {}),
-      ...((localSettings[group] as any) || {}),
+      ...((settingsRef.current[group] as any) || {}),
     };
     const nextVal = !currentGroup[key];
-    const updated = {
-      ...localSettings,
-      [group]: {
-        ...currentGroup,
-        [key]: nextVal
-      }
-    };
-
-    if (isSpecialLock) {
-      if (!updated.checkout) (updated as any).checkout = {};
-      if (!updated.financial) (updated as any).financial = {};
-      updated.checkout.lockInvoicesAfterCheckout = nextVal;
-      updated.financial.lockInvoicesAfterCheckout = nextVal;
-    }
-
-    setLocalSettings(updated);
-    if (isSpecialLock) {
-      saveSettings(updated);
-    } else {
-      saveSettings(updated, group, key);
-    }
+    void enqueueSettingsPatch([{ group, key, value: nextVal }]);
   };
 
   const currentSources: BookingSource[] = (
@@ -188,21 +316,12 @@ export function AdminSettings() {
       : DEFAULT_BOOKING_SOURCES
   );
 
-  const saveBookingSources = async (sources: BookingSource[]) => {
+  const saveBookingSources = async (sources: BookingSource[]): Promise<boolean> => {
     if (!canEdit) {
       toast.error('Permission denied: Modifying booking sources requires edit_settings permission.');
-      return;
+      return false;
     }
-    const updated = {
-      ...localSettings,
-      reservations: {
-        ...localSettings.reservations,
-        bookingSources: sources
-      }
-    };
-    setLocalSettings(updated);
-    settingsManager.setBookingSources(sources);
-    await saveSettings(updated, 'reservations', 'bookingSources');
+    return enqueueSettingsPatch([{ group: 'reservations', key: 'bookingSources', value: sources }]);
   };
 
   const handleAddBookingSource = async (e: React.FormEvent) => {
@@ -227,9 +346,11 @@ export function AdminSettings() {
       createdAt: new Date().toISOString()
     };
     const updated = [...currentSources, newSource];
-    await saveBookingSources(updated);
-    setNewSourceName('');
-    toast.success(`Booking source "${trimmed}" added.`);
+    const ok = await saveBookingSources(updated);
+    if (ok) {
+      setNewSourceName('');
+      toast.success(`Booking source "${trimmed}" added.`);
+    }
   };
 
   const handleToggleSourceActive = async (id: string) => {
@@ -250,18 +371,13 @@ export function AdminSettings() {
       isDefault: s.id === id,
       isActive: s.id === id ? true : s.isActive
     }));
-    const updatedSettings = {
-      ...localSettings,
-      reservations: {
-        ...localSettings.reservations,
-        bookingSources: updated,
-        defaultBookingSourceId: id
-      }
-    };
-    setLocalSettings(updatedSettings);
-    settingsManager.setBookingSources(updated);
-    await saveSettings(updatedSettings);
-    toast.success('Default booking source updated');
+    await enqueueSettingsPatch(
+      [
+        { group: 'reservations', key: 'bookingSources', value: updated },
+        { group: 'reservations', key: 'defaultBookingSourceId', value: id },
+      ],
+      { toastMessage: 'Default booking source updated' }
+    );
   };
 
   const handleReorderSource = async (index: number, direction: 'up' | 'down') => {
@@ -308,15 +424,13 @@ export function AdminSettings() {
 
   const handleInputChange = (group: keyof HotelSettings, key: string, value: any) => {
     if (!canEdit) return;
-    setLocalSettings((prev) => ({
-      ...prev,
-      [group]: {
-        ...((DEFAULT_SETTINGS_LOCAL[group] as any) || {}),
-        ...((prev[group] as any) || {}),
-        [key]: value
-      }
-    }));
-    setHasChanges(true); // Inputs wait for manual save or blur
+    const next = mergeHotelSettings(settingsRef.current);
+    if (!(next as any)[group]) (next as any)[group] = {};
+    (next as any)[group][key] = value;
+    settingsRef.current = next;
+    dirtyKeysRef.current.add(`${String(group)}.${key}`);
+    setLocalSettings(next);
+    setHasChanges(true); // Inputs wait for manual save, blur, or Enter
   };
 
   const currentLoyaltyLevels: LoyaltyMembershipLevel[] = (
@@ -325,22 +439,13 @@ export function AdminSettings() {
       : DEFAULT_LOYALTY_LEVELS
   );
 
-  const saveLoyaltyLevels = async (levels: LoyaltyMembershipLevel[]) => {
+  const saveLoyaltyLevels = async (levels: LoyaltyMembershipLevel[]): Promise<boolean> => {
     if (!canEdit) {
       toast.error('Permission denied: Modifying loyalty policy requires edit_settings permission.');
-      return;
+      return false;
     }
     const sorted = [...levels].sort((a, b) => (a.minPoints || 0) - (b.minPoints || 0));
-    const updated: HotelSettings = {
-      ...localSettings,
-      loyalty: {
-        ...(DEFAULT_SETTINGS_LOCAL.loyalty!),
-        ...(localSettings.loyalty || {}),
-        membershipLevels: sorted,
-      },
-    };
-    setLocalSettings(updated);
-    await saveSettings(updated, 'loyalty', 'membershipLevels');
+    return enqueueSettingsPatch([{ group: 'loyalty', key: 'membershipLevels', value: sorted }]);
   };
 
   const handleAddLoyaltyLevel = async (e: React.FormEvent) => {
@@ -367,11 +472,13 @@ export function AdminSettings() {
       color: newLevelColor || '#f59e0b',
       benefits,
     };
-    await saveLoyaltyLevels([...currentLoyaltyLevels, nextLevel]);
-    setNewLevelName('');
-    setNewLevelMinPoints('1000');
-    setNewLevelBenefits('');
-    toast.success(`Membership level "${trimmedName}" added.`);
+    const ok = await saveLoyaltyLevels([...currentLoyaltyLevels, nextLevel]);
+    if (ok) {
+      setNewLevelName('');
+      setNewLevelMinPoints('1000');
+      setNewLevelBenefits('');
+      toast.success(`Membership level "${trimmedName}" added.`);
+    }
   };
 
   const handleSaveEditedLoyaltyLevel = async (levelId: string) => {
@@ -391,9 +498,11 @@ export function AdminSettings() {
         ? { ...lvl, name: trimmedName, minPoints: minPts, color: editingLevelDraft.color || lvl.color, benefits }
         : lvl
     );
-    await saveLoyaltyLevels(updated);
-    setEditingLevelId(null);
-    toast.success(`Membership level "${trimmedName}" updated.`);
+    const ok = await saveLoyaltyLevels(updated);
+    if (ok) {
+      setEditingLevelId(null);
+      toast.success(`Membership level "${trimmedName}" updated.`);
+    }
   };
 
   const handleDeleteLoyaltyLevel = async (levelId: string, name: string) => {
@@ -403,8 +512,10 @@ export function AdminSettings() {
       return;
     }
     const updated = currentLoyaltyLevels.filter((l) => l.id !== levelId);
-    await saveLoyaltyLevels(updated);
-    toast.success(`Membership level "${name}" removed.`);
+    const ok = await saveLoyaltyLevels(updated);
+    if (ok) {
+      toast.success(`Membership level "${name}" removed.`);
+    }
   };
 
   const handleInputBlur = (group: keyof HotelSettings, key: string) => {
@@ -413,30 +524,26 @@ export function AdminSettings() {
       group === 'loyalty' &&
       (key === 'minimumRedemptionPoints' || key === 'maximumRedemptionPointsPerBooking')
     ) {
-      const currentLoyalty = { ...(DEFAULT_SETTINGS_LOCAL.loyalty!), ...(localSettings.loyalty || {}) };
+      const currentLoyalty = { ...(DEFAULT_SETTINGS_LOCAL.loyalty!), ...(settingsRef.current.loyalty || {}) };
       const rawMin = Math.floor(Number(currentLoyalty.minimumRedemptionPoints) || 0);
       const clampedMin = Math.min(5000, Math.max(100, rawMin || 100));
       const rawMax = Math.floor(Number(currentLoyalty.maximumRedemptionPointsPerBooking) || 0);
       const clampedMax = Math.max(clampedMin, Math.min(5000, rawMax > 0 ? rawMax : 5000));
       if (rawMin !== clampedMin || rawMax !== clampedMax) {
-        const normalized: HotelSettings = {
-          ...localSettings,
-          loyalty: {
-            ...currentLoyalty,
-            minimumRedemptionPoints: clampedMin,
-            maximumRedemptionPointsPerBooking: clampedMax,
-          },
-        };
-        setLocalSettings(normalized);
-        saveSettings(normalized, 'loyalty', key);
+        void enqueueSettingsPatch([
+          { group: 'loyalty', key: 'minimumRedemptionPoints', value: clampedMin },
+          { group: 'loyalty', key: 'maximumRedemptionPointsPerBooking', value: clampedMax },
+        ]);
         toast.info(
           `Redemption limits enforced within policy bounds: Min ${clampedMin.toLocaleString()} pts, Max ${clampedMax.toLocaleString()} pts per booking.`
         );
         return;
       }
     }
-    if (hasChanges) {
-      saveSettings(localSettings, group, key);
+    const fullKey = `${String(group)}.${key}`;
+    if (dirtyKeysRef.current.has(fullKey)) {
+      const val = (settingsRef.current?.[group] as any)?.[key];
+      void enqueueSettingsPatch([{ group, key, value: val }]);
     }
   };
 
@@ -529,6 +636,12 @@ export function AdminSettings() {
           disabled={!canEdit}
           value={rawVal !== undefined && rawVal !== null ? rawVal : ''}
           onChange={(e) => handleInputChange(group, key, actualType === 'number' ? (parseFloat(e.target.value) || 0) : e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              (e.currentTarget as HTMLInputElement).blur();
+            }
+          }}
           onBlur={() => handleInputBlur(group, key)}
           className={cn(
             "bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-sm text-zinc-50 outline-none focus:border-emerald-500 w-24 text-right",
@@ -557,12 +670,12 @@ export function AdminSettings() {
           <p className="text-zinc-400">Configure operational rules and system-wide policies</p>
         </div>
         <button
-          onClick={() => saveSettings(localSettings)}
+          onClick={() => void flushDirtySettings()}
           disabled={isSaving || !canEdit}
           className="bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 px-6 py-2 rounded-lg font-black flex items-center gap-2 hover:bg-emerald-500/20 transition-all active:scale-95 disabled:opacity-40 disabled:scale-100 disabled:cursor-not-allowed"
         >
-          <div className={cn("w-2 h-2 rounded-full", isSaving ? "bg-amber-500 animate-pulse" : canEdit ? "bg-emerald-500" : "bg-zinc-500")} />
-          {isSaving ? 'Syncing...' : canEdit ? 'Settings Auto-Saved' : 'Read-Only'}
+          <div className={cn("w-2 h-2 rounded-full", isSaving ? "bg-amber-500 animate-pulse" : hasChanges ? "bg-amber-400" : canEdit ? "bg-emerald-500" : "bg-zinc-500")} />
+          {isSaving ? 'Syncing...' : hasChanges ? 'Save Pending Edits' : canEdit ? 'Settings Auto-Saved' : 'Read-Only'}
         </button>
       </header>
 
@@ -677,19 +790,14 @@ export function AdminSettings() {
                           value={localSettings.reservations?.noShowPenaltyType || 'fixed'}
                           onChange={(e) => {
                             const nextType = e.target.value as 'fixed' | 'percentage';
-                            const updated: HotelSettings = {
-                              ...localSettings,
-                              reservations: {
-                                ...localSettings.reservations,
-                                noShowPenaltyType: nextType,
-                                noShowPenaltyAmount:
-                                  nextType === 'percentage'
-                                    ? Math.min(100, Math.max(0, Number(localSettings.reservations?.noShowPenaltyAmount ?? 0)))
-                                    : Math.max(0, Number(localSettings.reservations?.noShowPenaltyAmount ?? 0))
-                              }
-                            };
-                            setLocalSettings(updated);
-                            saveSettings(updated, 'reservations', 'noShowPenaltyType');
+                            const nextAmount =
+                              nextType === 'percentage'
+                                ? Math.min(100, Math.max(0, Number(settingsRef.current.reservations?.noShowPenaltyAmount ?? 0)))
+                                : Math.max(0, Number(settingsRef.current.reservations?.noShowPenaltyAmount ?? 0));
+                            void enqueueSettingsPatch([
+                              { group: 'reservations', key: 'noShowPenaltyType', value: nextType },
+                              { group: 'reservations', key: 'noShowPenaltyAmount', value: nextAmount },
+                            ]);
                           }}
                           className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
@@ -745,19 +853,14 @@ export function AdminSettings() {
                           value={localSettings.reservations?.cancellationFeeType || 'fixed'}
                           onChange={(e) => {
                             const nextType = e.target.value as 'fixed' | 'percentage';
-                            const updated: HotelSettings = {
-                              ...localSettings,
-                              reservations: {
-                                ...localSettings.reservations,
-                                cancellationFeeType: nextType,
-                                cancellationFeeAmount:
-                                  nextType === 'percentage'
-                                    ? Math.min(100, Math.max(0, Number(localSettings.reservations?.cancellationFeeAmount ?? 0)))
-                                    : Math.max(0, Number(localSettings.reservations?.cancellationFeeAmount ?? 0))
-                              }
-                            };
-                            setLocalSettings(updated);
-                            saveSettings(updated, 'reservations', 'cancellationFeeType');
+                            const nextAmount =
+                              nextType === 'percentage'
+                                ? Math.min(100, Math.max(0, Number(settingsRef.current.reservations?.cancellationFeeAmount ?? 0)))
+                                : Math.max(0, Number(settingsRef.current.reservations?.cancellationFeeAmount ?? 0));
+                            void enqueueSettingsPatch([
+                              { group: 'reservations', key: 'cancellationFeeType', value: nextType },
+                              { group: 'reservations', key: 'cancellationFeeAmount', value: nextAmount },
+                            ]);
                           }}
                           className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
@@ -1218,6 +1321,12 @@ export function AdminSettings() {
                 {renderToggle('notifications', 'sendRoomStatusAlerts', 'Cleaning Status Updates', 'Notify Front Desk when housekeeping completes a room.')}
                 {renderToggle('notifications', 'enableEmail', 'Email Bridge', 'Forward critical alerts to admin email address.')}
                 {renderToggle('notifications', 'enableSms', 'SMS Integration', 'Enable Short Message Service for emergency alerts (Requires config).')}
+                {((localSettings?.notifications as any)?.enableSms ?? false) && (
+                  <div className="flex items-start gap-2.5 p-3.5 bg-amber-500/5 border border-amber-500/20 rounded-xl text-xs text-amber-300/90">
+                    <Info size={15} className="shrink-0 mt-0.5 text-amber-400" />
+                    <span>No external SMS gateway configured yet — alerts continue via Email &amp; In-App Push.</span>
+                  </div>
+                )}
                 <div className="h-px bg-zinc-800 my-4" />
                 {renderToggle('notifications', 'enableLowBalanceAlerts', 'Enable Low Balance Alerts', 'Trigger real-time credit warnings whenever a corporate account available credit dips.')}
                 {renderToggle('notifications', 'lowBalanceAlertMinorDips', 'Alert on Every Minor Dip', 'If enabled, triggers alerts on every minor debt increase. If disabled, alerts only trigger when available credit breaches the major threshold limit.')}
@@ -1244,18 +1353,14 @@ export function AdminSettings() {
                             key={role.id}
                             type="button"
                             onClick={() => {
-                              const updatedRoles = isChecked
-                                ? activeRoles.filter((r: string) => r !== role.id)
-                                : [...activeRoles, role.id];
-                              const updated = {
-                                ...localSettings,
-                                notifications: {
-                                  ...localSettings.notifications,
-                                  lowBalanceAlertRoles: updatedRoles,
-                                },
-                              };
-                              setLocalSettings(updated);
-                              saveSettings(updated, 'notifications', 'lowBalanceAlertRoles');
+                              const currentRoles = (settingsRef.current?.notifications as any)?.lowBalanceAlertRoles ?? ['hotelAdmin', 'manager', 'accountant'];
+                              const currentlyChecked = currentRoles.includes(role.id);
+                              const updatedRoles = currentlyChecked
+                                ? currentRoles.filter((r: string) => r !== role.id)
+                                : [...currentRoles, role.id];
+                              void enqueueSettingsPatch([
+                                { group: 'notifications', key: 'lowBalanceAlertRoles', value: updatedRoles },
+                              ]);
                             }}
                             className={cn(
                               "px-3 py-1.5 rounded-lg text-xs font-bold uppercase transition-all border",

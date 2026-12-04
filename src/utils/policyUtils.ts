@@ -144,24 +144,77 @@ export const canCheckout = (
     });
   }
 
-  // Check the setting: "Allow Checkout with Outstanding Balance"
+  // Check the setting: "Allow Checkout with Outstanding Balance" & "Strict Zero-Balance Checkout"
   if (!settings.allowBalanceOutstanding) {
-    // Corporate postpaid override
-    if (settings.allowPostpaidCheckout && (reservation.corporateId || (reservation as any).isPostpaid)) {
+    // Corporate postpaid override (cannot bypass explicit Strict Zero-Balance Checkout)
+    if (
+      settings.preventOwingGuestCheckout !== true &&
+      settings.allowPostpaidCheckout &&
+      (reservation.corporateId || (reservation as any).isPostpaid)
+    ) {
       return { allowed: true };
     }
+    const isStrictZeroBalance = settings.preventOwingGuestCheckout === true;
     return buildPolicyBlockResult({
-      policyName: 'Allow Checkout with Outstanding Balance',
+      policyName: isStrictZeroBalance
+        ? 'Strict Zero-Balance Checkout (Prevent Owing Guest Checkout)'
+        : 'Allow Checkout with Outstanding Balance',
       policyCategory: 'Checkout Policies',
       policySection: 'Admin Control Policy → Checkout Policies',
-      configuredCondition: settings.allowPostpaidCheckout
-        ? 'Checkout with unpaid balance is disabled (except linked Corporate Postpaid bookings)'
-        : 'Checkout with unpaid balance is disabled',
+      configuredCondition: isStrictZeroBalance
+        ? 'Strict Zero-Balance Checkout is enabled (all debts must be settled before checkout)'
+        : settings.allowPostpaidCheckout
+          ? 'Checkout with unpaid balance is disabled (except linked Corporate Postpaid bookings)'
+          : 'Checkout with unpaid balance is disabled',
       reason: `Guest has an unpaid outstanding balance of ${formatPolicyCurrency(outstandingBalance, hotel)}.`,
       suggestedAction: 'Settle the outstanding balance in Guest Folio (or transfer to an approved Corporate Account if applicable), or ask a Hotel Administrator to review Checkout Policies.',
     });
   }
 
+  // When Allow Checkout with Outstanding Balance is enabled, enforce optional Manager/Admin approval gate
+  if (settings.requireApprovalForDebtCheckout === true) {
+    const hasDebtApprovalAuthority =
+      profile.role === 'hotelAdmin' ||
+      profile.role === 'superAdmin' ||
+      profile.staffRole === 'admin' ||
+      profile.staffRole === 'manager' ||
+      hasPermission(profile, 'override_checkout', customRoles);
+    if (!hasDebtApprovalAuthority) {
+      return buildPolicyBlockResult({
+        policyName: 'Require Approval for Debt Checkout',
+        policyCategory: 'Checkout Policies',
+        policySection: 'Admin Control Policy → Checkout Policies',
+        configuredCondition: 'Manager or Hotel Administrator approval (override_checkout) is required to check out a guest with an outstanding balance',
+        reason: `Guest has an unpaid balance of ${formatPolicyCurrency(outstandingBalance, hotel)}, which requires Manager or Admin approval under hotel policy.`,
+        suggestedAction: 'Collect full payment first, or ask a Manager / Hotel Administrator (or staff with override_checkout permission) to authorize checkout.',
+      });
+    }
+  }
+
+  return { allowed: true };
+};
+
+export const validateCheckoutPartialPayment = (
+  hotel: Hotel | null,
+  paymentAmount: number,
+  outstandingBalance: number,
+  isCheckoutSettlement: boolean = true
+): PolicyCheckResult => {
+  if (!hotel) return { allowed: false, message: 'System error: Missing hotel context' };
+  const settings = hotel.settings?.checkout;
+  if (!settings || settings.allowPartialPaymentCheckout !== false || !isCheckoutSettlement) {
+    return { allowed: true };
+  }
+  if (outstandingBalance > 0.01 && paymentAmount + 0.01 < outstandingBalance) {
+    return buildPolicyBlockResult({
+      policyName: 'Allow Partial Payment Checkout',
+      policyCategory: 'Checkout Policies',
+      policySection: 'Admin Control Policy → Checkout Policies',
+      configuredCondition: 'Partial payments during checkout are disabled (full outstanding balance must be paid)',
+      reason: `Entered payment of ${formatPolicyCurrency(paymentAmount, hotel)} is less than the remaining checkout balance of ${formatPolicyCurrency(outstandingBalance, hotel)}.`,
+      suggestedAction: `Collect the full remaining balance (${formatPolicyCurrency(outstandingBalance, hotel)}) or ask a Hotel Administrator to enable "Allow Partial Payment Checkout" in Admin Control Policy → Checkout Policies.`,
+    });
+  }
   return { allowed: true };
 };
 
@@ -309,6 +362,24 @@ export const canCheckIn = (
         reason: `Room ${room.roomNumber} is currently marked as ${room.status.replace(/_/g, ' ')}.`,
         suggestedAction: 'Assign a different available room or wait for Maintenance to resolve the issue and return the room to Clean status.',
       });
+    }
+
+    // Housekeeping Hand-off Gate: rooms marked Inspected remain unavailable until Reception accepts them as Clean/Ready
+    const requireHandoff = hotel.settings?.housekeeping?.requireConfirmationForAvailability === true;
+    const isHandoffOrAwaitingInspection =
+      room.housekeepingStatus === 'awaiting_inspection' ||
+      (requireHandoff && (room.status === 'inspected' || room.housekeepingStatus === 'inspected'));
+    if (isHandoffOrAwaitingInspection) {
+      if (!settings?.allowManualRoomOverride || !hasPermission(profile, 'manage_rooms', customRoles)) {
+        return buildPolicyBlockResult({
+          policyName: 'Housekeeping Hand-off (Require Confirmation for Availability)',
+          policyCategory: 'Housekeeping Policies',
+          policySection: 'Admin Control Policy → Housekeeping',
+          configuredCondition: 'Rooms marked "Inspected" remain unavailable until Reception accepts the hand-off and marks them Clean / Ready',
+          reason: `Room ${room.roomNumber} is currently "${room.housekeepingStatus === 'awaiting_inspection' ? 'Awaiting Inspection' : 'Inspected (Hand-off Pending)'}" and has not been confirmed Clean/Ready by Front Desk.`,
+          suggestedAction: `Accept the Housekeeping hand-off on the Room Status Dashboard or Housekeeping Board to mark Room ${room.roomNumber} Clean/Ready before check-in.`,
+        });
+      }
     }
 
     if (settings?.requireRoomInspection && room.status !== 'clean' && room.status !== 'vacant' && room.status !== 'inspected' && room.housekeepingStatus !== 'ready' && (room.housekeepingStatus as string) !== 'clean') {
@@ -1186,3 +1257,136 @@ export const canReleaseNoShow = (
 
   return { allowed: true };
 };
+
+export interface ResolvedPaymentStaffMetadata {
+  trackPaymentStaff: boolean;
+  postedBy: string;
+  postedByName: string;
+  userContext?: { uid?: string; email?: string; role?: string; displayName?: string };
+}
+
+/**
+ * Resolves staff attribution metadata when recording payments under
+ * Admin Controls -> Payments -> Payment Ownership Tracking (`payments.trackPaymentStaff`).
+ */
+export const resolvePaymentStaffMetadata = (
+  hotel: Hotel | null,
+  profile: UserProfile | null
+): ResolvedPaymentStaffMetadata => {
+  const trackPaymentStaff = hotel?.settings?.payments?.trackPaymentStaff !== false;
+  if (!trackPaymentStaff || !profile) {
+    return {
+      trackPaymentStaff: false,
+      postedBy: 'system',
+      postedByName: 'Station Staff',
+      userContext: undefined,
+    };
+  }
+  const displayName = profile.displayName || (profile as any).name || profile.email || 'Staff';
+  return {
+    trackPaymentStaff: true,
+    postedBy: profile.uid || 'system',
+    postedByName: displayName,
+    userContext: {
+      uid: profile.uid,
+      email: profile.email,
+      role: profile.role || 'staff',
+      displayName,
+    },
+  };
+};
+
+/**
+ * Evaluates password age against Admin Controls -> Security -> Password Expiry (`forcePasswordResetDays`).
+ */
+export const isPasswordExpired = (
+  profile: UserProfile | null,
+  forcePasswordResetDays?: number,
+  nowMs: number = Date.now()
+): { expired: boolean; daysSinceChange: number; daysRemaining: number } => {
+  const limitDays = Number(forcePasswordResetDays || 0);
+  if (!profile || !Number.isFinite(limitDays) || limitDays <= 0) {
+    return { expired: false, daysSinceChange: 0, daysRemaining: Infinity };
+  }
+
+  const refDateStr = profile.passwordChangedAt || profile.createdAt || profile.updatedAt;
+  if (!refDateStr) {
+    return { expired: false, daysSinceChange: 0, daysRemaining: limitDays };
+  }
+
+  const refTime = new Date(refDateStr).getTime();
+  if (!Number.isFinite(refTime) || refTime <= 0) {
+    return { expired: false, daysSinceChange: 0, daysRemaining: limitDays };
+  }
+
+  const daysSinceChange = Math.max(0, Math.floor((nowMs - refTime) / 86400000));
+  const expired = daysSinceChange >= limitDays;
+  const daysRemaining = Math.max(0, limitDays - daysSinceChange);
+  return { expired, daysSinceChange, daysRemaining };
+};
+
+/**
+ * Evaluates failed login attempts against Admin Controls -> Security -> Max Lockout Threshold.
+ */
+export const evaluateLoginLockout = (
+  attempts: number,
+  maxAttempts?: number,
+  lockedUntilMs: number | null = null,
+  nowMs: number = Date.now()
+): { isLocked: boolean; remainingAttempts: number; lockedUntilMs: number | null; shouldLock: boolean } => {
+  const threshold = Number(maxAttempts || 0);
+  if (!Number.isFinite(threshold) || threshold <= 0) {
+    return { isLocked: false, remainingAttempts: Infinity, lockedUntilMs: null, shouldLock: false };
+  }
+
+  if (lockedUntilMs && lockedUntilMs > nowMs) {
+    return { isLocked: true, remainingAttempts: 0, lockedUntilMs, shouldLock: true };
+  }
+
+  const cleanAttempts = Math.max(0, Math.floor(Number(attempts) || 0));
+  const shouldLock = cleanAttempts >= threshold;
+  const remainingAttempts = Math.max(0, threshold - cleanAttempts);
+  return {
+    isLocked: shouldLock,
+    remainingAttempts,
+    lockedUntilMs: shouldLock ? nowMs + 15 * 60 * 1000 : null,
+    shouldLock,
+  };
+};
+
+/**
+ * Enforces Admin Controls -> Security -> Consent for High-Risk Actions (`requireApprovalForSensitiveActions`).
+ * Protects destructive operations such as deleting reservations or voiding ledger entries.
+ */
+export const canPerformSensitiveAction = (
+  hotel: Hotel | null,
+  profile: UserProfile | null,
+  customRoles: any[] = [],
+  actionLabel: string = 'this high-risk operation'
+): PolicyCheckResult => {
+  if (!hotel || !profile) return { allowed: false, message: 'System error: Missing context' };
+  const requireConsent = hotel.settings?.security?.requireApprovalForSensitiveActions === true;
+  if (!requireConsent) return { allowed: true };
+
+  const isDesignatedApprover =
+    profile.role === 'superAdmin' ||
+    profile.role === 'hotelAdmin' ||
+    profile.staffRole === 'admin' ||
+    profile.staffRole === 'manager' ||
+    hasPermission(profile, 'void_transaction', customRoles) ||
+    hasPermission(profile, 'override_checkout', customRoles);
+
+  if (!isDesignatedApprover) {
+    return buildPolicyBlockResult({
+      policyName: 'Consent for High-Risk Actions',
+      policyCategory: 'Hardened Security',
+      policySection: 'Admin Control Policy → Hardened Security',
+      configuredCondition: 'High-risk deletions, voids, and large reversals require Hotel Administrator / Manager authorization',
+      reason: `Your account is not authorized to perform ${actionLabel} without Administrator or Manager approval.`,
+      suggestedAction: 'Ask a Hotel Administrator or Manager (or staff with void/override approval rights) to authorize this action.',
+    });
+  }
+
+  return { allowed: true };
+};
+

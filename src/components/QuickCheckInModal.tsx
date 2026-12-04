@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { Reservation, Room, RoomBlocking, Hotel, RoomType, Guest, LoyaltyAccount } from '../types';
 import { isRoomAvailable, doDateRangesOverlap } from '../utils/roomUtils';
-import { canCheckIn } from '../utils/policyUtils';
+import { canCheckIn, resolvePaymentStaffMetadata } from '../utils/policyUtils';
 import { showPolicyBlockedToast } from '../utils/policyToast';
 import { hasPermission } from '../utils/permissions';
 import { formatCurrency, cn } from '../utils';
@@ -36,11 +36,21 @@ import { buildInitialRateSnapshot, ensureBaseRateSnapshot } from '../utils/rateS
 import { toast } from 'sonner';
 import { notifyReservationEmailEvent } from '../services/transactionalEmailClient';
 import { findReturningGuestMatch, buildMissingGuestFieldUpdates } from '../utils/guestMatchingUtils';
+import { useSettings } from '../hooks/useSettings';
+import { createNotification } from './Notifications';
 
-export function isRoomDirtyOrUnprepared(room: Room | undefined | null): boolean {
+export function isRoomDirtyOrUnprepared(room: Room | undefined | null, requireHandoff: boolean = false): boolean {
   if (!room) return false;
   // If actively in cleaning progress, room is not ready for guest arrival
   if (room.status === 'cleaning' || room.housekeepingStatus === 'cleaning') {
+    return true;
+  }
+  // If awaiting supervisor inspection, room is not ready
+  if (room.housekeepingStatus === 'awaiting_inspection') {
+    return true;
+  }
+  // When Housekeeping Hand-off is enabled, inspected rooms require Front Desk acceptance before check-in
+  if (requireHandoff && (room.status === 'inspected' || room.housekeepingStatus === 'inspected')) {
     return true;
   }
   // If explicitly failed housekeeping inspection, room needs correction
@@ -95,6 +105,11 @@ export function QuickCheckInModal({
   const todayStr = format(new Date(), 'yyyy-MM-dd');
   const tomorrowStr = format(addDays(new Date(), 1), 'yyyy-MM-dd');
   const safeCurrency: 'NGN' | 'USD' = currency === 'USD' ? 'USD' : 'NGN';
+  const { settings: liveSettings } = useSettings();
+  const effectiveHotel = useMemo(
+    () => (hotel ? { ...hotel, settings: liveSettings || hotel.settings } : hotel),
+    [hotel, liveSettings]
+  );
 
   // Live real-time Firestore synchronization for instantaneous reactive updates
   const [liveRooms, setLiveRooms] = useState<Room[]>(rooms);
@@ -190,9 +205,10 @@ export function QuickCheckInModal({
     );
   }, [liveReservations, todayStr]);
 
-  const allowWalkIn = hotel?.settings?.reservations?.allowWalkIn ?? true;
-  const preventCheckInDirty = hotel?.settings?.checkIn?.preventCheckInDirty ?? true;
-  const preventCheckInMaintenance = hotel?.settings?.checkIn?.preventCheckInMaintenance ?? true;
+  const allowWalkIn = effectiveHotel?.settings?.reservations?.allowWalkIn ?? true;
+  const preventCheckInDirty = effectiveHotel?.settings?.checkIn?.preventCheckInDirty ?? true;
+  const preventCheckInMaintenance = effectiveHotel?.settings?.checkIn?.preventCheckInMaintenance ?? true;
+  const requireHousekeepingHandoff = effectiveHotel?.settings?.housekeeping?.requireConfirmationForAvailability ?? false;
 
   // Mode: 'arrivals' (select existing arrival) or 'walkin' (express walk-in arrival)
   const [activeMode, setActiveMode] = useState<'arrivals' | 'walkin'>(() => {
@@ -253,14 +269,14 @@ export function QuickCheckInModal({
       if (preventCheckInMaintenance && (room.status === 'maintenance' || room.status === 'out_of_service' || room.status === 'out_of_order')) {
         return false;
       }
-      // Cleanliness check when preventCheckInDirty is enabled
-      if (preventCheckInDirty && isRoomDirtyOrUnprepared(room)) {
+      // Cleanliness & hand-off check when preventCheckInDirty or requireHousekeepingHandoff is enabled
+      if ((preventCheckInDirty || requireHousekeepingHandoff) && isRoomDirtyOrUnprepared(room, requireHousekeepingHandoff)) {
         return false;
       }
       // Check availability against all reservations and blockings
-      return isRoomAvailable(room.id, checkInDate, checkOutDate, liveReservations, liveBlockings, hotel);
+      return isRoomAvailable(room.id, checkInDate, checkOutDate, liveReservations, liveBlockings, effectiveHotel);
     });
-  }, [liveRooms, checkInDate, checkOutDate, liveReservations, liveBlockings, hotel, preventCheckInDirty, preventCheckInMaintenance]);
+  }, [liveRooms, checkInDate, checkOutDate, liveReservations, liveBlockings, effectiveHotel, preventCheckInDirty, preventCheckInMaintenance, requireHousekeepingHandoff]);
 
   // Selected room details
   const selectedRoom = useMemo(() => {
@@ -335,12 +351,12 @@ export function QuickCheckInModal({
     }
 
     const room = liveRooms.find(r => r.id === res.roomId);
-    if (preventCheckInDirty && isRoomDirtyOrUnprepared(room)) {
+    if (preventCheckInDirty && isRoomDirtyOrUnprepared(room, false)) {
       toast.error(`Check-in Blocked: Room ${res.roomNumber} is currently dirty. Housekeeping must service and inspect the room before check-in.`);
       return;
     }
 
-    const policy = canCheckIn(hotel, profile, res, room, undefined, liveReservations, customRoles);
+    const policy = canCheckIn(effectiveHotel, profile, res, room, undefined, liveReservations, customRoles);
     if (!policy.allowed) {
       showPolicyBlockedToast(policy, 'Check-in denied by hotel policy');
       return;
@@ -575,7 +591,7 @@ export function QuickCheckInModal({
     }
 
     // Availability re-check
-    const isAvail = isRoomAvailable(selectedRoom.id, checkInDate, checkOutDate, liveReservations, liveBlockings, hotel);
+    const isAvail = isRoomAvailable(selectedRoom.id, checkInDate, checkOutDate, liveReservations, liveBlockings, effectiveHotel);
     if (!isAvail) {
       toast.error(`Room ${selectedRoom.roomNumber} is no longer available for these dates.`);
       return;
@@ -597,7 +613,7 @@ export function QuickCheckInModal({
     }
 
     // Cleanliness check when preventCheckInDirty is enabled
-    if (preventCheckInDirty && isRoomDirtyOrUnprepared(selectedRoom)) {
+    if (preventCheckInDirty && isRoomDirtyOrUnprepared(selectedRoom, false)) {
       toast.error(`Check-in Blocked: Room ${selectedRoom.roomNumber} is currently dirty. Housekeeping must service and inspect the room before check-in.`);
       return;
     }
@@ -614,7 +630,7 @@ export function QuickCheckInModal({
       guestName: guestName.trim(),
       status: 'confirmed'
     };
-    const walkInPolicy = canCheckIn(hotel, profile, walkInPolicyRes, selectedRoom, undefined, liveReservations, customRoles);
+    const walkInPolicy = canCheckIn(effectiveHotel, profile, walkInPolicyRes, selectedRoom, undefined, liveReservations, customRoles);
     if (!walkInPolicy.allowed) {
       showPolicyBlockedToast(walkInPolicy, 'Check-in denied by hotel policy');
       return;
@@ -785,17 +801,18 @@ export function QuickCheckInModal({
       // 5. Post initial payment to ledger if collected
       if (initialPaid > 0 && paymentOption !== 'unpaid') {
         try {
+          const paymentStaff = resolvePaymentStaffMetadata(effectiveHotel, profile);
           await settleLedger(
             hotel.id,
             linkedGuestId,
             reservationId,
             initialPaid,
             paymentOption === 'card' ? 'card' : paymentOption === 'transfer' ? 'transfer' : 'cash',
-            profile.uid || 'system',
+            paymentStaff.postedBy,
             undefined,
             undefined,
             undefined,
-            { uid: profile.uid, email: profile.email, displayName: staffName }
+            paymentStaff.userContext
           );
         } catch (payErr) {
           console.error('Failed to post initial walk-in payment to ledger:', payErr);
@@ -814,6 +831,17 @@ export function QuickCheckInModal({
         { status: 'checked_in', roomNumber: selectedRoom.roomNumber, totalAmount: walkInTotalAmount, guestId: linkedGuestId },
         { reservationId, roomNumber: selectedRoom.roomNumber, guestName: trimmedName, guestId: linkedGuestId }
       );
+
+      // Admin Controls -> Notifications -> New Booking Alerts
+      if (effectiveHotel?.settings?.notifications?.sendReservationAlerts !== false) {
+        void createNotification(hotel.id, {
+          title: 'New Walk-In Reservation Created',
+          message: `${trimmedName} checked in to Room ${selectedRoom.roomNumber} (${checkInDate} to ${checkOutDate}).`,
+          type: 'info',
+          userId: 'all',
+          route: '/front-desk',
+        });
+      }
 
       // Additive: Walk-in is created already checked_in -> send single check-in email (skip separate confirmation)
       // Server authoritatively resolves email from either the returning guest profile or reservation record.
@@ -964,8 +992,9 @@ export function QuickCheckInModal({
                       r.status === 'checked_in' && 
                       r.id !== res.id
                     );
-                    const isDirty = isRoomDirtyOrUnprepared(room);
-                    const isDirtyBlocked = preventCheckInDirty && isDirty;
+                    const isHandoffBlocked = requireHousekeepingHandoff && (room?.status === 'inspected' || room?.housekeepingStatus === 'inspected');
+                    const isDirty = isRoomDirtyOrUnprepared(room, false);
+                    const isDirtyBlocked = (preventCheckInDirty && isDirty) || isHandoffBlocked;
                     const isProcessing = processingId === res.id;
 
                     return (
@@ -993,11 +1022,15 @@ export function QuickCheckInModal({
                                 • {room.type}
                               </span>
                             )}
-                            {isDirty && (
+                            {isDirty ? (
                               <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-amber-500/20 text-amber-400 border border-amber-500/30">
                                 Dirty / Needs Cleaning
                               </span>
-                            )}
+                            ) : isHandoffBlocked ? (
+                              <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
+                                Hand-off Pending
+                              </span>
+                            ) : null}
                           </div>
 
                           <div className="flex items-center gap-3 text-xs text-zinc-400 flex-wrap">
@@ -1031,9 +1064,16 @@ export function QuickCheckInModal({
                           )}
 
                           {!activeOccupant && isDirtyBlocked && (
-                            <div className="flex items-center gap-1.5 text-xs text-amber-400 font-medium">
+                            <div className={cn(
+                              "flex items-center gap-1.5 text-xs font-medium",
+                              isHandoffBlocked && !isDirty ? "text-cyan-300" : "text-amber-400"
+                            )}>
                               <AlertCircle size={13} />
-                              <span>Room {res.roomNumber} is dirty. Housekeeping must service and inspect before check-in.</span>
+                              <span>
+                                {isHandoffBlocked && !isDirty
+                                  ? `Room ${res.roomNumber} passed inspection and awaits Front Desk hand-off acceptance.`
+                                  : `Room ${res.roomNumber} is dirty. Housekeeping must service and inspect before check-in.`}
+                              </span>
                             </div>
                           )}
                         </div>
@@ -1057,8 +1097,8 @@ export function QuickCheckInModal({
                               </>
                             ) : isDirtyBlocked ? (
                               <>
-                                <AlertCircle size={15} className="text-amber-400" />
-                                <span>Room Dirty</span>
+                                <AlertCircle size={15} className={isHandoffBlocked && !isDirty ? "text-cyan-400" : "text-amber-400"} />
+                                <span>{isHandoffBlocked && !isDirty ? 'Hand-off Pending' : 'Room Dirty'}</span>
                               </>
                             ) : activeOccupant ? (
                               <>
@@ -1246,9 +1286,9 @@ export function QuickCheckInModal({
                       <AlertCircle size={15} className="shrink-0" />
                       <span>
                         No clean and available rooms found for the selected stay dates.
-                        {liveRooms.some(isRoomDirtyOrUnprepared) && (
+                        {liveRooms.some(r => isRoomDirtyOrUnprepared(r, requireHousekeepingHandoff)) && (
                           <span className="block mt-0.5 text-zinc-400">
-                            (Some rooms are pending housekeeping clearance)
+                            (Some rooms are pending housekeeping clearance or hand-off)
                           </span>
                         )}
                       </span>

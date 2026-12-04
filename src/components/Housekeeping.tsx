@@ -59,6 +59,7 @@ import { cn, exportToCSV } from '../utils';
 import { hasPermission } from '../utils/permissions';
 import { canUpdateRoomStatus } from '../utils/policyUtils';
 import { showPolicyBlockedToast } from '../utils/policyToast';
+import { useSettings } from '../hooks/useSettings';
 import { format, isWithinInterval, parseISO, isToday } from 'date-fns';
 import { safeFormatDate } from '../utils/dateUtils';
 import { motion, AnimatePresence } from 'motion/react';
@@ -137,6 +138,11 @@ type HousekeepingTab =
 export function Housekeeping() {
   const navigate = useNavigate();
   const { hotel, profile, customRoles } = useAuth();
+  const { settings: liveSettings } = useSettings();
+  const effectiveHotel = useMemo(
+    () => (hotel ? { ...hotel, settings: liveSettings || hotel.settings } : hotel),
+    [hotel, liveSettings]
+  );
 
   // Navigation Tab State
   const [activeTab, setActiveTab] = useState<HousekeepingTab>('overview');
@@ -387,7 +393,7 @@ export function Housekeeping() {
     const clean = rooms.filter(r => r.status === 'clean' || r.housekeepingStatus === 'ready').length;
     const dirty = rooms.filter(r => r.status === 'dirty').length;
     const cleaning = rooms.filter(r => r.status === 'cleaning').length;
-    const awaitingInspection = rooms.filter(r => r.status === 'inspected' || r.housekeepingStatus === 'awaiting_inspection').length;
+    const awaitingInspection = rooms.filter(r => r.status === 'inspected' || r.housekeepingStatus === 'awaiting_inspection' || r.housekeepingStatus === 'inspected').length;
     const maintenance = rooms.filter(r => r.status === 'maintenance' || r.status === 'out_of_service' || r.status === 'out_of_order').length;
     const occupied = reservations.length;
     const failed = rooms.filter(r => r.housekeepingStatus === 'failed').length;
@@ -459,7 +465,7 @@ export function Housekeeping() {
     }
 
     // Policy check for status updates
-    const policy = canUpdateRoomStatus(hotel, profile, room, status, customRoles);
+    const policy = canUpdateRoomStatus(effectiveHotel, profile, room, status, customRoles);
     if (!policy.allowed) {
       showPolicyBlockedToast(policy, 'Action denied by hotel policy');
       return;
@@ -672,22 +678,42 @@ export function Housekeeping() {
 
     try {
       if (decision === 'passed') {
-        // Status: Passed -> Clean & Ready for Guest
-        await database.safeSet(doc(db, 'hotels', hotel.id, 'rooms', room.id), {
-          status: 'clean',
-          housekeepingStatus: 'ready',
-          lastInspectedAt: now,
-          lastInspectorId: profile.uid,
-          lastInspectionResult: 'passed',
-          notes: inspectionRemarks || 'Inspected and certified clean',
-          updatedAt: now
-        }, {
-          hotelId: hotel.id,
-          module: 'Housekeeping',
-          action: 'ROOM_INSPECTION_PASSED',
-          details: `Room ${room.roomNumber} passed inspection (${score}%) - Ready for guest`
-        });
-        toast.success(`Room ${room.roomNumber} PASSED! Marked Clean & Ready for Guest.`);
+        const requireHandoff = liveSettings?.housekeeping?.requireConfirmationForAvailability ?? hotel?.settings?.housekeeping?.requireConfirmationForAvailability ?? false;
+        if (requireHandoff) {
+          // Housekeeping Hand-off ON: keep room in "Inspected" until Front Desk/Reception confirms availability
+          await database.safeSet(doc(db, 'hotels', hotel.id, 'rooms', room.id), {
+            status: 'inspected',
+            housekeepingStatus: 'inspected',
+            lastInspectedAt: now,
+            lastInspectorId: profile.uid,
+            lastInspectionResult: 'passed',
+            notes: inspectionRemarks || 'Inspected — awaiting Front Desk hand-off acceptance',
+            updatedAt: now
+          }, {
+            hotelId: hotel.id,
+            module: 'Housekeeping',
+            action: 'ROOM_INSPECTION_PASSED',
+            details: `Room ${room.roomNumber} passed inspection (${score}%) - Inspected, awaiting Front Desk hand-off`
+          });
+          toast.success(`Room ${room.roomNumber} PASSED inspection! Marked Inspected — awaiting Front Desk hand-off acceptance.`);
+        } else {
+          // Housekeeping Hand-off OFF: immediately Clean & Ready for Guest
+          await database.safeSet(doc(db, 'hotels', hotel.id, 'rooms', room.id), {
+            status: 'clean',
+            housekeepingStatus: 'ready',
+            lastInspectedAt: now,
+            lastInspectorId: profile.uid,
+            lastInspectionResult: 'passed',
+            notes: inspectionRemarks || 'Inspected and certified clean',
+            updatedAt: now
+          }, {
+            hotelId: hotel.id,
+            module: 'Housekeeping',
+            action: 'ROOM_INSPECTION_PASSED',
+            details: `Room ${room.roomNumber} passed inspection (${score}%) - Ready for guest`
+          });
+          toast.success(`Room ${room.roomNumber} PASSED! Marked Clean & Ready for Guest.`);
+        }
         try {
           void notifyPlatformEvent({
             hotelId: hotel.id,
@@ -1660,7 +1686,8 @@ export function Housekeeping() {
                   const activeRes = reservations.find(res => res.roomId === room.id);
                   const isSelected = selectedRoomIds.includes(room.id);
                   const cleaner = staff.find(s => s.uid === room.assignedTo);
-                  const isAwaitingInspection = room.status === 'inspected' || room.housekeepingStatus === 'awaiting_inspection';
+                  const isHandoffPending = room.status === 'inspected' && room.housekeepingStatus === 'inspected';
+                  const isAwaitingInspection = !isHandoffPending && (room.status === 'inspected' || room.housekeepingStatus === 'awaiting_inspection');
                   const isCleaning = room.status === 'cleaning';
                   const isFailed = room.housekeepingStatus === 'failed';
                   const isReady = room.status === 'clean' || room.housekeepingStatus === 'ready';
@@ -1737,6 +1764,12 @@ export function Housekeeping() {
                           <span className="px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
                             <CheckCircle2 size={11} />
                             Clean & Ready
+                          </span>
+                        )}
+                        {isHandoffPending && (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 flex items-center gap-1">
+                            <CheckCircle2 size={11} />
+                            Inspected — Hand-off Pending
                           </span>
                         )}
                         {isAwaitingInspection && (
@@ -1833,6 +1866,20 @@ export function Housekeeping() {
                               Cancel Clean
                             </button>
                           </div>
+                        )}
+
+                        {isHandoffPending && (
+                          <button
+                            type="button"
+                            onClick={() => updateRoomStatus(room.id, 'clean', {
+                              housekeepingStatus: 'ready',
+                              notes: 'Front Desk accepted housekeeping hand-off — Clean & Ready'
+                            })}
+                            className="col-span-2 py-2 bg-cyan-500 hover:bg-cyan-400 text-black text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 shadow-md shadow-cyan-500/10 cursor-pointer"
+                          >
+                            <CheckCheck size={14} />
+                            Accept Hand-off (Mark Ready)
+                          </button>
                         )}
 
                         {isAwaitingInspection && (
