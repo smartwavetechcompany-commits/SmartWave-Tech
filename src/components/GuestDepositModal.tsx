@@ -12,6 +12,7 @@ import {
   refundGuestDeposit,
 } from '../services/guestDepositService';
 import { getReservationLiveBalance } from '../utils/billingEngine';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { cn, downloadCsvContent, escapeCsvCell, formatCurrency } from '../utils';
 import { safeFormatDate } from '../utils/dateUtils';
 import { generatePdfExport, printDocument } from '../utils/printUtils';
@@ -147,7 +148,12 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
     return guestReservations
       .map((res) => {
         const resEntries = guestLedgerEntries.filter((e) => e.reservationId === res.id);
-        const liveBalance = getReservationLiveBalance(res, hotel || null, resEntries);
+        const liveBalance = hotel
+          ? computeReservationTaxAwareDisplay(res, hotel, resEntries, {
+              folioType: 'all',
+              taxVisibilityField: 'showOnFolio',
+            }).balance
+          : getReservationLiveBalance(res, null, resEntries);
         return { res, owed: Math.max(0, Number(liveBalance.toFixed(2))) };
       })
       .filter((item) => item.owed > 0.01);

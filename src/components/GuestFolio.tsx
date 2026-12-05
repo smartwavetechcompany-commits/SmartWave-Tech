@@ -612,6 +612,29 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     );
   }, [isMasterWithLinks, currentReservation, linkedGroupReservations, groupLedgerEntries, ledgerEntries, hotelWithCatalog]);
 
+  const groupDisplaySummary = useMemo(() => {
+    if (!isMasterWithLinks || !hotelWithCatalog) return null;
+    const sourceLedger = groupLedgerEntries.length > 0 ? groupLedgerEntries : ledgerEntries;
+    const masterEntries = sourceLedger.filter((e) => !e.reservationId || e.reservationId === currentReservation.id);
+    const masterDisplay = computeReservationTaxAwareDisplay(currentReservation, hotelWithCatalog, masterEntries, {
+      folioType: currentReservation.corporateId ? activeFolio : 'all',
+      taxVisibilityField: 'showOnFolio',
+    });
+    const linkedDisplays = linkedGroupReservations.map((res) => {
+      const resEntries = sourceLedger.filter((e) => e.reservationId === res.id);
+      return computeReservationTaxAwareDisplay(res, hotelWithCatalog, resEntries, {
+        folioType: 'all',
+        taxVisibilityField: 'showOnFolio',
+      });
+    });
+    const allDisplays = [masterDisplay, ...linkedDisplays];
+    return {
+      masterBalance: masterDisplay.balance,
+      groupTotalPayments: Number(allDisplays.reduce((acc, d) => acc + d.netPaid, 0).toFixed(2)),
+      groupNetBalance: Number(allDisplays.reduce((acc, d) => acc + d.balance, 0).toFixed(2)),
+    };
+  }, [isMasterWithLinks, hotelWithCatalog, groupLedgerEntries, ledgerEntries, currentReservation, linkedGroupReservations, activeFolio]);
+
   const handleApplyMasterCreditToLinked = async () => {
     if (!hotel?.id || !profile || !isMasterWithLinks || linkedGroupReservations.length === 0) return;
     await executeRequest(
@@ -813,9 +836,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     }
 
     // Validation hook: Enforce Allow Partial Payment Checkout when guest is checked in & due out
-    const settlementTargetBalance = (isMasterWithLinks && groupFinancialSummary)
-      ? groupFinancialSummary.groupNetBalance
-      : balance;
+    const settlementTargetBalance = settleDisplayTargetBal;
     const todayStr = format(new Date(), 'yyyy-MM-dd');
     const isDepartureCheckoutFlow =
       currentReservation.status === 'checked_in' &&
@@ -1372,6 +1393,13 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
   const totalDebits = folioBreakdown.tier3.totalCharges;
   const totalCredits = folioBreakdown.tier3.totalPayments;
   const balance = folioBreakdown.tier3.outstandingBalance;
+
+  const activeGroupDisplay = isMasterWithLinks ? groupDisplaySummary : null;
+  const settleDisplayTargetBal = activeGroupDisplay ? activeGroupDisplay.groupNetBalance : displayBalance;
+  const settleDisplayTaxes = Number((taxDisplay.exclusiveTaxTotal + taxDisplay.inclusiveTaxTotal).toFixed(2));
+  const settleDisplayPayments = taxDisplay.netPaid;
+  const settleDisplayTotalCharges = Number((displayBalance + settleDisplayPayments).toFixed(2));
+  const settleDisplayPrincipal = Number((settleDisplayTotalCharges - settleDisplayTaxes).toFixed(2));
 
   const isNoShowOrCancelled = currentReservation.status === 'no_show' || currentReservation.status === 'cancelled';
   const activePenaltyType: 'no_show_penalty' | 'cancellation_fee' =
@@ -3599,13 +3627,13 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                         </div>
                         <div className="flex-1">
                           {(() => {
-                            const modalTargetBal = isMasterWithLinks && groupFinancialSummary ? groupFinancialSummary.groupNetBalance : balance;
+                            const modalTargetBal = settleDisplayTargetBal;
                             return (
                               <>
                                 <p className="text-xs font-bold text-zinc-500 uppercase truncate">
                                   {modalTargetBal < -0.01
                                     ? (isMasterWithLinks ? 'Consolidated Group Credit Balance' : 'Credit Balance (Overpaid)')
-                                    : (isMasterWithLinks && groupFinancialSummary ? 'Consolidated Group Balance Due' : 'Remaining Stay Total')}
+                                    : (isMasterWithLinks && activeGroupDisplay ? 'Consolidated Group Balance Due' : 'Remaining Stay Total')}
                                 </p>
                                 <p className={cn(
                                   "text-lg font-bold",
@@ -3621,17 +3649,17 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                       
                       {/* Detailed Balance Breakdown */}
                       <div className="pt-3 border-t border-zinc-800 space-y-1">
-                        {isMasterWithLinks && groupFinancialSummary ? (
+                        {isMasterWithLinks && activeGroupDisplay ? (
                           <>
                             <div className="flex justify-between text-[10px]">
                               <span className="text-zinc-500 uppercase">Master Room {currentReservation.roomNumber} Balance</span>
-                              <span className="text-zinc-300">{formatCurrency(groupFinancialSummary.masterBalance, currency, exchangeRate)}</span>
+                              <span className="text-zinc-300">{formatCurrency(activeGroupDisplay.masterBalance, currency, exchangeRate)}</span>
                             </div>
                             <div className="flex justify-between text-[10px]">
                               <span className="text-zinc-500 uppercase">Linked Rooms ({linkedGroupReservations.length}) Balance</span>
                               <span className="text-zinc-300">
                                 {formatCurrency(
-                                  Number((groupFinancialSummary.groupNetBalance - groupFinancialSummary.masterBalance).toFixed(2)),
+                                  Number((activeGroupDisplay.groupNetBalance - activeGroupDisplay.masterBalance).toFixed(2)),
                                   currency,
                                   exchangeRate
                                 )}
@@ -3639,7 +3667,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                             </div>
                             <div className="flex justify-between text-[10px]">
                               <span className="text-zinc-500 uppercase">Group Total Payments</span>
-                              <span className="text-emerald-500">-{formatCurrency(groupFinancialSummary.groupTotalPayments, currency, exchangeRate)}</span>
+                              <span className="text-emerald-500">-{formatCurrency(activeGroupDisplay.groupTotalPayments, currency, exchangeRate)}</span>
                             </div>
                             <p className="text-[10px] text-amber-400/90 pt-1">
                               Payments automatically settle Master Room {currentReservation.roomNumber} and all linked rooms' debts first.
@@ -3649,15 +3677,15 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                           <>
                             <div className="flex justify-between text-[10px]">
                               <span className="text-zinc-500 uppercase">Principal Charges</span>
-                              <span className="text-zinc-300">{formatCurrency(processedDisplayedEntries.filter(e => e.type === 'debit' && e.category !== 'tax').reduce((acc, e) => acc + e.amount, 0), currency, exchangeRate)}</span>
+                              <span className="text-zinc-300">{formatCurrency(settleDisplayPrincipal, currency, exchangeRate)}</span>
                             </div>
                             <div className="flex justify-between text-[10px]">
                               <span className="text-zinc-500 uppercase">Taxes & Fees</span>
-                              <span className="text-zinc-300">{formatCurrency(processedDisplayedEntries.filter(e => e.type === 'debit' && e.category === 'tax').reduce((acc, e) => acc + e.amount, 0), currency, exchangeRate)}</span>
+                              <span className="text-zinc-300">{formatCurrency(settleDisplayTaxes, currency, exchangeRate)}</span>
                             </div>
                             <div className="flex justify-between text-[10px]">
                               <span className="text-zinc-500 uppercase">Total Payments</span>
-                              <span className="text-emerald-500">-{formatCurrency(totalCredits, currency, exchangeRate)}</span>
+                              <span className="text-emerald-500">-{formatCurrency(settleDisplayPayments, currency, exchangeRate)}</span>
                             </div>
                           </>
                         )}
@@ -3667,10 +3695,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                     <div className="space-y-4">
                       {getAvailableGuestDeposit(guest) > 0.01 && (() => {
                         const availableDep = getAvailableGuestDeposit(guest);
-                        const targetDue = Math.max(
-                          0,
-                          isMasterWithLinks && groupFinancialSummary ? groupFinancialSummary.groupNetBalance : balance
-                        );
+                        const targetDue = Math.max(0, settleDisplayTargetBal);
                         const suggestedAmt = targetDue > 0.01 ? Math.min(availableDep, targetDue) : availableDep;
                         return (
                           <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl flex items-center justify-between gap-3">
@@ -3845,7 +3870,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                       </div>
 
                       {(() => {
-                        const targetDue = Math.max(0, isMasterWithLinks && groupFinancialSummary ? groupFinancialSummary.groupNetBalance : balance);
+                        const targetDue = Math.max(0, settleDisplayTargetBal);
                         const todayStr = format(new Date(), 'yyyy-MM-dd');
                         const partialDisabled =
                           (hotelWithCatalog?.settings?.checkout?.allowPartialPaymentCheckout === false) &&
@@ -3911,7 +3936,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                   <h3 className="text-lg font-bold">Overpayment Detected</h3>
                 </div>
                 <p className="text-sm text-zinc-300 mb-6 leading-relaxed">
-                  The payment amount of <span className="font-bold text-zinc-100">{formatCurrency(settleData.splits.reduce((acc, s) => acc + s.amount, 0), currency, exchangeRate)}</span> exceeds the calculated net remaining total of <span className="font-bold text-zinc-100">{formatCurrency(isMasterWithLinks && groupFinancialSummary ? groupFinancialSummary.groupNetBalance : balance, currency, exchangeRate)}</span> ({isMasterWithLinks && groupFinancialSummary ? 'consolidated across Master + Linked rooms' : 'calculated inclusive of stays, taxes & service fees'}).
+                  The payment amount of <span className="font-bold text-zinc-100">{formatCurrency(settleData.splits.reduce((acc, s) => acc + s.amount, 0), currency, exchangeRate)}</span> exceeds the calculated net remaining total of <span className="font-bold text-zinc-100">{formatCurrency(settleDisplayTargetBal, currency, exchangeRate)}</span> ({isMasterWithLinks && activeGroupDisplay ? 'consolidated across Master + Linked rooms' : 'calculated inclusive of stays, taxes & service fees'}).
                   <br /><br />
                   Proceeding may create unnecessary ledger overpayment credits. Are you sure you want to proceed and record this payment?
                 </p>

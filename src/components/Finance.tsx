@@ -6,6 +6,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { FinanceRecord, OperationType, Guest, Reservation, Room, Supplier, Account, PurchaseOrder, Commission, InventoryItem, CorporateAccount, LedgerEntry, CityLedgerInvoice } from '../types';
 import { settleLedger, refundGuest, validateRefundRequest } from '../services/ledgerService';
 import { reconcileFinanceRecords, reconcileLedgerEntries, isActualPaymentLedgerEntry, calculateGuestFinancialPosition } from '../services/financialService';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { canProcessRefund } from '../utils/policyUtils';
 import { showPolicyBlockedToast } from '../utils/policyToast';
 import { syncDailyCharges } from '../services/financeService';
@@ -2548,8 +2549,15 @@ export function Finance() {
                               </tr>
                             ) : (
                               debtors.slice((debtorsPage - 1) * debtorsPageSize, debtorsPage * debtorsPageSize).map((res) => {
+                                const resLedger = validLedgerEntries.filter(e => !e.reservationId || e.reservationId === res.id);
+                                const hotelWithRooms = hotel ? ({ ...hotel, rooms: rooms.length > 0 ? rooms : (hotel as any).rooms } as any) : null;
+                                const taxDisplay = hotelWithRooms
+                                  ? computeReservationTaxAwareDisplay(res, hotelWithRooms, resLedger, { taxVisibilityField: 'showOnFolio' })
+                                  : null;
                                 const billing = calculateBilling(res, hotel, validLedgerEntries);
-                                const bal = getReservationLiveBalance(res, hotel, validLedgerEntries);
+                                const totalChargesDisplay = taxDisplay ? taxDisplay.netStayCharges : billing.totalCharges;
+                                const totalPaidDisplay = taxDisplay ? taxDisplay.netPaid : billing.totalPayments;
+                                const bal = taxDisplay ? taxDisplay.balance : getReservationLiveBalance(res, hotel, validLedgerEntries);
                                 const opStatus = res.operationalStatus || res.status;
                                 return (
                                   <tr key={res.id} className="hover:bg-zinc-800/40 transition-colors">
@@ -2580,10 +2588,10 @@ export function Finance() {
                                     </td>
                                     <td className="px-6 py-4 text-right">
                                       <div className="text-xs text-zinc-300 font-mono">
-                                        {formatCurrency(billing.totalCharges, currency, exchangeRate)}
+                                        {formatCurrency(totalChargesDisplay, currency, exchangeRate)}
                                       </div>
                                       <div className="text-[10px] text-emerald-400 font-mono">
-                                        Paid: {formatCurrency(billing.totalPayments, currency, exchangeRate)}
+                                        Paid: {formatCurrency(totalPaidDisplay, currency, exchangeRate)}
                                       </div>
                                     </td>
                                     <td className="px-6 py-4 text-right">

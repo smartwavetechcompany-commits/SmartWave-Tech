@@ -6473,11 +6473,12 @@ export function FrontDesk() {
                             <FileText size={14} />
                             Receipt
                           </button>
-                          {res.status === 'checked_out' && (res.ledgerBalance || 0) > 0.01 && (hasPermission(profile, 'process_payments', customRoles) || hasPermission(profile, 'receive_payments', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
+                          {res.status === 'checked_out' && (taxDisplay.balance > 0.01 || (res.ledgerBalance || 0) > 0.01) && (hasPermission(profile, 'process_payments', customRoles) || hasPermission(profile, 'receive_payments', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
                             <button 
                               type="button"
                               onClick={() => {
-                                const amount = prompt(`Enter payment amount to settle outstanding balance (max ${res.ledgerBalance}):`, String(res.ledgerBalance));
+                                const targetBal = Math.max(0, Number(taxDisplay.balance.toFixed(2)));
+                                const amount = prompt(`Enter payment amount to settle outstanding balance (max ${targetBal}):`, String(targetBal));
                                 if (amount && !isNaN(Number(amount)) && Number(amount) > 0) {
                                   updatePayment(res, Number(amount));
                                 }
@@ -6630,11 +6631,12 @@ export function FrontDesk() {
                               >
                                 <History size={18} />
                               </button>
-                              {(res.ledgerBalance || 0) > 0.01 && (hasPermission(profile, 'process_payments', customRoles) || hasPermission(profile, 'receive_payments', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
+                              {(taxDisplay.balance > 0.01 || (res.ledgerBalance || 0) > 0.01) && (hasPermission(profile, 'process_payments', customRoles) || hasPermission(profile, 'receive_payments', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
                                 <button 
                                   type="button"
                                   onClick={() => {
-                                    const amount = prompt(`Enter payment amount to settle outstanding balance (max ${res.ledgerBalance}):`, String(res.ledgerBalance));
+                                    const targetBal = Math.max(0, Number(taxDisplay.balance.toFixed(2)));
+                                    const amount = prompt(`Enter payment amount to settle outstanding balance (max ${targetBal}):`, String(targetBal));
                                     if (amount && !isNaN(Number(amount)) && Number(amount) > 0) {
                                       updatePayment(res, Number(amount));
                                     }

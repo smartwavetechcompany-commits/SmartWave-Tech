@@ -26,6 +26,7 @@ import { cn, formatCurrency } from '../utils';
 import { format, parseISO } from 'date-fns';
 import { safeFormatDate } from '../utils/dateUtils';
 import { principalRoomService, GroupFinancialSummary } from '../services/principalRoomService';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { validateLedgerTransaction } from '../services/financialService';
 import { ReceiptGenerator } from './ReceiptGenerator';
 import { Pagination } from './Pagination';
@@ -132,6 +133,27 @@ export function PrincipalRoomManager({
       hotel
     );
   }, [masterReservation, linkedReservations, ledgerEntries, hotel]);
+
+  const groupDisplayFinancials = useMemo(() => {
+    if (!hotel) return groupFinancials;
+    const allGroupRes = [masterReservation, ...linkedReservations];
+    const displays = allGroupRes.map((res) => {
+      const resEntries = ledgerEntries.filter((e) =>
+        res.id === masterReservation.id
+          ? !e.reservationId || e.reservationId === res.id
+          : e.reservationId === res.id
+      );
+      return computeReservationTaxAwareDisplay(res, hotel, resEntries, {
+        folioType: 'all',
+        taxVisibilityField: 'showOnFolio',
+      });
+    });
+    return {
+      groupTotalCharges: Number(displays.reduce((acc, d) => acc + d.netStayCharges, 0).toFixed(2)),
+      groupTotalPayments: Number(displays.reduce((acc, d) => acc + d.netPaid, 0).toFixed(2)),
+      groupNetBalance: Number(displays.reduce((acc, d) => acc + d.balance, 0).toFixed(2)),
+    };
+  }, [masterReservation, linkedReservations, ledgerEntries, hotel, groupFinancials]);
 
   // Available rooms to link (checked-in or confirmed, not already master with links, not already linked)
   const availableToLink = useMemo(() => {
@@ -391,7 +413,7 @@ export function PrincipalRoomManager({
                 <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-4">
                   <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">Group Total Charges</span>
                   <div className="text-2xl font-black text-zinc-50 mt-1">
-                    {formatCurrency(groupFinancials.groupTotalCharges, currency, exchangeRate)}
+                    {formatCurrency(groupDisplayFinancials.groupTotalCharges, currency, exchangeRate)}
                   </div>
                   <span className="text-[11px] text-zinc-400">Master + {linkedReservations.length} Linked Rooms</span>
                 </div>
@@ -399,7 +421,7 @@ export function PrincipalRoomManager({
                 <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-4">
                   <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">Total Payments Settled</span>
                   <div className="text-2xl font-black text-emerald-400 mt-1">
-                    {formatCurrency(groupFinancials.groupTotalPayments, currency, exchangeRate)}
+                    {formatCurrency(groupDisplayFinancials.groupTotalPayments, currency, exchangeRate)}
                   </div>
                   <span className="text-[11px] text-zinc-400">Posted to Master Folio</span>
                 </div>
@@ -408,20 +430,20 @@ export function PrincipalRoomManager({
                   <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">Consolidated Net Balance</span>
                   <div className={cn(
                     "text-2xl font-black mt-1",
-                    groupFinancials.groupNetBalance > 0.01
+                    groupDisplayFinancials.groupNetBalance > 0.01
                       ? "text-amber-400"
-                      : groupFinancials.groupNetBalance < -0.01
+                      : groupDisplayFinancials.groupNetBalance < -0.01
                       ? "text-blue-400"
                       : "text-emerald-400"
                   )}>
-                    {groupFinancials.groupNetBalance < -0.01
-                      ? `Credit: ${formatCurrency(Math.abs(groupFinancials.groupNetBalance), currency, exchangeRate)}`
-                      : formatCurrency(groupFinancials.groupNetBalance, currency, exchangeRate)}
+                    {groupDisplayFinancials.groupNetBalance < -0.01
+                      ? `Credit: ${formatCurrency(Math.abs(groupDisplayFinancials.groupNetBalance), currency, exchangeRate)}`
+                      : formatCurrency(groupDisplayFinancials.groupNetBalance, currency, exchangeRate)}
                   </div>
                   <span className="text-[11px] text-zinc-400">
-                    {groupFinancials.groupNetBalance > 0.01
+                    {groupDisplayFinancials.groupNetBalance > 0.01
                       ? 'Due for Settlement'
-                      : groupFinancials.groupNetBalance < -0.01
+                      : groupDisplayFinancials.groupNetBalance < -0.01
                       ? 'Overpayment Credit (All Rooms Settled)'
                       : 'Fully Settled'}
                   </span>
@@ -698,7 +720,7 @@ export function PrincipalRoomManager({
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-zinc-400">Consolidated Group Balance:</span>
                   <span className="font-bold text-zinc-100 text-sm">
-                    {formatCurrency(groupFinancials.groupNetBalance, currency, exchangeRate)}
+                    {formatCurrency(groupDisplayFinancials.groupNetBalance, currency, exchangeRate)}
                   </span>
                 </div>
                 <p className="text-[11px] text-zinc-500">
