@@ -3,17 +3,16 @@ import { Link } from 'react-router-dom';
 import { collection, collectionGroup, onSnapshot, query, where, limit, orderBy } from 'firebase/firestore';
 import { db, handleFirestoreError } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
-import { Room, Reservation, FinanceRecord, Hotel, OperationType, RoomBlocking, OutstandingDebt, LedgerEntry } from '../types';
+import { Room, Reservation, FinanceRecord, Hotel, OperationType, RoomBlocking, OutstandingDebt, LedgerEntry, RoomType, CorporateRate } from '../types';
 import { formatCurrency, cn } from '../utils';
 import { isModuleEnabled } from '../utils/plans';
-import { calculateBilling, getReservationLiveBalance } from '../utils/billingEngine';
 import { getRoomDisplayStatus } from '../utils/roomUtils';
 import { hasFinancialVisibility, canViewTotalRevenueCollected } from '../utils/permissions';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import {
   reconcileFinanceRecords,
   reconcileLedgerEntries,
-  isActualPaymentLedgerEntry,
-  calculateGuestFinancialPosition
+  isActualPaymentLedgerEntry
 } from '../services/financialService';
 import { 
   Users, 
@@ -209,9 +208,24 @@ export function Dashboard() {
   const [debts, setDebts] = useState<OutstandingDebt[]>(() => cachedData?.debts || []);
   const [finance, setFinance] = useState<FinanceRecord[]>(() => cachedData?.finance || []);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>(() => cachedData?.ledgerEntries || []);
+  const [catalogRoomTypes, setCatalogRoomTypes] = useState<RoomType[]>([]);
+  const [catalogCorporateRates, setCatalogCorporateRates] = useState<CorporateRate[]>([]);
   const [resLoaded, setResLoaded] = useState(false);
   const [ledgerLoaded, setLedgerLoaded] = useState(false);
   const [allHotels, setAllHotels] = useState<Hotel[]>([]);
+
+  const hotelWithCatalog = useMemo(
+    () =>
+      hotel
+        ? ({
+            ...hotel,
+            rooms: rooms.length > 0 ? rooms : (hotel as any).rooms,
+            roomTypes: catalogRoomTypes.length > 0 ? catalogRoomTypes : (hotel as any).roomTypes,
+            corporateRates: catalogCorporateRates.length > 0 ? catalogCorporateRates : (hotel as any).corporateRates,
+          } as any)
+        : null,
+    [hotel, rooms, catalogRoomTypes, catalogCorporateRates]
+  );
 
   const [loading, setLoading] = useState(() => !cachedData);
   const [refreshing, setRefreshing] = useState(false);
@@ -278,6 +292,8 @@ export function Dashboard() {
     let unsubDebts = () => {};
     let unsubFinance = () => {};
     let unsubLedger = () => {};
+    let unsubRoomTypes = () => {};
+    let unsubCorpRates = () => {};
 
     if (profile.role === 'superAdmin' && !hotel?.id) {
       unsubHotels = onSnapshot(collection(db, 'hotels'), (snap) => {
@@ -353,6 +369,18 @@ export function Dashboard() {
       }, () => {
         setLedgerLoaded(true);
       });
+
+      unsubRoomTypes = onSnapshot(
+        collection(db, 'hotels', hotel.id, 'room_types'),
+        (snap) => setCatalogRoomTypes(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as RoomType))),
+        () => {}
+      );
+
+      unsubCorpRates = onSnapshot(
+        collection(db, 'hotels', hotel.id, 'corporate_rates'),
+        (snap) => setCatalogCorporateRates(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as CorporateRate))),
+        () => {}
+      );
     }
 
     return () => {
@@ -363,6 +391,8 @@ export function Dashboard() {
       unsubDebts();
       unsubFinance();
       unsubLedger();
+      unsubRoomTypes();
+      unsubCorpRates();
     };
   }, [profile?.role, profile?.uid, hotel?.id]);
 
@@ -438,31 +468,108 @@ export function Dashboard() {
     }).length;
   }, [rooms, inHouseReservations, activeReservations, blockings]);
 
-  // LIVE CALCULATION: Overall outstanding amount owing across the hotel
-  const inHouseOutstanding = inHouseReservations.reduce((acc, res) => {
-    const balance = getReservationLiveBalance(res, hotel, validLedgerEntries);
-    return acc + Math.max(0, balance);
-  }, 0);
+  // LIVE TAX-AWARE CALCULATION: Overall outstanding amount owing across the hotel
+  const inHouseOutstanding = useMemo(() => {
+    if (!hotelWithCatalog) return 0;
+    return Number(
+      inHouseReservations
+        .reduce((acc, res) => {
+          const resLedger = validLedgerEntries.filter(e => e.reservationId === res.id);
+          const { balance } = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+            taxVisibilityField: 'showOnFolio',
+          });
+          return acc + Math.max(0, balance);
+        }, 0)
+        .toFixed(2)
+    );
+  }, [inHouseReservations, hotelWithCatalog, validLedgerEntries]);
 
-  const debtorReservationIds = new Set(validDebts.map(d => d.reservationId).filter(Boolean));
-  const departedReservationsOwing = reservations
-    .filter(r => r.status === 'checked_out' && !debtorReservationIds.has(r.id) && r.financialStatus !== 'SETTLED' && r.paymentStatus !== 'paid')
-    .reduce((acc, r) => {
-      const bal = getReservationLiveBalance(r, hotel, validLedgerEntries);
-      if (bal <= 0.01) return acc;
-      if (r.guestId) {
-        const guestRes = reservations.filter(x => x.guestId === r.guestId);
-        const guestPos = calculateGuestFinancialPosition({ id: r.guestId, email: r.guestEmail }, guestRes, hotel, validLedgerEntries);
-        if (guestPos.netAmountDue <= 0.01) return acc;
-      }
-      return acc + bal;
-    }, 0);
+  const { debtorOutstanding, totalOutstandingOwing } = useMemo(() => {
+    const reservationMap = new Map<string, Reservation>();
+    reservations.forEach(r => {
+      if (r.id) reservationMap.set(r.id, r);
+    });
 
-  const debtorOutstanding = validDebts
-    .filter(d => d.status === 'outstanding' || d.status === 'partially_paid')
-    .reduce((acc, d) => acc + Math.max(0, d.outstandingAmount || 0), 0) + departedReservationsOwing;
+    const debtorReservationIds = new Set(validDebts.map(d => d.reservationId).filter(Boolean));
+    const departedReservationsOwing = hotelWithCatalog
+      ? reservations
+          .filter(
+            r =>
+              r.status === 'checked_out' &&
+              !debtorReservationIds.has(r.id) &&
+              r.financialStatus !== 'SETTLED' &&
+              r.paymentStatus !== 'paid'
+          )
+          .reduce((acc, r) => {
+            const resLedger = validLedgerEntries.filter(e => e.reservationId === r.id);
+            const bal = computeReservationTaxAwareDisplay(r, hotelWithCatalog, resLedger, {
+              taxVisibilityField: 'showOnFolio',
+            }).balance;
+            if (bal <= 0.01) return acc;
+            if (r.guestId) {
+              const guestRes = reservations.filter(x => x.guestId === r.guestId);
+              const guestNetDue = guestRes.reduce((sum, gr) => {
+                const grLedger = validLedgerEntries.filter(e => e.reservationId === gr.id);
+                return (
+                  sum +
+                  computeReservationTaxAwareDisplay(gr, hotelWithCatalog, grLedger, {
+                    taxVisibilityField: 'showOnFolio',
+                  }).balance
+                );
+              }, 0);
+              if (guestNetDue <= 0.01) return acc;
+            }
+            return acc + bal;
+          }, 0)
+      : 0;
 
-  const totalOutstandingOwing = inHouseOutstanding + debtorOutstanding;
+    const reconciledDebtsSum = validDebts
+      .filter(d => d.status === 'outstanding' || d.status === 'partially_paid')
+      .reduce((acc, d) => {
+        if (!d.reservationId) {
+          return acc + Math.max(0, d.outstandingAmount || 0);
+        }
+        const res = reservationMap.get(d.reservationId);
+        if (resLoaded && !res) return acc;
+        if (!res) {
+          return acc + Math.max(0, d.outstandingAmount || 0);
+        }
+
+        const isNoShowOrCancelled = res.status === 'cancelled' || res.status === 'no_show';
+        if (!isNoShowOrCancelled && res.status !== 'checked_out') {
+          return acc;
+        }
+        if (
+          !isNoShowOrCancelled &&
+          (!ledgerLoaded || validLedgerEntries.length === 0) &&
+          (res.paymentStatus === 'paid' || res.financialStatus === 'SETTLED')
+        ) {
+          return acc;
+        }
+        if (!hotelWithCatalog) {
+          return acc + Math.max(0, d.outstandingAmount || 0);
+        }
+        const resLedger = validLedgerEntries.filter(e => e.reservationId === res.id);
+        const liveBalance = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+          taxVisibilityField: 'showOnFolio',
+        }).balance;
+        return acc + (liveBalance > 0.01 ? Number(liveBalance.toFixed(2)) : 0);
+      }, 0);
+
+    const totalDebt = Number((reconciledDebtsSum + departedReservationsOwing).toFixed(2));
+    return {
+      debtorOutstanding: totalDebt,
+      totalOutstandingOwing: Number((inHouseOutstanding + totalDebt).toFixed(2)),
+    };
+  }, [
+    validDebts,
+    reservations,
+    resLoaded,
+    ledgerLoaded,
+    hotelWithCatalog,
+    validLedgerEntries,
+    inHouseOutstanding,
+  ]);
 
   // Identify actual payment ledger entries that do NOT already have a mirrored record in validFinance
   const unlinkedPaymentLedgerEntries = useMemo(() => {

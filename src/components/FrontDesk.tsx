@@ -584,11 +584,13 @@ export function FrontDesk() {
         // Apply payment status filter to history items as well
         if (paymentStatusFilter !== 'all') {
           const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-          const bal = getReservationLiveBalance(res, hotelWithCatalog, resLedger);
-          const acc = calculateReservationAccount(res, hotelWithCatalog, resLedger);
+          const taxDisplay = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+            taxVisibilityField: 'showOnFolio',
+          });
+          const bal = taxDisplay.balance;
           const isPaid = Math.abs(bal) <= 0.01;
-          const isPartial = bal > 0.01 && acc.totalPayments > 0;
-          const isUnpaid = bal > 0.01 && acc.totalPayments <= 0;
+          const isPartial = bal > 0.01 && taxDisplay.totalPayments > 0;
+          const isUnpaid = bal > 0.01 && taxDisplay.totalPayments <= 0;
           if (paymentStatusFilter === 'paid' && !isPaid) return false;
           if (paymentStatusFilter === 'unpaid' && !isUnpaid) return false;
           if (paymentStatusFilter === 'partial' && !isPartial) return false;
@@ -621,11 +623,13 @@ export function FrontDesk() {
 
       if (paymentStatusFilter !== 'all') {
         const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-        const bal = getReservationLiveBalance(res, hotelWithCatalog, resLedger);
-        const acc = calculateReservationAccount(res, hotelWithCatalog, resLedger);
+        const taxDisplay = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+          taxVisibilityField: 'showOnFolio',
+        });
+        const bal = taxDisplay.balance;
         const isPaid = Math.abs(bal) <= 0.01;
-        const isPartial = bal > 0.01 && acc.totalPayments > 0;
-        const isUnpaid = bal > 0.01 && acc.totalPayments <= 0;
+        const isPartial = bal > 0.01 && taxDisplay.totalPayments > 0;
+        const isUnpaid = bal > 0.01 && taxDisplay.totalPayments <= 0;
         if (paymentStatusFilter === 'paid' && !isPaid) return false;
         if (paymentStatusFilter === 'unpaid' && !isUnpaid) return false;
         if (paymentStatusFilter === 'partial' && !isPartial) return false;
@@ -680,9 +684,9 @@ export function FrontDesk() {
         }
         if (res.status === 'checked_out') {
           const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-          const liveBal = resLedger.length > 0
-            ? getReservationLiveBalance(res, hotelWithCatalog, resLedger)
-            : (res.ledgerBalance ?? 0);
+          const liveBal = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+            taxVisibilityField: 'showOnFolio',
+          }).balance;
           if (liveBal <= 0.01) return false;
         }
       }
@@ -4180,7 +4184,12 @@ export function FrontDesk() {
 
         {reservations.filter(r => {
           if (r.status !== 'checked_in') return false;
-          const bal = getReservationLiveBalance(r, hotelWithCatalog, ledgerEntries.filter(e => e.reservationId === r.id));
+          const bal = computeReservationTaxAwareDisplay(
+            r,
+            hotelWithCatalog,
+            ledgerEntries.filter(e => e.reservationId === r.id),
+            { taxVisibilityField: 'showOnFolio' }
+          ).balance;
           return bal > 0.01;
         }).length > 0 && (
           <div className="bg-amber-500/10 border border-amber-500/20 p-4 rounded-xl flex items-center gap-4">
@@ -4192,7 +4201,12 @@ export function FrontDesk() {
               <div className="text-lg font-bold text-zinc-50">
                 {reservations.filter(r => {
                   if (r.status !== 'checked_in') return false;
-                  const bal = getReservationLiveBalance(r, hotelWithCatalog, ledgerEntries.filter(e => e.reservationId === r.id));
+                  const bal = computeReservationTaxAwareDisplay(
+                    r,
+                    hotelWithCatalog,
+                    ledgerEntries.filter(e => e.reservationId === r.id),
+                    { taxVisibilityField: 'showOnFolio' }
+                  ).balance;
                   return bal > 0.01;
                 }).length} Guests Owing
               </div>
@@ -7855,8 +7869,10 @@ export function FrontDesk() {
               {/* Financial & Balances Summary */}
               {(() => {
                 const resLedger = ledgerEntries.filter(e => e.reservationId === showAuditModal.id);
-                const billing = calculateBilling(showAuditModal, hotelWithCatalog, resLedger);
-                const bal = getReservationLiveBalance(showAuditModal, hotelWithCatalog, resLedger);
+                const taxDisplay = computeReservationTaxAwareDisplay(showAuditModal, hotelWithCatalog, resLedger, {
+                  taxVisibilityField: 'showOnFolio',
+                });
+                const bal = taxDisplay.balance;
                 return (
                   <div className="bg-zinc-950 p-4 rounded-xl border border-zinc-800">
                     <div className="text-xs uppercase font-bold text-zinc-500 tracking-wider mb-3">
@@ -7865,11 +7881,11 @@ export function FrontDesk() {
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                       <div>
                         <span className="text-[10px] text-zinc-500 block">Total Charges</span>
-                        <span className="text-base font-bold text-zinc-100">{formatCurrency(billing.totalCharges, currency, exchangeRate)}</span>
+                        <span className="text-base font-bold text-zinc-100">{formatCurrency(taxDisplay.netStayCharges, currency, exchangeRate)}</span>
                       </div>
                       <div>
                         <span className="text-[10px] text-zinc-500 block">Total Paid</span>
-                        <span className="text-base font-bold text-emerald-400">{formatCurrency(billing.totalPayments, currency, exchangeRate)}</span>
+                        <span className="text-base font-bold text-emerald-400">{formatCurrency(taxDisplay.totalPayments, currency, exchangeRate)}</span>
                       </div>
                       <div>
                         <span className="text-[10px] text-zinc-500 block">Outstanding Owed</span>

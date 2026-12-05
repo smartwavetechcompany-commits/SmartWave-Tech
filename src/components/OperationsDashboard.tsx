@@ -2,7 +2,7 @@ import React, { useEffect, useState, useMemo, useCallback, useRef } from 'react'
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { db, handleFirestoreError } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
-import { Reservation, Room, RoomBlocking, RoomType, OperationType, LedgerEntry } from '../types';
+import { Reservation, Room, RoomBlocking, RoomType, OperationType, LedgerEntry, CorporateRate } from '../types';
 import { cn, formatCurrency, exportToCSV } from '../utils';
 import { exportTableToPDF } from '../utils/pdfExport';
 import { printDocument } from '../utils/printUtils';
@@ -49,7 +49,7 @@ import { Pagination } from './Pagination';
 import { motion, AnimatePresence } from 'motion/react';
 import { format, parseISO, differenceInDays, startOfDay, startOfWeek, endOfWeek } from 'date-fns';
 import { toast } from 'sonner';
-import { calculateBilling, getReservationLiveBalance, calculateReservationAccount } from '../utils/billingEngine';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { 
   ResponsiveContainer, 
   AreaChart, 
@@ -67,7 +67,21 @@ export function OperationsDashboard() {
   const [rooms, setRooms] = useState<Room[]>([]);
   const [roomBlockings, setRoomBlockings] = useState<RoomBlocking[]>([]);
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
+  const [corporateRates, setCorporateRates] = useState<CorporateRate[]>([]);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
+
+  const hotelWithCatalog = useMemo(
+    () =>
+      hotel
+        ? ({
+            ...hotel,
+            rooms: rooms.length > 0 ? rooms : (hotel as any).rooms,
+            roomTypes: roomTypes.length > 0 ? roomTypes : (hotel as any).roomTypes,
+            corporateRates: corporateRates.length > 0 ? corporateRates : (hotel as any).corporateRates,
+          } as any)
+        : null,
+    [hotel, rooms, roomTypes, corporateRates]
+  );
   const [showQuickCheckIn, setShowQuickCheckIn] = useState(false);
   const [quickCheckInInitialRes, setQuickCheckInInitialRes] = useState<Reservation | null>(null);
   const [reservationViewFilter, setReservationViewFilter] = useState<'today' | 'upcoming' | 'checked_in' | 'confirmed' | 'cancelled' | 'all'>('today');
@@ -512,6 +526,10 @@ export function OperationsDashboard() {
       setRoomTypes(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as RoomType)));
     }, () => {});
 
+    const unsubCorpRates = onSnapshot(collection(db, 'hotels', hotel.id, 'corporate_rates'), (snap) => {
+      setCorporateRates(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as CorporateRate)));
+    }, () => {});
+
     const unsubLedger = onSnapshot(collection(db, 'hotels', hotel.id, 'ledger'), (snap) => {
       setLedgerEntries(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as LedgerEntry)));
     }, () => {});
@@ -521,6 +539,7 @@ export function OperationsDashboard() {
       unsubRooms();
       unsubBlockings();
       unsubTypes();
+      unsubCorpRates();
       unsubLedger();
     };
   }, [hotel?.id]);
@@ -2069,13 +2088,17 @@ export function OperationsDashboard() {
                     <td className="px-6 py-4">
                       {(() => {
                         const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-                        const bal = getReservationLiveBalance(res, hotel, resLedger);
-                        const account = calculateReservationAccount(res, hotel, resLedger);
+                        const taxDisplay = hotelWithCatalog
+                          ? computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+                              taxVisibilityField: 'showOnFolio',
+                            })
+                          : null;
+                        const bal = taxDisplay ? taxDisplay.balance : 0;
                         const isSettled = Math.abs(bal) <= 0.01;
                         const isCredit = bal < -0.01;
-                        const totalSettled = account.totalPayments;
-                        const totalDiscount = account.totalDiscounts || 0;
-                        const totalRateAdj = account.totalRateAdjustments || 0;
+                        const totalSettled = taxDisplay ? taxDisplay.totalPayments : 0;
+                        const totalDiscount = taxDisplay ? taxDisplay.totalDiscounts : 0;
+                        const totalRateAdj = taxDisplay ? taxDisplay.totalRateAdjustments : 0;
                         const isOutstanding = bal > 0.01 && totalSettled <= 0;
                         const isPartial = bal > 0.01 && totalSettled > 0;
 
@@ -2139,7 +2162,11 @@ export function OperationsDashboard() {
                     <td className="px-6 py-4 text-right">
                       {(() => {
                         const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-                        const bal = getReservationLiveBalance(res, hotel, resLedger);
+                        const bal = hotelWithCatalog
+                          ? computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+                              taxVisibilityField: 'showOnFolio',
+                            }).balance
+                          : 0;
                         const isSettled = Math.abs(bal) <= 0.01;
 
                         return (

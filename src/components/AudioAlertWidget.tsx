@@ -3,9 +3,9 @@ import { Volume2, VolumeX, AlertTriangle, Clock, DollarSign, ChevronRight, X, Be
 import { useAuth } from '../contexts/AuthContext';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
-import { Reservation, KitchenOrder, LedgerEntry } from '../types';
+import { Reservation, KitchenOrder, LedgerEntry, Room, RoomType, CorporateRate } from '../types';
 import { getGracePeriodInfo } from '../utils/dateUtils';
-import { getReservationLiveBalance } from '../utils/billingEngine';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { soundAlertManager } from '../utils/audioAlerts';
 import { useNavigate } from 'react-router-dom';
 import { cn, formatCurrency } from '../utils';
@@ -18,6 +18,22 @@ export function AudioAlertWidget() {
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [kitchenOrders, setKitchenOrders] = useState<KitchenOrder[]>([]);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
+  const [corporateRates, setCorporateRates] = useState<CorporateRate[]>([]);
+
+  const hotelWithCatalog = useMemo(
+    () =>
+      hotel
+        ? ({
+            ...hotel,
+            rooms: rooms.length > 0 ? rooms : (hotel as any).rooms,
+            roomTypes: roomTypes.length > 0 ? roomTypes : (hotel as any).roomTypes,
+            corporateRates: corporateRates.length > 0 ? corporateRates : (hotel as any).corporateRates,
+          } as any)
+        : null,
+    [hotel, rooms, roomTypes, corporateRates]
+  );
   const [isMuted, setIsMuted] = useState(soundAlertManager.getIsMuted());
   const [isOpen, setIsOpen] = useState(false);
   const [now, setNow] = useState(new Date());
@@ -118,9 +134,30 @@ export function AudioAlertWidget() {
       () => {}
     );
 
+    const unsubRooms = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'rooms'),
+      (snap) => setRooms(snap.docs.map(d => ({ id: d.id, ...d.data() } as Room))),
+      () => {}
+    );
+
+    const unsubTypes = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'room_types'),
+      (snap) => setRoomTypes(snap.docs.map(d => ({ id: d.id, ...d.data() } as RoomType))),
+      () => {}
+    );
+
+    const unsubCorpRates = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'corporate_rates'),
+      (snap) => setCorporateRates(snap.docs.map(d => ({ id: d.id, ...d.data() } as CorporateRate))),
+      () => {}
+    );
+
     return () => {
       try {
         unsub();
+        unsubRooms();
+        unsubTypes();
+        unsubCorpRates();
       } catch (_) {}
     };
   }, [hotel?.id]);
@@ -137,13 +174,15 @@ export function AudioAlertWidget() {
 
   // Identify pending settlements
   const pendingSettlements = useMemo(() => {
-    if (!hotel) return { checkedInFolios: [], debtorFolios: [], fbOrders: [] };
+    if (!hotelWithCatalog) return { checkedInFolios: [], debtorFolios: [], fbOrders: [] };
 
     // 1. In-house checked_in with balance > 0
     const checkedInFolios = reservations.filter(res => {
       if (res.status !== 'checked_in') return false;
       const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-      const balance = getReservationLiveBalance(res, hotel, resLedger);
+      const balance = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+        taxVisibilityField: 'showOnFolio',
+      }).balance;
       return balance > 0.01;
     });
 
@@ -151,7 +190,9 @@ export function AudioAlertWidget() {
     const debtorFolios = reservations.filter(res => {
       if (res.status !== 'checked_out') return false;
       const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-      const balance = getReservationLiveBalance(res, hotel, resLedger);
+      const balance = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+        taxVisibilityField: 'showOnFolio',
+      }).balance;
       return balance > 0.01;
     });
 
@@ -182,10 +223,13 @@ export function AudioAlertWidget() {
           (r.roomNumber === order.roomNumber && (r.status === 'checked_in' || r.status === 'checked_out'))
         );
         if (res) {
-          const resTotal = res.totalAmount || 0;
-          const resPaid = (res.paidAmount || 0) + (res.totalDiscount || 0);
-          const resOwed = Math.max(0, resTotal - resPaid);
-          if (res.paymentStatus === 'paid' || resOwed <= 0.01) {
+          const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
+          const taxDisplay = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+            taxVisibilityField: 'showOnFolio',
+          });
+          const resPaid = taxDisplay.netPaid;
+          const resOwed = Math.max(0, taxDisplay.balance);
+          if (resOwed <= 0.01) {
             roomPaidAtFrontDesk = roomCharged;
           } else if (resPaid > 0) {
             const unpaidPortion = Math.min(roomCharged, resOwed);
@@ -199,7 +243,7 @@ export function AudioAlertWidget() {
     });
 
     return { checkedInFolios, debtorFolios, fbOrders };
-  }, [reservations, kitchenOrders, hotel]);
+  }, [reservations, kitchenOrders, hotelWithCatalog, ledgerEntries]);
 
   const totalOverdueCount = overdueStays.length;
   const totalSettlementCount = 
@@ -404,7 +448,11 @@ export function AudioAlertWidget() {
                     {/* In-House Guests Owing */}
                     {pendingSettlements.checkedInFolios.slice(0, 3).map(res => {
                       const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-                      const bal = getReservationLiveBalance(res, hotel, resLedger);
+                      const bal = hotelWithCatalog
+                        ? computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+                            taxVisibilityField: 'showOnFolio',
+                          }).balance
+                        : 0;
                       return (
                         <div
                           key={res.id}
@@ -447,11 +495,14 @@ export function AudioAlertWidget() {
                           (r.id === (order as any).reservationId) || 
                           (r.roomNumber === order.roomNumber && (r.status === 'checked_in' || r.status === 'checked_out'))
                         );
-                        if (res) {
-                          const resTotal = res.totalAmount || 0;
-                          const resPaid = (res.paidAmount || 0) + (res.totalDiscount || 0);
-                          const resOwed = Math.max(0, resTotal - resPaid);
-                          if (res.paymentStatus === 'paid' || resOwed <= 0.01) {
+                        if (res && hotelWithCatalog) {
+                          const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
+                          const taxDisplay = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+                            taxVisibilityField: 'showOnFolio',
+                          });
+                          const resPaid = taxDisplay.netPaid;
+                          const resOwed = Math.max(0, taxDisplay.balance);
+                          if (resOwed <= 0.01) {
                             roomPaidAtFrontDesk = roomCharged;
                           } else if (resPaid > 0) {
                             const unpaidPortion = Math.min(roomCharged, resOwed);
@@ -490,7 +541,11 @@ export function AudioAlertWidget() {
                     {/* Departed Debtors */}
                     {pendingSettlements.debtorFolios.slice(0, 2).map(res => {
                       const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-                      const bal = getReservationLiveBalance(res, hotel, resLedger);
+                      const bal = hotelWithCatalog
+                        ? computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+                            taxVisibilityField: 'showOnFolio',
+                          }).balance
+                        : 0;
                       return (
                         <div
                           key={res.id}

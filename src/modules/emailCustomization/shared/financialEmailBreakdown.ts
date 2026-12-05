@@ -335,7 +335,7 @@ function resolveEmailOverstayNightlyRate(
 
 function isEmailRoomApplicableTax(tax: Record<string, any>): boolean {
   const category = String(tax?.category || "").toLowerCase().trim();
-  return category !== "restaurant" && category !== "f & b" && category !== "food";
+  return category !== "restaurant" && category !== "f & b" && category !== "food" && category !== "service";
 }
 
 function getEmailActiveTaxes(hotel?: Record<string, any> | null): Array<Record<string, any>> {
@@ -789,16 +789,22 @@ export function computeEmailFinancialBreakdown(
 
     // Live tax mode sync for active stays (mirrors computeReceiptFinancialSummary 1:1)
     let staleExclusiveTaxDebits = 0;
-    if (allowLiveTaxModeSync && activeTaxes.length > 0) {
-      const sortedTaxes = [...activeTaxes].sort(
-        (a, b) => String(b.name || "").length - String(a.name || "").length
+    const allHotelTaxes = Array.isArray(input.hotel?.taxes) ? input.hotel!.taxes : [];
+    if (allowLiveTaxModeSync && allHotelTaxes.length > 0) {
+      const sortedTaxes = [...allHotelTaxes].sort(
+        (a: any, b: any) => String(b.name || "").length - String(a.name || "").length
       );
       for (const e of reconciledEntries) {
         if (e.type !== "debit" || String(e.category || "").toLowerCase() !== "tax") continue;
         const desc = String(e.description || "").toLowerCase();
         if (desc.includes("inclusive")) continue;
-        const matched = sortedTaxes.find((t) => desc.includes(String(t.name || "").toLowerCase()));
-        if (matched && Boolean(matched.isInclusive)) {
+        const matched = sortedTaxes.find((t: any) => desc.includes(String(t.name || "").toLowerCase()));
+        const noLongerExclusive =
+          matched &&
+          (String(matched.status || "").toLowerCase().trim() !== "active" ||
+            (toFiniteNumber(matched.percentage) ?? 0) <= 0 ||
+            Boolean(matched.isInclusive));
+        if (noLongerExclusive) {
           staleExclusiveTaxDebits += toFiniteNumber(e.amount) ?? 0;
         }
       }
@@ -820,7 +826,9 @@ export function computeEmailFinancialBreakdown(
           !desc.includes("restaurant") &&
           !desc.includes("f & b") &&
           !desc.includes("f&b") &&
-          !desc.includes("food")
+          !desc.includes("food") &&
+          !desc.includes("service") &&
+          !desc.includes("laundry")
         );
       })
       .reduce((acc, e) => acc + (toFiniteNumber(e.amount) ?? 0), 0);
@@ -854,6 +862,28 @@ export function computeEmailFinancialBreakdown(
       })
       .reduce((acc, e) => acc + (toFiniteNumber(e.amount) ?? 0), 0);
     const fbSubtotal = Math.max(0, round2(postedFnbNonTaxSum + postedFnbInclusiveTax));
+    const serviceOnlySubtotal = Math.max(
+      0,
+      round2(subtotalBeforeExclusiveTax - roomOnlySubtotal - fbSubtotal)
+    );
+
+    const explicitFallbackDiscount = toFiniteNumber(input.fallbackDiscountAmount);
+    const estimatedGrossBeforeDiscount = round2(
+      summary.grossTotal + unpostedRoomTaxBase - staleExclusiveTaxDebits
+    );
+    const extraFallbackDiscount =
+      summary.discounts <= 0.01
+        ? explicitFallbackDiscount !== undefined && explicitFallbackDiscount > 0
+          ? round2(explicitFallbackDiscount)
+          : res
+            ? resolveReservationDiscount(res, estimatedGrossBeforeDiscount)
+            : 0
+        : 0;
+    const discountAmount = round2(summary.discounts + extraFallbackDiscount);
+    const discountRatio =
+      subtotalBeforeExclusiveTax > 0
+        ? Math.max(0, (subtotalBeforeExclusiveTax - discountAmount) / subtotalBeforeExclusiveTax)
+        : 0;
 
     let additionalExclusiveTax = 0;
     for (const tax of activeTaxes) {
@@ -862,12 +892,23 @@ export function computeEmailFinancialBreakdown(
       if (pct <= 0) continue;
       const taxNameLower = String(tax.name || "").toLowerCase();
       const taxCat = String(tax.category || "").toLowerCase().trim();
-      const applicableSubtotal =
+      const rawApplicableSubtotal =
         taxCat === "room"
           ? roomOnlySubtotal
           : taxCat === "restaurant" || taxCat === "f & b" || taxCat === "food"
             ? fbSubtotal
-            : subtotalBeforeExclusiveTax;
+            : taxCat === "service"
+              ? serviceOnlySubtotal
+              : subtotalBeforeExclusiveTax;
+      const reducesTaxableBase =
+        allowLiveTaxModeSync &&
+        discountAmount > 0.01 &&
+        tax.discountReducesTaxableBase !== false;
+      const applicableSubtotal = reducesTaxableBase
+        ? taxCat === "all" || !taxCat
+          ? Math.max(0, round2(subtotalBeforeExclusiveTax - discountAmount))
+          : Math.max(0, round2(rawApplicableSubtotal * discountRatio))
+        : rawApplicableSubtotal;
 
       const matchingExclusiveTaxDebits = reconciledEntries.filter(
         (e) =>
@@ -878,10 +919,27 @@ export function computeEmailFinancialBreakdown(
           String(e.description || "").toLowerCase().includes(taxNameLower)
       );
 
+      const hasRateChangeInLedger =
+        allowLiveTaxModeSync &&
+        matchingExclusiveTaxDebits.some(
+          (e) => !String(e.description || "").includes(`(${pct}%)`)
+        );
+
       if (allowLiveTaxModeSync && matchingExclusiveTaxDebits.length === 0) {
         if (applicableSubtotal > 0.01) {
           additionalExclusiveTax += round2(applicableSubtotal * (pct / 100));
         }
+      } else if (
+        allowLiveTaxModeSync &&
+        matchingExclusiveTaxDebits.length > 0 &&
+        (reducesTaxableBase || hasRateChangeInLedger)
+      ) {
+        const postedMatchingSum = matchingExclusiveTaxDebits.reduce(
+          (acc, e) => acc + (toFiniteNumber(e.amount) ?? 0),
+          0
+        );
+        const targetExcl = round2(applicableSubtotal * (pct / 100));
+        additionalExclusiveTax += round2(targetExcl - postedMatchingSum);
       } else if (unpostedRoomTaxBase > 0 && isEmailRoomApplicableTax(tax)) {
         additionalExclusiveTax += round2(unpostedRoomTaxBase * (pct / 100));
       }
@@ -894,16 +952,6 @@ export function computeEmailFinancialBreakdown(
 
     const originalAmount = round2(summary.grossTotal + netProjectionDelta);
     const rateAdjustments = Number(summary.rateAdjustments.toFixed(2));
-    const explicitFallbackDiscount = toFiniteNumber(input.fallbackDiscountAmount);
-    const extraFallbackDiscount =
-      summary.discounts <= 0.01
-        ? explicitFallbackDiscount !== undefined && explicitFallbackDiscount > 0
-          ? round2(explicitFallbackDiscount)
-          : res
-            ? resolveReservationDiscount(res, originalAmount)
-            : 0
-        : 0;
-    const discountAmount = round2(summary.discounts + extraFallbackDiscount);
 
     const netPayableAmount = round2(
       Math.max(0, summary.netCharges + netProjectionDelta - extraFallbackDiscount)

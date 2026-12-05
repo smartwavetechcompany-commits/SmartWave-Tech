@@ -450,7 +450,8 @@ export function getActiveRoomExclusiveTaxes(hotel: Hotel | null | undefined): Re
       (Number(t.percentage) || 0) > 0 &&
       category !== 'restaurant' &&
       category !== 'f & b' &&
-      category !== 'food'
+      category !== 'food' &&
+      category !== 'service'
     );
   });
   const exclusiveRoomTaxRatePct = activeRoomExclusiveTaxes.reduce(
@@ -626,11 +627,11 @@ export function shouldUseStoredReservationTax(params: {
 }
 
 /**
- * Checks whether a tax applies to room accommodation charges (excludes restaurant-only taxes).
+ * Checks whether a tax applies to room accommodation charges (excludes restaurant-only and service-only taxes).
  */
 export function isRoomApplicableTax(tax: Tax): boolean {
   const taxCat = getSafeStr(tax.category).toLowerCase().trim();
-  return taxCat !== 'restaurant' && taxCat !== 'f & b' && taxCat !== 'food';
+  return taxCat !== 'restaurant' && taxCat !== 'f & b' && taxCat !== 'food' && taxCat !== 'service';
 }
 
 const isLinkedRoomCreditAllocationEntry = (e: LedgerEntry): boolean => {
@@ -895,20 +896,24 @@ export function computeReceiptFinancialSummary(params: {
   });
 
   // For active (non-checked-out) stays, detect any stale non-inclusive tax debits in ledger
-  // that belong to a tax rule currently configured as Inclusive so Grand Total / Balance stays synced.
+  // that belong to a tax rule currently configured as Inclusive, Inactive, or 0% so Grand Total / Balance stays synced.
   let staleExclusiveTaxDebits = 0;
   let staleMergedExclusiveTax = 0;
   if (allowLiveTaxModeSync && useLedgerAsSingleSource && (hotel.taxes || []).length > 0) {
     const sortedTaxes = [...(hotel.taxes || [])].sort(
       (a, b) => getSafeStr(b.name).length - getSafeStr(a.name).length
     );
+    const isRuleNoLongerExclusive = (t: Tax) =>
+      (t.status || '').toLowerCase() !== 'active' ||
+      (Number(t.percentage) || 0) <= 0 ||
+      Boolean(t.isInclusive);
     const processedIdSet = new Set(processedEntries.map((e) => e.id).filter(Boolean));
     for (const e of processedEntries) {
       if (getSafeStr(e.category).toLowerCase() !== 'tax' || e.type !== 'debit') continue;
       const desc = getSafeStr(e.description).toLowerCase();
       if (desc.includes('inclusive')) continue;
       const matched = sortedTaxes.find((t) => desc.includes(getSafeStr(t.name).toLowerCase()));
-      if (matched && (matched.status || '').toLowerCase() === 'active' && Boolean(matched.isInclusive)) {
+      if (matched && isRuleNoLongerExclusive(matched)) {
         staleExclusiveTaxDebits += Number(e.amount) || 0;
       }
     }
@@ -918,7 +923,7 @@ export function computeReceiptFinancialSummary(params: {
       const desc = getSafeStr(e.description).toLowerCase();
       if (desc.includes('inclusive')) continue;
       const matched = sortedTaxes.find((t) => desc.includes(getSafeStr(t.name).toLowerCase()));
-      if (matched && (matched.status || '').toLowerCase() === 'active' && Boolean(matched.isInclusive)) {
+      if (matched && isRuleNoLongerExclusive(matched)) {
         staleMergedExclusiveTax += Number(e.amount) || 0;
       }
     }
@@ -961,6 +966,25 @@ export function computeReceiptFinancialSummary(params: {
       return cat === 'room' || ct === 'room_rate' || ct === 'overstay' || ct === 'stay_extension' || ct === 'extension';
     })
     .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+  const postedServiceDescriptions = debits
+    .filter((e) => {
+      if (isRateAdjustmentEntry(e)) return false;
+      const cat = getSafeStr(e.category).toLowerCase().trim();
+      const ct = getSafeStr(e.chargeType).toLowerCase().trim();
+      if (cat === 'tax' || cat === 'refund' || cat === 'transfer' || cat === 'city_ledger') return false;
+      if (cat === 'room' || ct === 'room_rate' || ct === 'overstay' || ct === 'stay_extension' || ct === 'extension') return false;
+      if (cat === 'f & b' || cat === 'f&b' || cat === 'restaurant' || cat === 'food' || cat === 'drink' || cat === 'bar') return false;
+      return true;
+    })
+    .map((e) => getSafeStr(e.description).toLowerCase().trim())
+    .filter(Boolean);
+
+  const isServiceInclusiveTaxEntry = (desc: string) =>
+    desc.includes('inclusive') &&
+    (desc.includes('service') ||
+      desc.includes('laundry') ||
+      postedServiceDescriptions.some((sd) => desc.includes(sd)));
+
   const postedRoomInclusiveTaxSum = processedEntries
     .filter((e) => {
       if (e.type !== 'debit' || getSafeStr(e.category).toLowerCase() !== 'tax') return false;
@@ -969,7 +993,9 @@ export function computeReceiptFinancialSummary(params: {
         desc.includes('inclusive') &&
         !desc.includes('restaurant') &&
         !desc.includes('f & b') &&
-        !desc.includes('food')
+        !desc.includes('f&b') &&
+        !desc.includes('food') &&
+        !isServiceInclusiveTaxEntry(desc)
       );
     })
     .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
@@ -1005,13 +1031,20 @@ export function computeReceiptFinancialSummary(params: {
     type === 'restaurant'
       ? subtotal
       : Math.max(0, Number((postedFnbNonTaxSum + postedFnbInclusiveTaxSum).toFixed(2)));
+  const serviceOnlySubtotal =
+    type === 'restaurant'
+      ? 0
+      : Math.max(0, Number((subtotal - roomOnlySubtotal - fbSubtotal).toFixed(2)));
 
   let taxTotal = 0;
   let exclusiveTaxTotal = 0;
   let unpostedRoomExclusiveTax = 0;
   let missingPostedExclusiveTax = 0;
+  let taxSyncAdjustment = 0;
 
   const processedIdSetForHiddenCheck = new Set(processedEntries.map((e) => e.id).filter(Boolean));
+  const discountRatio =
+    subtotal > 0 ? Math.max(0, (subtotal - totalDiscounts) / subtotal) : 0;
 
   const taxBreakdown: ReceiptTaxBreakdownItem[] = activeTaxes.map((tax) => {
     let amount = 0;
@@ -1023,12 +1056,23 @@ export function computeReceiptFinancialSummary(params: {
     const taxNameLower = getSafeStr(tax.name).toLowerCase();
     const taxCat = getSafeStr(tax.category).toLowerCase().trim();
     const pct = Number(tax.percentage) || 0;
-    const applicableSubtotal =
+    const rawApplicableSubtotal =
       taxCat === 'room'
         ? roomOnlySubtotal
         : taxCat === 'restaurant' || taxCat === 'f & b' || taxCat === 'food'
           ? fbSubtotal
-          : subtotal;
+          : taxCat === 'service'
+            ? serviceOnlySubtotal
+            : subtotal;
+    const reducesTaxableBase =
+      allowLiveTaxModeSync &&
+      totalDiscounts > 0.01 &&
+      tax.discountReducesTaxableBase !== false;
+    const applicableSubtotal = reducesTaxableBase
+      ? taxCat === 'all' || !taxCat
+        ? Math.max(0, Number((subtotal - totalDiscounts).toFixed(2)))
+        : Math.max(0, Number((rawApplicableSubtotal * discountRatio).toFixed(2)))
+      : rawApplicableSubtotal;
 
     if (totalTaxDebits > 0) {
       const matchingAllTaxDebits = processedEntries.filter(
@@ -1064,14 +1108,23 @@ export function computeReceiptFinancialSummary(params: {
           );
 
         if (hasMergedHiddenExclTax) {
-          if (
+          const addedExcl =
             (type === 'corporate' || type === 'comprehensive') &&
             unpostedRoomTaxBase > 0 &&
             isRoomApplicableTax(tax)
-          ) {
-            const addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
-            amount = addedExcl;
-            unpostedRoomExclusiveTax += addedExcl;
+              ? Number(
+                  (
+                    (reducesTaxableBase ? unpostedRoomTaxBase * discountRatio : unpostedRoomTaxBase) *
+                    (pct / 100)
+                  ).toFixed(2)
+                )
+              : 0;
+          amount = addedExcl;
+          unpostedRoomExclusiveTax += addedExcl;
+          if (reducesTaxableBase) {
+            const fullTaxEst = Number((rawApplicableSubtotal * (pct / 100)).toFixed(2));
+            const reducedTaxEst = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+            taxSyncAdjustment += Number((reducedTaxEst - fullTaxEst).toFixed(2));
           }
         } else {
           const totalExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
@@ -1079,7 +1132,12 @@ export function computeReceiptFinancialSummary(params: {
             (type === 'corporate' || type === 'comprehensive') &&
             unpostedRoomTaxBase > 0 &&
             isRoomApplicableTax(tax)
-              ? Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2))
+              ? Number(
+                  (
+                    (reducesTaxableBase ? unpostedRoomTaxBase * discountRatio : unpostedRoomTaxBase) *
+                    (pct / 100)
+                  ).toFixed(2)
+                )
               : 0;
           const postedPart = Math.max(0, Number((totalExcl - unpostedPart).toFixed(2)));
           amount = totalExcl;
@@ -1092,15 +1150,17 @@ export function computeReceiptFinancialSummary(params: {
           : matchingAllTaxDebits
         ).reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
 
-        if (
+        const baseUnpostedExcl =
           (type === 'corporate' || type === 'comprehensive') &&
           unpostedRoomTaxBase > 0 &&
           !tax.isInclusive &&
           isRoomApplicableTax(tax)
-        ) {
-          const addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
-          amount += addedExcl;
-          unpostedRoomExclusiveTax += addedExcl;
+            ? Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2))
+            : 0;
+
+        if (baseUnpostedExcl > 0) {
+          amount += baseUnpostedExcl;
+          unpostedRoomExclusiveTax += baseUnpostedExcl;
         }
 
         if (
@@ -1115,6 +1175,21 @@ export function computeReceiptFinancialSummary(params: {
         // If inclusive tax wasn't split into a separate ledger entry, compute from subtotal
         if (amount === 0 && tax.isInclusive) {
           amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
+        }
+
+        // For active stays with exclusive tax debits: keep display synced if discounts reduce taxable base
+        // or if the configured tax percentage changed after earlier nights posted
+        const hasRateChangeInLedger =
+          allowLiveTaxModeSync &&
+          !tax.isInclusive &&
+          pct > 0 &&
+          matchingExclusiveTaxDebits.some(
+            (e) => !getSafeStr(e.description).includes(`(${pct}%)`)
+          );
+        if (allowLiveTaxModeSync && !tax.isInclusive && (reducesTaxableBase || hasRateChangeInLedger)) {
+          const targetExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          taxSyncAdjustment += Number((targetExcl - amount).toFixed(2));
+          amount = targetExcl;
         }
       }
 
@@ -1159,7 +1234,12 @@ export function computeReceiptFinancialSummary(params: {
             (type === 'corporate' || type === 'comprehensive') &&
             unpostedRoomTaxBase > 0 &&
             isRoomApplicableTax(tax)
-              ? Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2))
+              ? Number(
+                  (
+                    (reducesTaxableBase ? unpostedRoomTaxBase * discountRatio : unpostedRoomTaxBase) *
+                    (pct / 100)
+                  ).toFixed(2)
+                )
               : 0;
           const postedPart = Math.max(0, Number((totalExcl - unpostedPart).toFixed(2)));
           amount = totalExcl;
@@ -1172,9 +1252,19 @@ export function computeReceiptFinancialSummary(params: {
             amount = addedExcl;
             unpostedRoomExclusiveTax += addedExcl;
           }
+          if (hasMergedHiddenExclTaxInLedger && reducesTaxableBase) {
+            const fullTaxEst = Number((rawApplicableSubtotal * (pct / 100)).toFixed(2));
+            const reducedTaxEst = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+            taxSyncAdjustment += Number((reducedTaxEst - fullTaxEst).toFixed(2));
+          }
         } else {
           if (unpostedRoomTaxBase > 0 && isRoomApplicableTax(tax)) {
-            const addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
+            const addedExcl = Number(
+              (
+                (reducesTaxableBase ? unpostedRoomTaxBase * discountRatio : unpostedRoomTaxBase) *
+                (pct / 100)
+              ).toFixed(2)
+            );
             amount = addedExcl;
             unpostedRoomExclusiveTax += addedExcl;
           }
@@ -1182,6 +1272,7 @@ export function computeReceiptFinancialSummary(params: {
       } else {
         const storedTax = reservation?.taxDetails?.find((t) => t.name === tax.name);
         if (
+          !reducesTaxableBase &&
           storedTax &&
           shouldUseStoredReservationTax({
             reservation,
@@ -1221,7 +1312,7 @@ export function computeReceiptFinancialSummary(params: {
     0,
     Number((totalExclusiveTaxDebits - staleExclusiveTaxDebits).toFixed(2))
   );
-  if (totalTaxDebits > 0 && !isNoShowOrCancelledRes) {
+  if (totalTaxDebits > 0 && !isNoShowOrCancelledRes && Math.abs(taxSyncAdjustment) <= 0.01) {
     const matchedExclusiveTaxTotal = taxBreakdown
       .filter((t) => !t.isInclusive)
       .reduce((acc, t) => acc + t.amount, 0);
@@ -1236,6 +1327,7 @@ export function computeReceiptFinancialSummary(params: {
 
   unpostedRoomExclusiveTax = Number(unpostedRoomExclusiveTax.toFixed(2));
   missingPostedExclusiveTax = Number(missingPostedExclusiveTax.toFixed(2));
+  taxSyncAdjustment = Number(taxSyncAdjustment.toFixed(2));
   const totalStaleExclusiveToStrip = Number(
     (staleExclusiveTaxDebits + staleMergedExclusiveTax).toFixed(2)
   );
@@ -1249,7 +1341,8 @@ export function computeReceiptFinancialSummary(params: {
           folioSummary.grossTotal +
           folioSummary.rateAdjustments +
           unpostedChargesWithTax +
-          missingPostedExclusiveTax -
+          missingPostedExclusiveTax +
+          taxSyncAdjustment -
           totalStaleExclusiveToStrip
         ).toFixed(2)
       )
@@ -1326,7 +1419,8 @@ export function computeReceiptFinancialSummary(params: {
         (
           folioSummary.balanceDue +
           unpostedChargesWithTax +
-          missingPostedExclusiveTax -
+          missingPostedExclusiveTax +
+          taxSyncAdjustment -
           totalStaleExclusiveToStrip
         ).toFixed(2)
       )

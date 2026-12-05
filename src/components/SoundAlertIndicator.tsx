@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
-import { Reservation, KitchenOrder } from '../types';
-import { getGracePeriodInfo, formatStayDuration } from '../utils/dateUtils';
+import { Reservation, KitchenOrder, LedgerEntry, Room, RoomType, CorporateRate } from '../types';
+import { getGracePeriodInfo } from '../utils/dateUtils';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { formatCurrency, cn } from '../utils';
 import { soundAlerts } from '../utils/soundAlerts';
 import { 
@@ -30,9 +31,26 @@ export function SoundAlertIndicator() {
   const [isMuted, setIsMuted] = useState<boolean>(() => soundAlerts.getIsMuted());
   const [activeReservations, setActiveReservations] = useState<Reservation[]>([]);
   const [kitchenOrders, setKitchenOrders] = useState<KitchenOrder[]>([]);
-  const [debtorReservations, setDebtorReservations] = useState<Reservation[]>([]);
+  const [checkedOutReservations, setCheckedOutReservations] = useState<Reservation[]>([]);
+  const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
+  const [corporateRates, setCorporateRates] = useState<CorporateRate[]>([]);
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+
+  const hotelWithCatalog = useMemo(
+    () =>
+      hotel
+        ? ({
+            ...hotel,
+            rooms: rooms.length > 0 ? rooms : (hotel as any).rooms,
+            roomTypes: roomTypes.length > 0 ? roomTypes : (hotel as any).roomTypes,
+            corporateRates: corporateRates.length > 0 ? corporateRates : (hotel as any).corporateRates,
+          } as any)
+        : null,
+    [hotel, rooms, roomTypes, corporateRates]
+  );
 
   // Subscribe to Sound Alert mute state changes
   useEffect(() => {
@@ -72,15 +90,36 @@ export function SoundAlertIndicator() {
       () => {}
     );
 
-    // 3. Checked out reservations with debtor ledger balance
+    // 3. Checked out reservations (evaluated live with computeReservationTaxAwareDisplay)
     const unsubDebtors = onSnapshot(
       query(collection(db, 'hotels', hotel.id, 'reservations'), where('status', '==', 'checked_out')),
       (snap) => {
-        const debtors = snap.docs
-          .map(doc => ({ id: doc.id, ...doc.data() } as Reservation))
-          .filter(r => (r.ledgerBalance || 0) > 0.01);
-        setDebtorReservations(debtors);
+        setCheckedOutReservations(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Reservation)));
       },
+      () => {}
+    );
+
+    const unsubLedger = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'ledger'),
+      (snap) => setLedgerEntries(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as LedgerEntry))),
+      () => {}
+    );
+
+    const unsubRooms = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'rooms'),
+      (snap) => setRooms(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Room))),
+      () => {}
+    );
+
+    const unsubTypes = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'room_types'),
+      (snap) => setRoomTypes(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as RoomType))),
+      () => {}
+    );
+
+    const unsubCorpRates = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'corporate_rates'),
+      (snap) => setCorporateRates(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as CorporateRate))),
       () => {}
     );
 
@@ -88,8 +127,25 @@ export function SoundAlertIndicator() {
       unsubRes();
       unsubOrders();
       unsubDebtors();
+      unsubLedger();
+      unsubRooms();
+      unsubTypes();
+      unsubCorpRates();
     };
   }, [hotel?.id, profile?.uid]);
+
+  const getTaxAwareBalance = (res: Reservation) => {
+    if (!hotelWithCatalog) return res.ledgerBalance || 0;
+    const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
+    return computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+      taxVisibilityField: 'showOnFolio',
+    }).balance;
+  };
+
+  const debtorReservations = useMemo(
+    () => checkedOutReservations.filter(r => getTaxAwareBalance(r) > 0.01),
+    [checkedOutReservations, hotelWithCatalog, ledgerEntries]
+  );
 
   // Compute overdue reservations:
   // A stay is overdue if current time has passed scheduled checkout + all hotel & custom grace periods!
@@ -130,11 +186,14 @@ export function SoundAlertIndicator() {
           (r.id === (order as any).reservationId) || 
           (r.roomNumber === order.roomNumber)
         );
-        if (res) {
-          const resTotal = res.totalAmount || 0;
-          const resPaid = (res.paidAmount || 0) + (res.totalDiscount || 0);
-          const resOwed = Math.max(0, resTotal - resPaid);
-          if (res.paymentStatus === 'paid' || resOwed <= 0.01) {
+        if (res && hotelWithCatalog) {
+          const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
+          const taxDisplay = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+            taxVisibilityField: 'showOnFolio',
+          });
+          const resPaid = taxDisplay.netPaid;
+          const resOwed = Math.max(0, taxDisplay.balance);
+          if (resOwed <= 0.01) {
             roomPaidAtFrontDesk = roomCharged;
           } else if (resPaid > 0) {
             const unpaidPortion = Math.min(roomCharged, resOwed);
@@ -350,11 +409,14 @@ export function SoundAlertIndicator() {
                           (r.id === (order as any).reservationId) || 
                           (r.roomNumber === order.roomNumber)
                         );
-                        if (res) {
-                          const resTotal = res.totalAmount || 0;
-                          const resPaid = (res.paidAmount || 0) + (res.totalDiscount || 0);
-                          const resOwed = Math.max(0, resTotal - resPaid);
-                          if (res.paymentStatus === 'paid' || resOwed <= 0.01) {
+                        if (res && hotelWithCatalog) {
+                          const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
+                          const taxDisplay = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+                            taxVisibilityField: 'showOnFolio',
+                          });
+                          const resPaid = taxDisplay.netPaid;
+                          const resOwed = Math.max(0, taxDisplay.balance);
+                          if (resOwed <= 0.01) {
                             roomPaidAtFrontDesk = roomCharged;
                           } else if (resPaid > 0) {
                             const unpaidPortion = Math.min(roomCharged, resOwed);
@@ -411,7 +473,7 @@ export function SoundAlertIndicator() {
                             {res.guestName} (Room {res.roomNumber})
                           </div>
                           <div className="text-[10px] text-amber-300 font-bold mt-0.5">
-                            Balance Due: {formatCurrency(res.ledgerBalance || 0, currency, exchangeRate)}
+                            Balance Due: {formatCurrency(getTaxAwareBalance(res), currency, exchangeRate)}
                           </div>
                         </div>
                         <ExternalLink size={13} className="text-zinc-500" />
