@@ -612,29 +612,6 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     );
   }, [isMasterWithLinks, currentReservation, linkedGroupReservations, groupLedgerEntries, ledgerEntries, hotelWithCatalog]);
 
-  const groupDisplaySummary = useMemo(() => {
-    if (!isMasterWithLinks || !hotelWithCatalog) return null;
-    const sourceLedger = groupLedgerEntries.length > 0 ? groupLedgerEntries : ledgerEntries;
-    const masterEntries = sourceLedger.filter((e) => !e.reservationId || e.reservationId === currentReservation.id);
-    const masterDisplay = computeReservationTaxAwareDisplay(currentReservation, hotelWithCatalog, masterEntries, {
-      folioType: currentReservation.corporateId ? activeFolio : 'all',
-      taxVisibilityField: 'showOnFolio',
-    });
-    const linkedDisplays = linkedGroupReservations.map((res) => {
-      const resEntries = sourceLedger.filter((e) => e.reservationId === res.id);
-      return computeReservationTaxAwareDisplay(res, hotelWithCatalog, resEntries, {
-        folioType: 'all',
-        taxVisibilityField: 'showOnFolio',
-      });
-    });
-    const allDisplays = [masterDisplay, ...linkedDisplays];
-    return {
-      masterBalance: masterDisplay.balance,
-      groupTotalPayments: Number(allDisplays.reduce((acc, d) => acc + d.netPaid, 0).toFixed(2)),
-      groupNetBalance: Number(allDisplays.reduce((acc, d) => acc + d.balance, 0).toFixed(2)),
-    };
-  }, [isMasterWithLinks, hotelWithCatalog, groupLedgerEntries, ledgerEntries, currentReservation, linkedGroupReservations, activeFolio]);
-
   const handleApplyMasterCreditToLinked = async () => {
     if (!hotel?.id || !profile || !isMasterWithLinks || linkedGroupReservations.length === 0) return;
     await executeRequest(
@@ -1393,6 +1370,29 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
   const totalDebits = folioBreakdown.tier3.totalCharges;
   const totalCredits = folioBreakdown.tier3.totalPayments;
   const balance = folioBreakdown.tier3.outstandingBalance;
+
+  const groupDisplaySummary = useMemo(() => {
+    if (!isMasterWithLinks || !hotelWithCatalog) return null;
+    const sourceLedger = groupLedgerEntries.length > 0 ? groupLedgerEntries : ledgerEntries;
+    const masterEntries = sourceLedger.filter((e) => !e.reservationId || e.reservationId === currentReservation.id);
+    const masterDisplay = computeReservationTaxAwareDisplay(currentReservation, hotelWithCatalog, masterEntries, {
+      folioType: currentReservation.corporateId ? activeFolio : 'all',
+      taxVisibilityField: 'showOnFolio',
+    });
+    const linkedDisplays = linkedGroupReservations.map((res) => {
+      const resEntries = sourceLedger.filter((e) => e.reservationId === res.id);
+      return computeReservationTaxAwareDisplay(res, hotelWithCatalog, resEntries, {
+        folioType: 'all',
+        taxVisibilityField: 'showOnFolio',
+      });
+    });
+    const allDisplays = [masterDisplay, ...linkedDisplays];
+    return {
+      masterBalance: masterDisplay.balance,
+      groupTotalPayments: Number(allDisplays.reduce((acc, d) => acc + d.netPaid, 0).toFixed(2)),
+      groupNetBalance: Number(allDisplays.reduce((acc, d) => acc + d.balance, 0).toFixed(2)),
+    };
+  }, [isMasterWithLinks, hotelWithCatalog, groupLedgerEntries, ledgerEntries, currentReservation, linkedGroupReservations, activeFolio]);
 
   const activeGroupDisplay = isMasterWithLinks ? groupDisplaySummary : null;
   const settleDisplayTargetBal = activeGroupDisplay ? activeGroupDisplay.groupNetBalance : displayBalance;
