@@ -164,6 +164,8 @@ export function Finance() {
   const [selectedCityLedgerFolioAccount, setSelectedCityLedgerFolioAccount] = useState<CorporateAccount | null>(null);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [rooms, setRooms] = useState<Room[]>([]);
+  const [catalogRoomTypes, setCatalogRoomTypes] = useState<any[]>([]);
+  const [catalogCorporateRates, setCatalogCorporateRates] = useState<any[]>([]);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
   const [ledgerLoaded, setLedgerLoaded] = useState(false);
   const [resLoaded, setResLoaded] = useState(false);
@@ -181,6 +183,56 @@ export function Finance() {
     });
   }, [records, ledgerEntries, reservations, ledgerLoaded, resLoaded]);
 
+  const hotelWithCatalog = useMemo(
+    () =>
+      hotel
+        ? ({
+            ...hotel,
+            rooms: rooms.length > 0 ? rooms : (hotel as any).rooms,
+            roomTypes: catalogRoomTypes.length > 0 ? catalogRoomTypes : (hotel as any).roomTypes,
+            corporateRates: catalogCorporateRates.length > 0 ? catalogCorporateRates : (hotel as any).corporateRates,
+          } as any)
+        : null,
+    [hotel, rooms, catalogRoomTypes, catalogCorporateRates]
+  );
+
+  const computeGuestTaxAwareBalance = useCallback(
+    (guest: Guest, guestResList: Reservation[], scopedLedger: LedgerEntry[]): number => {
+      if (!hotelWithCatalog || guestResList.length === 0) {
+        return calculateGuestFinancialPosition(guest, [], hotelWithCatalog, scopedLedger).outstandingBalance;
+      }
+      const resIds = new Set(guestResList.map((r) => r.id));
+      let totalBal = 0;
+      for (const r of guestResList) {
+        const rLedger = scopedLedger.filter((e) => e.reservationId === r.id);
+        const disp = computeReservationTaxAwareDisplay(r, hotelWithCatalog, rLedger, {
+          taxVisibilityField: 'showOnFolio',
+        });
+        totalBal += disp.balance;
+      }
+      const gEmail = guest.email?.toLowerCase().trim();
+      const gPhone = guest.phone?.trim();
+      const unlinkedGuestEntries = scopedLedger.filter((e) => {
+        if (e.reservationId || (e.reservationId && resIds.has(e.reservationId))) return false;
+        const isGuestMatch =
+          e.guestId === guest.id ||
+          (gEmail && (e as any).guestEmail?.toLowerCase().trim() === gEmail) ||
+          (gPhone && (e as any).guestPhone?.trim() === gPhone);
+        return isGuestMatch && !e.voided && String(e.status || '').toLowerCase() !== 'voided';
+      });
+      if (unlinkedGuestEntries.length > 0) {
+        totalBal += calculateGuestFinancialPosition(
+          guest,
+          [],
+          hotelWithCatalog,
+          unlinkedGuestEntries
+        ).outstandingBalance;
+      }
+      return Number(totalBal.toFixed(2));
+    },
+    [hotelWithCatalog]
+  );
+
   const guestLiveBalances = useMemo(() => {
     const balanceMap: Record<string, number> = {};
     if (!guests.length) return balanceMap;
@@ -191,16 +243,11 @@ export function Finance() {
         (Boolean(guest.email) && Boolean(r.guestEmail) && r.guestEmail?.toLowerCase().trim() === guest.email?.toLowerCase().trim())
       );
 
-      if (guestAllRes.length > 0) {
-        const position = calculateGuestFinancialPosition(guest, guestAllRes, hotel, validLedgerEntries);
-        balanceMap[guest.id] = position.outstandingBalance;
-      } else {
-        balanceMap[guest.id] = calculateGuestFinancialPosition(guest, [], hotel, validLedgerEntries).outstandingBalance;
-      }
+      balanceMap[guest.id] = computeGuestTaxAwareBalance(guest, guestAllRes, validLedgerEntries);
     });
 
     return balanceMap;
-  }, [guests, reservations, hotel, validLedgerEntries]);
+  }, [guests, reservations, validLedgerEntries, computeGuestTaxAwareBalance]);
 
   const getGuestLiveBalance = useCallback((guest: Guest) => {
     if (guestLiveBalances[guest.id] !== undefined) {
@@ -209,11 +256,8 @@ export function Finance() {
     const guestRes = reservations.filter(r =>
       r.guestId === guest.id || (Boolean(guest.email) && Boolean(r.guestEmail) && r.guestEmail?.toLowerCase().trim() === guest.email?.toLowerCase().trim())
     );
-    if (guestRes.length > 0) {
-      return calculateGuestFinancialPosition(guest, guestRes, hotel, validLedgerEntries).outstandingBalance;
-    }
-    return calculateGuestFinancialPosition(guest, [], hotel, validLedgerEntries).outstandingBalance;
-  }, [guestLiveBalances, reservations, hotel, validLedgerEntries]);
+    return computeGuestTaxAwareBalance(guest, guestRes, validLedgerEntries);
+  }, [guestLiveBalances, reservations, validLedgerEntries, computeGuestTaxAwareBalance]);
 
   // Non-corporate guest balance helper used strictly when summing guests + corporateAccounts together
   // so corporate-linked stays are not double-counted in City Ledger aggregate totals
@@ -223,11 +267,34 @@ export function Finance() {
     );
     const individualRes = guestRes.filter(r => !r.corporateId);
     if (individualRes.length > 0) {
-      return calculateGuestFinancialPosition(guest, individualRes, hotel, validLedgerEntries).outstandingBalance;
+      return computeGuestTaxAwareBalance(guest, individualRes, validLedgerEntries);
     }
     if (guestRes.length > 0) return 0;
-    return calculateGuestFinancialPosition(guest, [], hotel, validLedgerEntries).outstandingBalance;
-  }, [reservations, hotel, validLedgerEntries]);
+    return calculateGuestFinancialPosition(guest, [], hotelWithCatalog, validLedgerEntries).outstandingBalance;
+  }, [reservations, hotelWithCatalog, validLedgerEntries, computeGuestTaxAwareBalance]);
+
+  const getReservationDisplaySummary = useCallback(
+    (res: Reservation) => {
+      if (!hotelWithCatalog) {
+        const billing = calculateBilling(res, hotel, validLedgerEntries);
+        return {
+          totalCharges: billing.totalCharges,
+          totalPayments: billing.totalPayments,
+          balance: getReservationLiveBalance(res, hotel, validLedgerEntries),
+        };
+      }
+      const resLedger = validLedgerEntries.filter((e) => e.reservationId === res.id);
+      const disp = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+        taxVisibilityField: 'showOnFolio',
+      });
+      return {
+        totalCharges: disp.netStayCharges,
+        totalPayments: disp.netPaid,
+        balance: disp.balance,
+      };
+    },
+    [hotelWithCatalog, hotel, validLedgerEntries]
+  );
 
   const categories = {
     income: ['Room Revenue', 'Restaurant', 'Laundry', 'Events', 'Other'],
@@ -539,6 +606,14 @@ export function Finance() {
       handleFirestoreError(err, OperationType.LIST, `hotels/${hotel.id}/rooms`);
     });
 
+    const unsubRoomTypes = onSnapshot(collection(db, 'hotels', hotel.id, 'room_types'), (snap) => {
+      setCatalogRoomTypes(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, () => {});
+
+    const unsubCorpRates = onSnapshot(collection(db, 'hotels', hotel.id, 'corporate_rates'), (snap) => {
+      setCatalogCorporateRates(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })).filter((r: any) => !r.status || r.status === 'active'));
+    }, () => {});
+
     const unsubCorp = onSnapshot(collection(db, 'hotels', hotel.id, 'corporate_accounts'), (snap) => {
       setCorporateAccounts(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as CorporateAccount)));
     }, (err) => {
@@ -551,6 +626,8 @@ export function Finance() {
       unsub();
       unsubRes();
       unsubRooms();
+      unsubRoomTypes();
+      unsubCorpRates();
       unsubCorp();
       unsubCityLedgerInvoices();
     };
@@ -1393,21 +1470,20 @@ export function Finance() {
       headers = ['Guest Name', 'Room', 'Check-In', 'Check-Out', 'Total Billed', 'Total Paid', 'Outstanding Debt', 'Status'];
       const debtorsList = reservations.filter(r => {
         const opStatus = r.operationalStatus || r.status;
-        const bal = getReservationLiveBalance(r, hotel, validLedgerEntries);
+        const bal = getReservationDisplaySummary(r).balance;
         const finStatus = r.financialStatus || (bal <= 0.01 ? 'SETTLED' : opStatus === 'checked_out' ? 'DEBTOR' : 'OUTSTANDING');
         return opStatus === 'checked_out' && finStatus !== 'SETTLED' && bal > 0.01;
       });
       rows = debtorsList.map(d => {
-        const billing = calculateBilling(d, hotel, validLedgerEntries);
-        const bal = getReservationLiveBalance(d, hotel, validLedgerEntries);
+        const disp = getReservationDisplaySummary(d);
         return [
           d.guestName,
           d.roomNumber,
           d.checkIn,
           d.checkOut,
-          formatCurrency(billing.totalCharges, currency, exchangeRate),
-          formatCurrency(billing.totalPayments, currency, exchangeRate),
-          formatCurrency(bal, currency, exchangeRate),
+          formatCurrency(disp.totalCharges, currency, exchangeRate),
+          formatCurrency(disp.totalPayments, currency, exchangeRate),
+          formatCurrency(disp.balance, currency, exchangeRate),
           'OVERDUE DEBT'
         ];
       });
@@ -1457,7 +1533,7 @@ export function Finance() {
       filename = `financial_executive_summary_${dateStamp}.pdf`;
       const totIncome = validRecords.filter(r => r.type === 'income').reduce((acc, r) => acc + r.amount, 0);
       const totExpense = validRecords.filter(r => r.type === 'expense').reduce((acc, r) => acc + r.amount, 0);
-      const totReceivables = guests.reduce((acc, g) => acc + Math.max(0, getGuestLiveBalance(g)), 0) +
+      const totReceivables = guests.reduce((acc, g) => acc + Math.max(0, getGuestNonCorporateLiveBalance(g)), 0) +
         corporateAccounts.reduce((acc, c) => acc + Math.max(0, c.currentBalance || 0), 0);
       const totPayables = suppliers.reduce((acc, s) => acc + Math.max(0, s.balance || 0), 0);
 
@@ -2163,8 +2239,8 @@ export function Finance() {
                       <h3 className="text-2xl font-bold text-zinc-50">
                         {formatCurrency(
                           reservations
-                            .filter(r => !r.corporateId && r.status === 'checked_out' && getReservationLiveBalance(r, hotel, validLedgerEntries) > 0.01 && r.checkOut && differenceInDays(new Date(), new Date(r.checkOut)) > 30)
-                            .reduce((acc, r) => acc + getReservationLiveBalance(r, hotel, validLedgerEntries), 0) +
+                            .filter(r => !r.corporateId && r.status === 'checked_out' && getReservationDisplaySummary(r).balance > 0.01 && r.checkOut && differenceInDays(new Date(), new Date(r.checkOut)) > 30)
+                            .reduce((acc, r) => acc + getReservationDisplaySummary(r).balance, 0) +
                           corporateAccounts
                             .filter(c => (c.currentBalance || 0) > 0 && c.createdAt && differenceInDays(new Date(), new Date(c.createdAt)) > 30)
                             .reduce((acc, c) => acc + (c.currentBalance || 0), 0),
@@ -2383,7 +2459,7 @@ export function Finance() {
               {(() => {
                 const debtors = reservations.filter(r => {
                   const opStatus = r.operationalStatus || r.status;
-                  const bal = getReservationLiveBalance(r, hotel, validLedgerEntries);
+                  const bal = getReservationDisplaySummary(r).balance;
                   const finStatus = r.financialStatus || (bal <= 0.01 ? 'SETTLED' : opStatus === 'checked_out' ? 'DEBTOR' : 'OUTSTANDING');
                   return opStatus === 'checked_out' && finStatus !== 'SETTLED' && bal > 0.01;
                 }).filter(r => {
@@ -2396,7 +2472,7 @@ export function Finance() {
                   );
                 });
 
-                const totalDebt = debtors.reduce((sum, r) => sum + getReservationLiveBalance(r, hotel, validLedgerEntries), 0);
+                const totalDebt = debtors.reduce((sum, r) => sum + getReservationDisplaySummary(r).balance, 0);
 
                 return (
                   <div className="space-y-6">
@@ -2458,8 +2534,7 @@ export function Finance() {
                               onClick={() => {
                                 exportToCSV(
                                   debtors.map(d => {
-                                    const billing = calculateBilling(d, hotel, validLedgerEntries);
-                                    const bal = getReservationLiveBalance(d, hotel, validLedgerEntries);
+                                    const disp = getReservationDisplaySummary(d);
                                     return {
                                       Guest: d.guestName,
                                       Room: d.roomNumber,
@@ -2468,9 +2543,9 @@ export function Finance() {
                                       Duration: formatStayDuration(d.checkIn, d.checkOut, d.overstayNights || 0),
                                       OperationalStatus: 'CHECKED_OUT',
                                       FinancialStatus: 'DEBTOR',
-                                      TotalAmount: billing.totalCharges,
-                                      PaidAmount: billing.totalPayments,
-                                      OutstandingBalance: bal
+                                      TotalAmount: disp.totalCharges,
+                                      PaidAmount: disp.totalPayments,
+                                      OutstandingBalance: disp.balance
                                     };
                                   }),
                                   `debtors_report_${format(new Date(), 'yyyy-MM-dd')}`
@@ -2502,16 +2577,15 @@ export function Finance() {
                                   filename: `${cleanHotel}_debtors_report_${format(new Date(), 'yyyy-MM-dd')}.pdf`,
                                   headers: ['Guest Name', 'Room', 'Check In', 'Check Out', 'Total Billed', 'Total Paid', 'Outstanding Debt', 'Status'],
                                   rows: debtors.map(d => {
-                                    const billing = calculateBilling(d, hotel, validLedgerEntries);
-                                    const bal = getReservationLiveBalance(d, hotel, validLedgerEntries);
+                                    const disp = getReservationDisplaySummary(d);
                                     return [
                                       d.guestName,
                                       d.roomNumber,
                                       d.checkIn,
                                       d.checkOut,
-                                      formatCurrency(billing.totalCharges, currency, exchangeRate),
-                                      formatCurrency(billing.totalPayments, currency, exchangeRate),
-                                      formatCurrency(bal, currency, exchangeRate),
+                                      formatCurrency(disp.totalCharges, currency, exchangeRate),
+                                      formatCurrency(disp.totalPayments, currency, exchangeRate),
+                                      formatCurrency(disp.balance, currency, exchangeRate),
                                       'DEBTOR'
                                     ];
                                   })
@@ -2549,15 +2623,10 @@ export function Finance() {
                               </tr>
                             ) : (
                               debtors.slice((debtorsPage - 1) * debtorsPageSize, debtorsPage * debtorsPageSize).map((res) => {
-                                const resLedger = validLedgerEntries.filter(e => !e.reservationId || e.reservationId === res.id);
-                                const hotelWithRooms = hotel ? ({ ...hotel, rooms: rooms.length > 0 ? rooms : (hotel as any).rooms } as any) : null;
-                                const taxDisplay = hotelWithRooms
-                                  ? computeReservationTaxAwareDisplay(res, hotelWithRooms, resLedger, { taxVisibilityField: 'showOnFolio' })
-                                  : null;
-                                const billing = calculateBilling(res, hotel, validLedgerEntries);
-                                const totalChargesDisplay = taxDisplay ? taxDisplay.netStayCharges : billing.totalCharges;
-                                const totalPaidDisplay = taxDisplay ? taxDisplay.netPaid : billing.totalPayments;
-                                const bal = taxDisplay ? taxDisplay.balance : getReservationLiveBalance(res, hotel, validLedgerEntries);
+                                const disp = getReservationDisplaySummary(res);
+                                const totalChargesDisplay = disp.totalCharges;
+                                const totalPaidDisplay = disp.totalPayments;
+                                const bal = disp.balance;
                                 const opStatus = res.operationalStatus || res.status;
                                 return (
                                   <tr key={res.id} className="hover:bg-zinc-800/40 transition-colors">
@@ -3465,7 +3534,7 @@ export function Finance() {
                   <div className="md:col-span-2 space-y-2">
                     <span className="text-xs font-black text-zinc-400 uppercase tracking-widest block">Quick Disparity Filters</span>
                     <div className="flex flex-wrap gap-2 pt-1">
-                      {reservations.filter(r => (r.totalAmount !== (r.paidAmount || 0)) || (r.status === 'checked_in')).slice(0, 3).map(res => (
+                      {reservations.filter(r => Math.abs(getReservationDisplaySummary(r).balance) > 0.01 || (r.status === 'checked_in')).slice(0, 3).map(res => (
                         <button
                           key={res.id}
                           onClick={() => setSelectedDiagResId(res.id || '')}
@@ -3476,7 +3545,7 @@ export function Finance() {
                               : "bg-zinc-950 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
                           )}
                         >
-                          {res.guestName} ({formatCurrency(res.totalAmount, currency, exchangeRate)})
+                          {res.guestName} ({formatCurrency(getReservationDisplaySummary(res).totalCharges, currency, exchangeRate)})
                         </button>
                       ))}
                       {reservations.length === 0 && <span className="text-xs text-zinc-500 italic">No reservation records loaded</span>}
@@ -3496,35 +3565,49 @@ export function Finance() {
                     );
                   }
 
-                  const billingState = calculateBilling(resInstance, hotel, diagLedgerEntries);
+                  const validDiagEntries = reconcileLedgerEntries(diagLedgerEntries, reservations, resLoaded);
+                  const activeHotel = hotelWithCatalog || hotel;
+                  const diagDisplay = activeHotel
+                    ? computeReservationTaxAwareDisplay(resInstance, activeHotel, validDiagEntries, {
+                        taxVisibilityField: 'showOnFolio',
+                      })
+                    : null;
+                  const billingState = calculateBilling(resInstance, activeHotel, validDiagEntries);
                   const expectedNightsCount = billingState.nightsCount;
                   const originalNightsCount = billingState.originalNights;
                   const nightlyRateCalculated = billingState.nightlyRate;
                   const totalNightsExpected = expectedNightsCount;
-                  const grossStayAmount = calculateBookedRoomTotal(resInstance, originalNightsCount, hotel, diagLedgerEntries) + (billingState.overstayCharge || 0);
+                  const grossStayAmount = calculateBookedRoomTotal(resInstance, originalNightsCount, activeHotel, validDiagEntries) + (billingState.overstayCharge || 0);
                   
                   // 2. QUERY DETAILED ACCRUED ANCILLARY FEES
-                  const serviceDebits = diagLedgerEntries.filter(e => e.type === 'debit' && e.category !== 'room' && e.category !== 'tax');
+                  const serviceDebits = validDiagEntries.filter(e => e.type === 'debit' && e.category !== 'room' && e.category !== 'tax' && e.category !== 'refund');
                   const ancillarySubtotal = serviceDebits.reduce((acc, e) => acc + (e.amount || 0), 0);
 
-                  // 3. TAX ANALYSIS
-                  const taxDetailsList = resInstance.taxDetails || [];
-                  const inclusiveTaxesSum = taxDetailsList.filter(t => t.isInclusive).reduce((acc, t) => acc + t.amount, 0);
-                  const exclusiveTaxesSum = taxDetailsList.filter(t => !t.isInclusive).reduce((acc, t) => acc + t.amount, 0);
-                  const ledgerAdjustedTaxes = diagLedgerEntries.filter(e => e.type === 'debit' && e.category === 'tax').reduce((acc, e) => acc + e.amount, 0);
-                  const totalTaxesApplied = inclusiveTaxesSum + exclusiveTaxesSum + ledgerAdjustedTaxes;
+                  // 3. TAX ANALYSIS (read-only from authoritative receipt/folio resolver)
+                  const taxDetailsList = diagDisplay
+                    ? diagDisplay.taxBreakdown
+                    : (resInstance.taxDetails || []).map(t => ({
+                        name: t.name,
+                        rate: t.percentage,
+                        amount: t.amount,
+                        isInclusive: Boolean(t.isInclusive),
+                      }));
+                  const totalTaxesApplied = diagDisplay
+                    ? diagDisplay.taxTotal
+                    : taxDetailsList.reduce((acc, t) => acc + (t.amount || 0), 0) +
+                      validDiagEntries.filter(e => e.type === 'debit' && e.category === 'tax').reduce((acc, e) => acc + e.amount, 0);
 
                   // 4. DISCOUNTS AND ADJUSTED CREDITS
-                  const discountCredits = diagLedgerEntries.filter(e => e.type === 'credit' && e.category === 'discount');
-                  const totalAdjustmentsDiscount = discountCredits.reduce((acc, e) => acc + e.amount, 0);
+                  const discountCredits = validDiagEntries.filter(e => e.type === 'credit' && e.category === 'discount');
+                  const totalAdjustmentsDiscount = diagDisplay ? diagDisplay.totalDiscounts : discountCredits.reduce((acc, e) => acc + e.amount, 0);
 
                   // 5. SETTLEMENT ANALYSIS
-                  const paymentCredits = diagLedgerEntries.filter(e => e.type === 'credit' && e.category !== 'discount');
-                  const totalPaymentsAccrued = billingState.totalPayments;
+                  const paymentCredits = validDiagEntries.filter(e => e.type === 'credit' && e.category !== 'discount');
+                  const totalPaymentsAccrued = diagDisplay ? diagDisplay.netPaid : billingState.totalPayments;
 
                   // Real Ledger totals
-                  const ledgerDebitsSum = diagLedgerEntries.filter(e => e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
-                  const postedRoomChargesSum = diagLedgerEntries
+                  const ledgerDebitsSum = validDiagEntries.filter(e => e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
+                  const postedRoomChargesSum = validDiagEntries
                     .filter(e => {
                       const cat = e.category?.toLowerCase();
                       if (cat === 'room') return true;
@@ -3536,10 +3619,10 @@ export function Finance() {
                     })
                     .reduce((acc, e) => acc + (e.amount || 0), 0);
 
-                  const unpostedStayAccrual = billingState.projectedRoomCharge;
+                  const unpostedStayAccrual = diagDisplay ? diagDisplay.summary.unpostedRoomBase : billingState.projectedRoomCharge;
                   
-                  const calculatedNetBill = billingState.totalCharges;
-                  const outstandingDisparityBalance = billingState.outstandingBalance;
+                  const calculatedNetBill = diagDisplay ? diagDisplay.netStayCharges : billingState.totalCharges;
+                  const outstandingDisparityBalance = diagDisplay ? diagDisplay.balance : billingState.outstandingBalance;
 
                   // TRACING COMMENTARIES
                   const diagnosticsComments: string[] = [];
@@ -3629,7 +3712,7 @@ export function Finance() {
                             {taxDetailsList.map((tax, index) => (
                               <div key={index} className="space-y-1">
                                 <div className="flex justify-between">
-                                  <span className="text-zinc-300">{tax.name} ({tax.percentage}%)</span>
+                                  <span className="text-zinc-300">{tax.name} ({tax.rate}%)</span>
                                   <span className="text-zinc-100 font-semibold font-mono">{formatCurrency(tax.amount, currency, exchangeRate)}</span>
                                 </div>
                                 <span className="text-[9px] text-zinc-500 block pl-1">
@@ -3638,9 +3721,9 @@ export function Finance() {
                               </div>
                             ))}
 
-                            {diagLedgerEntries.filter(e => e.category === 'tax').map((e, index) => (
+                            {validDiagEntries.filter(e => e.category === 'tax').map((e, index) => (
                               <div key={index} className="flex justify-between border-t border-dashed border-zinc-800 pt-1 font-mono text-[11px] text-zinc-400">
-                                <span>Adjusted Tax ({e.description})</span>
+                                <span>Posted Tax Entry ({e.description})</span>
                                 <span>{formatCurrency(e.amount, currency, exchangeRate)}</span>
                               </div>
                             ))}

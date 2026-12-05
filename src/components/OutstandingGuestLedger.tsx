@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { collection, getDocs, query, where, doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
-import { OutstandingDebt, OutstandingDebtAuditEntry, CorporateAccount, Guest, Reservation, LedgerEntry } from '../types';
+import { OutstandingDebt, OutstandingDebtAuditEntry, CorporateAccount, Guest, Reservation, LedgerEntry, Room, RoomType, CorporateRate } from '../types';
 import { formatCurrency, escapeCsvCell, downloadCsvContent } from '../utils';
 import { 
   getOutstandingDebts, 
@@ -46,6 +46,7 @@ import {
   isCityLedgerAccountActive,
 } from '../services/cityLedgerCore';
 import { getReservationLiveBalance } from '../utils/billingEngine';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { hasPermission } from '../utils/permissions';
 import { toast } from 'sonner';
 import { format, parseISO } from 'date-fns';
@@ -75,6 +76,9 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
   const [guests, setGuests] = useState<Guest[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [catalogRoomTypes, setCatalogRoomTypes] = useState<RoomType[]>([]);
+  const [catalogCorporateRates, setCatalogCorporateRates] = useState<CorporateRate[]>([]);
   const [resLoaded, setResLoaded] = useState(false);
   const [ledgerLoaded, setLedgerLoaded] = useState(false);
   const syncedStaleDebtIdsRef = useRef<Set<string>>(new Set());
@@ -241,18 +245,52 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
       }
     );
 
+    const unsubRooms = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'rooms'),
+      (snap) => setRooms(snap.docs.map(d => ({ id: d.id, ...d.data() } as Room))),
+      (err) => console.warn("Real-time rooms notice in DebtLedger:", err)
+    );
+
+    const unsubRoomTypes = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'room_types'),
+      (snap) => setCatalogRoomTypes(snap.docs.map(d => ({ id: d.id, ...d.data() } as RoomType))),
+      (err) => console.warn("Real-time room_types notice in DebtLedger:", err)
+    );
+
+    const unsubCorpRates = onSnapshot(
+      collection(db, 'hotels', hotel.id, 'corporate_rates'),
+      (snap) => setCatalogCorporateRates(snap.docs.map(d => ({ id: d.id, ...d.data() } as CorporateRate))),
+      (err) => console.warn("Real-time corporate_rates notice in DebtLedger:", err)
+    );
+
     return () => {
       unsubDebts();
       unsubCorp();
       unsubGuests();
       unsubRes();
       unsubLedger();
+      unsubRooms();
+      unsubRoomTypes();
+      unsubCorpRates();
     };
   }, [hotel?.id]);
 
   const validLedgerEntries = useMemo(() => {
     return reconcileLedgerEntries(ledgerEntries, reservations, resLoaded);
   }, [ledgerEntries, reservations, resLoaded]);
+
+  const hotelWithCatalog = useMemo(
+    () =>
+      hotel
+        ? ({
+            ...hotel,
+            rooms: rooms.length > 0 ? rooms : (hotel as any).rooms,
+            roomTypes: catalogRoomTypes.length > 0 ? catalogRoomTypes : (hotel as any).roomTypes,
+            corporateRates: catalogCorporateRates.length > 0 ? catalogCorporateRates : (hotel as any).corporateRates,
+          } as any)
+        : null,
+    [hotel, rooms, catalogRoomTypes, catalogCorporateRates]
+  );
 
   // Synchronize outstanding debt records with live reservation status & folio ledger balance
   const reconciledDebts = useMemo(() => {
@@ -274,7 +312,12 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
 
       if (res) {
         const isNoShowOrCancelled = res.status === 'cancelled' || res.status === 'no_show';
-        const liveBalance = getReservationLiveBalance(res, hotel, validLedgerEntries);
+        const resLedger = validLedgerEntries.filter(e => e.reservationId === res.id);
+        const liveBalance = hotelWithCatalog
+          ? computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+              taxVisibilityField: 'showOnFolio',
+            }).balance
+          : getReservationLiveBalance(res, hotel, resLedger);
 
         if (isNoShowOrCancelled) {
           if (liveBalance <= 0.01) {
@@ -312,7 +355,7 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
 
       return debt;
     });
-  }, [debts, reservations, resLoaded, ledgerLoaded, hotel, validLedgerEntries]);
+  }, [debts, reservations, resLoaded, ledgerLoaded, hotel, hotelWithCatalog, validLedgerEntries]);
 
   // Background one-shot heal for stale Firestore debt docs whose reservation has already settled/closed
   useEffect(() => {

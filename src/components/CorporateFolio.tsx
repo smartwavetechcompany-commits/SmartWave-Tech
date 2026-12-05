@@ -45,6 +45,7 @@ import { toast } from 'sonner';
 import { transferCorporateBalance, reconcileCorporateAccountBalance, settleLedger, postToLedger } from '../services/ledgerService';
 import { notifyPlatformEvent } from '../services/transactionalEmailClient';
 import { getReservationLiveBalance } from '../utils/billingEngine';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { calculateCorporateUnpostedStayCharge } from '../utils/financialUtils';
 import { Pagination } from './Pagination';
 
@@ -708,7 +709,11 @@ export function CorporateFolio({ account, onClose, initialTab = 'overview' }: Co
                   <tbody className="divide-y divide-zinc-800">
                     {individualReservations.slice((resPage - 1) * resPageSize, resPage * resPageSize).map((res) => {
                       const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
-                      const liveBalance = getReservationLiveBalance(res, hotel || null, resLedger);
+                      const liveBalance = hotel
+                        ? computeReservationTaxAwareDisplay(res, hotel, resLedger, {
+                            taxVisibilityField: 'showOnFolio',
+                          }).balance
+                        : getReservationLiveBalance(res, null, resLedger);
                       return (
                         <tr key={res.id} className="hover:bg-zinc-900/50 transition-colors">
                           <td className="px-6 py-4">
