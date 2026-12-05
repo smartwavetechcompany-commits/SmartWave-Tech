@@ -84,6 +84,7 @@ import { format, addDays, differenceInDays, parseISO, isBefore, isAfter, startOf
 import { toast } from 'sonner';
 import { useSearchParams } from 'react-router-dom';
 import { calculateBilling, getReservationLiveBalance, parseLocalDateTime, BillingService } from '../utils/billingEngine';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { calculateStayDuration, formatStayDuration, StayDurationDisplay, getGracePeriodInfo, safeFormatDate, parseTimestampToDate } from '../utils/dateUtils';
 import { calculateGuestAccount, calculateReservationAccount, cleanLedgerDescription } from '../utils/financialUtils';
 import {
@@ -3950,6 +3951,9 @@ export function FrontDesk() {
   const getCheckoutPreviewData = (res: Reservation) => {
     const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
     const billing = calculateBilling(res, hotelWithCatalog, resLedger);
+    const taxDisplay = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+      taxVisibilityField: 'showOnFolio',
+    });
     const { checkOutDateTime, originalNights } = BillingService.calculateStayWindow(res, hotelWithCatalog);
     const nightlyRate = res.nightlyRate || (originalNights > 0 ? (res.totalAmount / originalNights) : 0) || 0;
     
@@ -3965,6 +3969,7 @@ export function FrontDesk() {
     
     return {
       billing,
+      taxDisplay,
       checkOutDateTime,
       originalNights,
       nightlyRate,
@@ -4764,7 +4769,7 @@ export function FrontDesk() {
                     
                     const totalInclusivePercentage = inclusiveTaxes.reduce((acc, t) => acc + t.percentage, 0);
                     const baseAmount = displayPrice;
-                    const totalInclusiveTax = inclusiveTaxes.reduce((acc, t) => acc + (baseAmount * (t.percentage / 100)), 0);
+                    const totalInclusiveTax = inclusiveTaxes.reduce((acc, t) => acc + (baseAmount - (baseAmount / (1 + (t.percentage / 100)))), 0);
                     const totalExclusiveTax = exclusiveTaxes.reduce((acc, t) => acc + (baseAmount * (t.percentage / 100)), 0);
 
                     return (
@@ -4804,7 +4809,7 @@ export function FrontDesk() {
                         {inclusiveTaxes.map(tax => (
                           <div key={tax.id} className="flex justify-between text-[10px] font-bold">
                             <span className="text-blue-400/80 uppercase">{tax.name} ({tax.percentage}%) [Incl.]</span>
-                            <span className="text-blue-500">{formatCurrency(baseAmount * (tax.percentage / 100), currency, exchangeRate)}</span>
+                            <span className="text-blue-500">{formatCurrency(baseAmount - (baseAmount / (1 + (tax.percentage / 100))), currency, exchangeRate)}</span>
                           </div>
                         ))}
                         {exclusiveTaxes.map(tax => (
@@ -5287,10 +5292,13 @@ export function FrontDesk() {
                   const checkOutDateTime = parseLocalDateTime(newBooking.checkOut, newBooking.checkOutTime || '12:00');
                   const hours = (checkOutDateTime.getTime() - checkInDateTime.getTime()) / (1000 * 60 * 60);
                   const nightsCount = Math.max(1, Math.ceil(hours / 24));
-
-                  const primaryBaseAmount = newBooking.roomId ? (rooms.find(r => r.id === newBooking.roomId)?.price || 0) * nightsCount : 0;
-                  const additionalBaseAmount = (newBooking.additionalStays || []).reduce((acc, s) => acc + (s.totalAmount || 0), 0);
-                  const subtotalBase = primaryBaseAmount + additionalBaseAmount;
+                  const totalExclTaxAmount = Object.values(allTaxDetails)
+                    .filter(d => !d.isInclusive)
+                    .reduce((acc, d) => acc + (d.amount || 0), 0);
+                  const fallbackPrimaryBase = newBooking.roomId ? (rooms.find(r => r.id === newBooking.roomId)?.price || 0) * nightsCount : 0;
+                  const subtotalBase = newBooking.totalAmount > 0
+                    ? Math.max(0, Number((newBooking.totalAmount - totalExclTaxAmount).toFixed(2)))
+                    : fallbackPrimaryBase;
 
                   return (
                     <>
@@ -6027,7 +6035,10 @@ export function FrontDesk() {
                 paginatedReservations.map(res => {
                   const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
                   const billing = calculateBilling(res, hotelWithCatalog, resLedger);
-                  const bal = getReservationLiveBalance(res, hotelWithCatalog, resLedger);
+                  const taxDisplay = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+                    taxVisibilityField: 'showOnFolio',
+                  });
+                  const bal = taxDisplay.balance;
                   return (
                     <tr key={res.id} className={cn(
                   "hover:bg-zinc-800/50 transition-colors",
@@ -6297,13 +6308,7 @@ export function FrontDesk() {
                   <td className="px-6 py-4 text-sm">
                     <div className="flex flex-col">
                       <span className="font-bold text-zinc-50">
-                        {formatCurrency(
-                          (billing.totalRateAdjustments || 0) > 0
-                            ? Math.max(0, billing.totalCharges - (billing.totalRateAdjustments || 0))
-                            : billing.totalCharges,
-                          currency,
-                          exchangeRate
-                        )}
+                        {formatCurrency(taxDisplay.grossChargesBeforeAdjustments, currency, exchangeRate)}
                       </span>
                       <div className="text-[9px] text-zinc-500 font-bold uppercase tracking-tighter mt-1 space-y-0.5 leading-tight">
                         <div className="flex items-center gap-1.5 flex-wrap">
@@ -6311,6 +6316,22 @@ export function FrontDesk() {
                           <span className="text-zinc-600">•</span>
                           <span>Base ({billing.originalNights} {billing.originalNights === 1 ? 'night' : 'nights'}): {formatCurrency(calculateBookedRoomTotal(res, billing.originalNights, hotelWithCatalog, resLedger), currency, exchangeRate)}</span>
                         </div>
+                        {taxDisplay.taxTotal > 0.01 && (
+                          <div className={cn(
+                            "flex items-center gap-1.5 flex-wrap font-semibold",
+                            taxDisplay.exclusiveTaxTotal > 0.01 ? "text-emerald-400/90" : "text-blue-400/80"
+                          )}>
+                            {taxDisplay.exclusiveTaxTotal > 0.01 && (
+                              <span>+ Excl. Tax: {formatCurrency(taxDisplay.exclusiveTaxTotal, currency, exchangeRate)}</span>
+                            )}
+                            {taxDisplay.inclusiveTaxTotal > 0.01 && (
+                              <span>
+                                {taxDisplay.exclusiveTaxTotal > 0.01 ? '• ' : ''}
+                                Incl. Tax: {formatCurrency(taxDisplay.inclusiveTaxTotal, currency, exchangeRate)}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         {billing.extraNights > 0 && (
                           <div className="text-red-400 font-semibold flex items-center gap-1 flex-wrap">
                             <span>Overstay (+{billing.extraNights} {billing.extraNights === 1 ? 'night' : 'nights'}):</span>
@@ -6321,9 +6342,9 @@ export function FrontDesk() {
                     </div>
                     <div className="flex flex-col gap-1.5 mt-2.5">
                       {(() => {
-                        const totalPaid = billing.totalPayments;
-                        const totalDiscount = billing.totalDiscounts || 0;
-                        const totalRateAdj = billing.totalRateAdjustments || 0;
+                        const totalPaid = taxDisplay.totalPayments;
+                        const totalDiscount = taxDisplay.totalDiscounts || 0;
+                        const totalRateAdj = taxDisplay.totalRateAdjustments || 0;
                         const isSettled = Math.abs(bal) <= 0.01;
                         const isCredit = bal < -0.01;
                         const isPartial = bal > 0.01 && totalPaid > 0;
@@ -6367,8 +6388,8 @@ export function FrontDesk() {
                                   {totalRateAdj < 0 ? 'Rate Adj:' : 'Rate Adj (Upgrade):'}{' '}
                                   {totalRateAdj > 0 ? '+' : ''}
                                   {formatCurrency(totalRateAdj, currency, exchangeRate)}
-                                  {billing.netCharges !== undefined && (
-                                    <span className="text-zinc-400"> • Net: {formatCurrency(billing.netCharges, currency, exchangeRate)}</span>
+                                  {taxDisplay.netStayCharges !== undefined && (
+                                    <span className="text-zinc-400"> • Net: {formatCurrency(taxDisplay.netStayCharges, currency, exchangeRate)}</span>
                                   )}
                                 </span>
                               </div>
@@ -7470,7 +7491,7 @@ export function FrontDesk() {
 
       {checkoutPreviewRes && (() => {
         const preview = getCheckoutPreviewData(checkoutPreviewRes);
-        const bal = getReservationLiveBalance(checkoutPreviewRes, hotelWithCatalog, ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id));
+        const bal = preview.taxDisplay.balance;
         
         return (
           <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-[60]">
@@ -7593,11 +7614,27 @@ export function FrontDesk() {
                 <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-3">
                   <div className="flex items-center justify-between text-xs text-zinc-400">
                     <span>Subtotal charges:</span>
-                    <span>{formatCurrency(preview.billing.totalCharges, currency, exchangeRate)}</span>
+                    <span>{formatCurrency(preview.taxDisplay.subtotal, currency, exchangeRate)}</span>
+                  </div>
+                  {preview.taxDisplay.taxBreakdown.filter(t => t.showOnFolio !== false).map((tax, idx) => (
+                    <div key={`${tax.id || tax.name}-${idx}`} className="flex items-center justify-between text-xs text-zinc-400">
+                      <span>{tax.name} ({tax.percentage}%) {tax.isInclusive ? '[Incl.]' : '[Excl.]'}:</span>
+                      <span>{tax.isInclusive ? '' : '+'}{formatCurrency(tax.amount, currency, exchangeRate)}</span>
+                    </div>
+                  ))}
+                  {preview.taxDisplay.totalRateAdjustments !== 0 && (
+                    <div className="flex items-center justify-between text-xs text-sky-400">
+                      <span>Rate Adjustments:</span>
+                      <span>{preview.taxDisplay.totalRateAdjustments > 0 ? '+' : ''}{formatCurrency(preview.taxDisplay.totalRateAdjustments, currency, exchangeRate)}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between text-xs font-semibold text-zinc-200 pt-1 border-t border-zinc-800/60">
+                    <span>Total Stay Charges:</span>
+                    <span>{formatCurrency(preview.taxDisplay.netStayCharges, currency, exchangeRate)}</span>
                   </div>
                   <div className="flex items-center justify-between text-xs text-zinc-400">
-                    <span>Total payments received:</span>
-                    <span className="text-emerald-400">{formatCurrency(preview.billing.totalPayments, currency, exchangeRate)}</span>
+                    <span>Total payments / credits received:</span>
+                    <span className="text-emerald-400">{formatCurrency(preview.taxDisplay.netPaid, currency, exchangeRate)}</span>
                   </div>
                   <div className="border-t border-zinc-800 pt-2.5 flex items-center justify-between">
                     <span className="text-sm font-extrabold text-zinc-100">Outstanding Balance:</span>

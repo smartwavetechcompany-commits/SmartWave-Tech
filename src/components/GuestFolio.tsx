@@ -25,6 +25,7 @@ import { canEditInvoice, canVoidTransaction, canApplyDiscount, canProcessRefund,
 import { showPolicyBlockedToast } from '../utils/policyToast';
 import { useSettings } from '../hooks/useSettings';
 import { ReceiptGenerator, processLedgerTaxes } from './ReceiptGenerator';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 import { DiscountApplication } from './DiscountApplication';
 import { ConfirmModal } from './ConfirmModal';
@@ -1326,6 +1327,44 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     currentRoomNumber: currentReservation.roomNumber,
     reservationStatus: currentReservation.status,
   });
+  const taxDisplay = computeReservationTaxAwareDisplay(currentReservation, hotelWithCatalog, displayedEntries, {
+    folioType: currentReservation.corporateId ? activeFolio : 'all',
+    taxVisibilityField: 'showOnFolio',
+  });
+  const displayVisibleTaxes = taxDisplay.taxBreakdown.filter((t) => t.showOnFolio !== false);
+  const displayTotalTaxes = Number(
+    (displayVisibleTaxes.reduce((acc, t) => acc + t.amount, 0) + taxDisplay.otherTaxAmount).toFixed(2)
+  );
+  const displayTier1TotalGross = Math.max(
+    0,
+    Number((taxDisplay.subtotal - taxDisplay.inclusiveTaxTotal).toFixed(2))
+  );
+  const displayTier1InclusiveRatio =
+    taxDisplay.inclusiveTaxTotal > 0.01 && taxDisplay.subtotal > 0.01
+      ? displayTier1TotalGross / taxDisplay.subtotal
+      : 1;
+  const displayTier1OverstayGross =
+    folioBreakdown.stayDuration.overstayNights > 0
+      ? Number(
+          (
+            (folioBreakdown.tier1.overstayGross ??
+              folioBreakdown.nightlyRate * folioBreakdown.stayDuration.overstayNights) *
+            displayTier1InclusiveRatio
+          ).toFixed(2)
+        )
+      : 0;
+  const displayTier1BaseRoomGross = Math.max(
+    0,
+    Number(
+      (
+        displayTier1TotalGross -
+        displayTier1OverstayGross -
+        folioBreakdown.tier1.ancillaryTotal * displayTier1InclusiveRatio
+      ).toFixed(2)
+    )
+  );
+  const displayBalance = taxDisplay.balance;
+
   const expectedNightsCount = folioBreakdown.stayDuration.totalNights;
   const originalNightsCount = folioBreakdown.stayDuration.bookedNights;
   const nightlyRateCalculated = folioBreakdown.nightlyRate;
@@ -2305,13 +2344,13 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                       <span className="text-[10px] font-bold text-zinc-500 uppercase">Financial:</span>
                       <span className={cn(
                         "text-[10px] font-bold uppercase px-2 py-0.5 rounded",
-                        balance <= 0.01 ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" :
+                        displayBalance <= 0.01 ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" :
                         (currentReservation.operationalStatus || currentReservation.status) === 'checked_out' ? "bg-red-500/10 text-red-400 border border-red-500/30 font-black" :
                         "bg-amber-500/10 text-amber-400 border border-amber-500/20"
                       )}>
-                        {balance <= 0.01 ? 'SETTLED' :
+                        {displayBalance <= 0.01 ? 'SETTLED' :
                          (currentReservation.operationalStatus || currentReservation.status) === 'checked_out' ? 'DEBTOR' :
-                         resAccount.totalPayments > 0 ? 'PARTIALLY_PAID' : 'OUTSTANDING'}
+                         taxDisplay.totalPayments > 0 ? 'PARTIALLY_PAID' : 'OUTSTANDING'}
                       </span>
                     </div>
                   </div>
@@ -2541,7 +2580,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                         : `Base Room Stay Gross (${folioBreakdown.stayDuration.bookedNights} night${folioBreakdown.stayDuration.bookedNights > 1 ? 's' : ''})`}
                     </span>
                     <span className="text-zinc-300 font-medium font-mono">
-                      {formatCurrency(folioBreakdown.tier1.baseRoomGross, currency, exchangeRate)}
+                      {formatCurrency(displayTier1BaseRoomGross, currency, exchangeRate)}
                     </span>
                   </div>
 
@@ -2551,7 +2590,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                         <Clock size={11} /> Overstay Room Charge ({folioBreakdown.stayDuration.overstayNights} night{folioBreakdown.stayDuration.overstayNights > 1 ? 's' : ''})
                       </span>
                       <span className="font-mono font-bold">
-                        {formatCurrency(folioBreakdown.tier1.overstayGross ?? (folioBreakdown.nightlyRate * folioBreakdown.stayDuration.overstayNights), currency, exchangeRate)}
+                        {formatCurrency(displayTier1OverstayGross, currency, exchangeRate)}
                       </span>
                     </div>
                   )}
@@ -2565,7 +2604,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                       {folioBreakdown.tier1.ancillaryCharges.map((e, idx) => (
                         <div key={idx} className="flex justify-between text-[11px] text-zinc-400 pl-2">
                           <span className="truncate max-w-[200px]">{e.description}</span>
-                          <span className="font-mono">{formatCurrency(e.amount, currency, exchangeRate)}</span>
+                          <span className="font-mono">{formatCurrency(e.amount * displayTier1InclusiveRatio, currency, exchangeRate)}</span>
                         </div>
                       ))}
                     </div>
@@ -2579,7 +2618,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                   <div className="flex justify-between text-xs pt-2 mt-2 border-t border-zinc-800 font-bold">
                     <span className="text-zinc-400">Total Gross Rate</span>
                     <span className="text-zinc-100 font-mono">
-                      {formatCurrency(folioBreakdown.tier1.totalGrossRate, currency, exchangeRate)}
+                      {formatCurrency(displayTier1TotalGross, currency, exchangeRate)}
                     </span>
                   </div>
                 </div>
@@ -2591,10 +2630,10 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                     <span className="text-[8px] font-bold text-zinc-500 bg-zinc-900 px-1.5 py-0.5 rounded tracking-widest uppercase">Breakdown</span>
                   </div>
 
-                  {/* Render active taxes calculated once */}
-                  {folioBreakdown.tier2.taxes.length > 0 ? (
+                  {/* Render active taxes calculated via authoritative receipt function */}
+                  {displayVisibleTaxes.length > 0 || taxDisplay.otherTaxAmount > 0.01 ? (
                     <div className="space-y-1.5">
-                      {folioBreakdown.tier2.taxes.map((tax, idx) => (
+                      {displayVisibleTaxes.map((tax, idx) => (
                         <div key={idx} className="flex justify-between text-xs">
                           <span className="text-zinc-500 flex items-center gap-1">
                             {tax.name} ({tax.percentage}%)
@@ -2605,9 +2644,20 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                           <span className="text-zinc-300 font-mono">{formatCurrency(tax.amount, currency, exchangeRate)}</span>
                         </div>
                       ))}
+                      {taxDisplay.otherTaxAmount > 0.01 && (
+                        <div className="flex justify-between text-xs">
+                          <span className="text-zinc-500 flex items-center gap-1">
+                            Other Posted Taxes
+                            <span className="text-[8px] text-zinc-650 bg-zinc-950 border border-zinc-850 px-1 rounded-sm">
+                              Excl.
+                            </span>
+                          </span>
+                          <span className="text-zinc-300 font-mono">{formatCurrency(taxDisplay.otherTaxAmount, currency, exchangeRate)}</span>
+                        </div>
+                      )}
                       <div className="pt-2 border-t border-zinc-900 flex justify-between text-xs font-bold">
                         <span className="text-zinc-400">Total Taxes</span>
-                        <span className="text-zinc-200 font-mono">{formatCurrency(folioBreakdown.tier2.totalTaxAmount, currency, exchangeRate)}</span>
+                        <span className="text-zinc-200 font-mono">{formatCurrency(displayTotalTaxes, currency, exchangeRate)}</span>
                       </div>
                     </div>
                   ) : (
@@ -2625,40 +2675,40 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                   <div className="space-y-1.5 text-xs">
                     <div className="flex justify-between">
                       <span className="text-zinc-450">
-                        {folioSummary.rateAdjustments !== 0 ? 'Gross Charges (Before Adjustments)' : 'Total Net Invoice (Gross + Excl. Taxes)'}
+                        {taxDisplay.totalRateAdjustments !== 0 ? 'Gross Charges (Before Adjustments)' : 'Total Net Invoice (Gross + Excl. Taxes)'}
                       </span>
                       <span className="text-zinc-200 font-bold font-mono">
                         {formatCurrency(
-                          folioSummary.rateAdjustments !== 0
-                            ? Math.max(0, totalDebits - Math.max(0, folioSummary.rateAdjustments))
-                            : totalDebits,
+                          taxDisplay.totalRateAdjustments !== 0
+                            ? taxDisplay.grossChargesBeforeAdjustments
+                            : taxDisplay.netStayCharges,
                           currency,
                           exchangeRate
                         )}
                       </span>
                     </div>
 
-                    {folioSummary.rateAdjustments !== 0 && (
+                    {taxDisplay.totalRateAdjustments !== 0 && (
                       <>
                         <div className={cn(
                           "flex justify-between",
-                          folioSummary.rateAdjustments < 0 ? "text-sky-400" : "text-amber-400"
+                          taxDisplay.totalRateAdjustments < 0 ? "text-sky-400" : "text-amber-400"
                         )}>
                           <span>
-                            {folioSummary.rateAdjustments < 0
+                            {taxDisplay.totalRateAdjustments < 0
                               ? 'Rate Adjustment (Room Transfer)'
                               : 'Rate Adjustment (Upgrade)'}
                           </span>
                           <span className="font-bold font-mono">
-                            {folioSummary.rateAdjustments > 0 ? '+' : ''}
-                            {formatCurrency(folioSummary.rateAdjustments, currency, exchangeRate)}
+                            {taxDisplay.totalRateAdjustments > 0 ? '+' : ''}
+                            {formatCurrency(taxDisplay.totalRateAdjustments, currency, exchangeRate)}
                           </span>
                         </div>
                         <div className="flex justify-between pt-1 border-t border-zinc-800/50">
                           <span className="text-zinc-300 font-semibold">Net Stay Charges</span>
                           <span className="text-zinc-100 font-bold font-mono">
                             {formatCurrency(
-                              Math.max(0, totalDebits - Math.max(0, -folioSummary.rateAdjustments) - folioSummary.discounts),
+                              Math.max(0, taxDisplay.netStayCharges - taxDisplay.totalDiscounts),
                               currency,
                               exchangeRate
                             )}
@@ -2670,56 +2720,46 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                     <div className="flex justify-between text-emerald-500">
                       <span>Less: Payments Received</span>
                       <span className="font-bold font-mono">
-                        -{formatCurrency(
-                          folioSummary.hasEntries ? folioSummary.paymentsReceived : resAccount.totalPayments,
-                          currency,
-                          exchangeRate
-                        )}
+                        -{formatCurrency(taxDisplay.totalPayments, currency, exchangeRate)}
                       </span>
                     </div>
 
-                    {(folioSummary.hasEntries ? folioSummary.discounts : resAccount.totalDiscounts) > 0 && (
+                    {taxDisplay.totalDiscounts > 0 && (
                       <div className="flex justify-between text-emerald-400/80 text-[11px] pl-2">
                         <span className="flex items-center gap-1">
                           <Tag size={10} /> Applied Discounts / Concessions
                         </span>
                         <span className="font-mono">
-                          -{formatCurrency(
-                            folioSummary.hasEntries ? folioSummary.discounts : resAccount.totalDiscounts,
-                            currency,
-                            exchangeRate
-                          )}
+                          -{formatCurrency(taxDisplay.totalDiscounts, currency, exchangeRate)}
                         </span>
                       </div>
                     )}
-                    {folioSummary.cityLedgerTransfers > 0 && (
+                    {taxDisplay.totalTransfers > 0 && (
                       <div className="flex justify-between text-indigo-400/90 text-[11px] pl-2">
                         <span>City Ledger / Account Transfers</span>
                         <span className="font-mono">
-                          -{formatCurrency(folioSummary.cityLedgerTransfers, currency, exchangeRate)}
+                          -{formatCurrency(taxDisplay.totalTransfers, currency, exchangeRate)}
                         </span>
                       </div>
                     )}
-                    {folioSummary.reversals > 0 && (
+                    {taxDisplay.totalReversals > 0 && (
                       <div className="flex justify-between text-zinc-400 text-[11px] pl-2">
                         <span>Charge Reversals</span>
                         <span className="font-mono">
-                          -{formatCurrency(folioSummary.reversals, currency, exchangeRate)}
+                          -{formatCurrency(taxDisplay.totalReversals, currency, exchangeRate)}
                         </span>
                       </div>
                     )}
-                    {folioBreakdown.tier3.totalRefunds > 0.01 && (() => {
-                      const hasLinkedCreditTransfer = processedDisplayedEntries.some(
-                        e => e.type === 'debit' && String(e.category).toLowerCase() === 'refund' && String(e.description || '').toLowerCase().includes('linked room')
-                      );
-                      const basePayments = folioSummary.hasEntries ? folioSummary.paymentsReceived : resAccount.totalPayments;
-                      const netPaymentsRetained = Math.max(0, basePayments - folioBreakdown.tier3.totalRefunds);
+                    {(taxDisplay.totalRefunds + taxDisplay.totalLinkedRoomAllocations) > 0.01 && (() => {
+                      const combinedRefunds = Number((taxDisplay.totalRefunds + taxDisplay.totalLinkedRoomAllocations).toFixed(2));
+                      const hasLinkedCreditTransfer = taxDisplay.totalLinkedRoomAllocations > 0.01;
+                      const netPaymentsRetained = Math.max(0, taxDisplay.totalPayments - combinedRefunds);
                       return (
                         <>
                           <div className="flex justify-between text-amber-400">
                             <span>{hasLinkedCreditTransfer ? 'Less: Credit Applied to Linked Room(s) / Refunds' : 'Less: Refunds Issued'}</span>
                             <span className="font-bold font-mono">
-                              +{formatCurrency(folioBreakdown.tier3.totalRefunds, currency, exchangeRate)}
+                              +{formatCurrency(combinedRefunds, currency, exchangeRate)}
                             </span>
                           </div>
                           <div className="flex justify-between text-emerald-400/90 text-[11px] pl-2 pt-1 border-t border-zinc-800/50">
@@ -2741,30 +2781,30 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                     <div className="flex flex-col items-end">
                       <span className={cn(
                         "text-3xl font-black transition-colors duration-300 font-mono tracking-tight",
-                        balance > 0.01 ? "text-red-500" : balance < -0.01 ? "text-blue-500" : "text-emerald-400"
+                        displayBalance > 0.01 ? "text-red-500" : displayBalance < -0.01 ? "text-blue-500" : "text-emerald-400"
                       )}>
-                        {formatCurrency(Math.abs(balance), currency, exchangeRate)}
+                        {formatCurrency(Math.abs(displayBalance), currency, exchangeRate)}
                       </span>
                       <span className={cn(
                         "text-[9px] font-bold uppercase tracking-wider mt-0.5",
-                        balance > 0.01 ? "text-red-500" : balance < -0.01 ? "text-blue-500" : "text-emerald-400"
+                        displayBalance > 0.01 ? "text-red-500" : displayBalance < -0.01 ? "text-blue-500" : "text-emerald-400"
                       )}>
-                        {balance > 0.01
+                        {displayBalance > 0.01
                           ? (activeFolio === 'company' ? "Amount Due to Property" : "Guest Debt / Owing")
-                          : balance < -0.01
+                          : displayBalance < -0.01
                             ? "Credit Balance (Overpaid)"
-                            : (isNoShowOrCancelled && totalDebits <= 0.01 ? "No Penalty Applied (₦0 Liability)" : "Account Fully Settled")}
+                            : (isNoShowOrCancelled && taxDisplay.netStayCharges <= 0.01 ? "No Penalty Applied (₦0 Liability)" : "Account Fully Settled")}
                       </span>
                     </div>
                   </div>
                 </div>
 
-                {balance > 0.01 ? (
+                {displayBalance > 0.01 ? (
                   <div className="space-y-3 pt-2">
                     <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl flex items-center justify-between">
                       <div className="flex items-center gap-2 text-red-400">
                         <AlertCircle size={16} />
-                        <span className="text-xs font-bold uppercase">⚠ Outstanding Balance: {formatCurrency(balance, currency, exchangeRate)}</span>
+                        <span className="text-xs font-bold uppercase">⚠ Outstanding Balance: {formatCurrency(displayBalance, currency, exchangeRate)}</span>
                       </div>
                       <span className="text-[9px] font-black uppercase text-red-500 bg-red-500/20 px-2 py-0.5 rounded">
                         {(currentReservation.operationalStatus || currentReservation.status) === 'checked_out' ? 'DEBTOR ACCOUNT' : 'UNPAID'}
@@ -4248,10 +4288,10 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                     <td colSpan={3} className="px-6 py-2 text-right text-[10px] font-bold text-zinc-500 uppercase">Net Balance (Including Projection)</td>
                     <td colSpan={3} className={cn(
                       "px-6 py-2 text-right text-sm font-black",
-                      balance > 0 ? "text-red-500" : "text-emerald-500"
+                      displayBalance > 0.01 ? "text-red-500" : "text-emerald-500"
                     )}>
-                      {formatCurrency(Math.abs(balance), currency, exchangeRate)}
-                      {balance > 0 ? " (Owing)" : balance < 0 ? " (Credit)" : " (Settled)"}
+                      {formatCurrency(Math.abs(displayBalance), currency, exchangeRate)}
+                      {displayBalance > 0.01 ? " (Owing)" : displayBalance < -0.01 ? " (Credit)" : " (Settled)"}
                     </td>
                     {hasPermission(profile, 'void_transaction', customRoles) && (
                       <td className="px-6 py-2"></td>

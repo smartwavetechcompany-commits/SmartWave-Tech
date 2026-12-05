@@ -9,6 +9,7 @@ import { calculateBilling, getReservationLiveBalance } from '../utils/billingEng
 import { calculateStayDuration, formatStayDuration, StayDurationDisplay, safeFormatDate, parseTimestampToDate } from '../utils/dateUtils';
 import { calculateGuestAccount, calculateReservationAccount } from '../utils/financialUtils';
 import { calculateGuestFinancialPosition } from '../services/financialService';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { notifyPlatformEvent } from '../services/transactionalEmailClient';
 import { 
   Users, 
@@ -306,6 +307,44 @@ export function GuestManagement() {
     [hotel, catalogRooms, catalogRoomTypes, catalogCorporateRates]
   );
 
+  const computeGuestTaxAwareBalance = useCallback(
+    (guest: Guest, guestResList: Reservation[], scopedLedger: LedgerEntry[]): number => {
+      if (!hotelWithCatalog || guestResList.length === 0) {
+        return calculateGuestFinancialPosition(guest, [], hotelWithCatalog, scopedLedger).outstandingBalance;
+      }
+      const resIds = new Set(guestResList.map((r) => r.id));
+      let totalBal = 0;
+      for (const r of guestResList) {
+        const rLedger = scopedLedger.filter((e) => e.reservationId === r.id);
+        const disp = computeReservationTaxAwareDisplay(r, hotelWithCatalog, rLedger, {
+          taxVisibilityField: 'showOnFolio',
+        });
+        totalBal += disp.balance;
+      }
+      const gEmail = guest.email?.toLowerCase().trim();
+      const gPhone = guest.phone?.trim();
+      const unlinkedGuestEntries = scopedLedger.filter((e) => {
+        if (e.reservationId || (e.reservationId && resIds.has(e.reservationId))) return false;
+        const isGuestMatch =
+          e.guestId === guest.id ||
+          (gEmail && (e as any).guestEmail?.toLowerCase().trim() === gEmail) ||
+          (gPhone && (e as any).guestPhone?.trim() === gPhone);
+        return isGuestMatch && !e.voided && String(e.status || '').toLowerCase() !== 'voided';
+      });
+      if (unlinkedGuestEntries.length > 0) {
+        totalBal += calculateGuestFinancialPosition(
+          guest,
+          [],
+          hotelWithCatalog,
+          unlinkedGuestEntries
+        ).outstandingBalance;
+      }
+      return Number(totalBal.toFixed(2));
+    },
+    [hotelWithCatalog]
+  );
+
+  // Precompute authoritative live balance for every guest directly matching Guest Folio/Receipt
   const guestLiveBalances = useMemo(() => {
     const balanceMap: Record<string, number> = {};
     if (!guests.length) return balanceMap;
@@ -316,23 +355,22 @@ export function GuestManagement() {
         (Boolean(guest.email) && Boolean(r.guestEmail) && r.guestEmail?.toLowerCase().trim() === guest.email?.toLowerCase().trim())
       );
 
-      if (guestResList.length > 0) {
-        const position = calculateGuestFinancialPosition(guest, guestResList, hotelWithCatalog, allLedgerEntries);
-        balanceMap[guest.id] = position.outstandingBalance;
-      } else {
-        balanceMap[guest.id] = calculateGuestFinancialPosition(guest, [], hotelWithCatalog, allLedgerEntries).outstandingBalance;
-      }
+      balanceMap[guest.id] = computeGuestTaxAwareBalance(guest, guestResList, allLedgerEntries);
     });
 
     return balanceMap;
-  }, [guests, allReservations, hotelWithCatalog, allLedgerEntries]);
+  }, [guests, allReservations, hotelWithCatalog, allLedgerEntries, computeGuestTaxAwareBalance]);
 
   const getGuestLiveBalance = useCallback((guest: Guest) => {
     if (guestLiveBalances[guest.id] !== undefined) {
       return guestLiveBalances[guest.id];
     }
-    return calculateGuestFinancialPosition(guest, allReservations, hotelWithCatalog, allLedgerEntries).outstandingBalance;
-  }, [guestLiveBalances, allReservations, hotelWithCatalog, allLedgerEntries]);
+    const guestResList = allReservations.filter(r =>
+      r.guestId === guest.id ||
+      (Boolean(guest.email) && Boolean(r.guestEmail) && r.guestEmail?.toLowerCase().trim() === guest.email?.toLowerCase().trim())
+    );
+    return computeGuestTaxAwareBalance(guest, guestResList, allLedgerEntries);
+  }, [guestLiveBalances, allReservations, allLedgerEntries, computeGuestTaxAwareBalance]);
 
   // Precompute stats map for each guest to avoid complex O(M * N) calculations during rendering and sorting
   const guestStatsMap = useMemo(() => {
@@ -396,7 +434,10 @@ export function GuestManagement() {
       // Revenue Generated = All posted charges (Room charges + Service charges + Taxes + Overstay)
       const totalRevenueVal = position.totalCharges;
       const totalDiscountsVal = position.totalDiscounts || 0;
-      const outstandingDebtVal = guestRes.length > 0 ? position.netAmountDue : Math.max(0, g.ledgerBalance || 0);
+      const taxAwareBal = guestLiveBalances[g.id] !== undefined
+        ? guestLiveBalances[g.id]
+        : computeGuestTaxAwareBalance(g, guestRes, allLedgerEntries);
+      const outstandingDebtVal = guestRes.length > 0 ? Math.max(0, taxAwareBal) : Math.max(0, g.ledgerBalance || 0);
 
       statsMap[g.id] = {
         visitsCount,
@@ -2916,7 +2957,20 @@ export function GuestManagement() {
                             </div>
                           </div>
                           <div className="text-right">
-                            <div className="text-xs font-bold text-zinc-50">{formatCurrency(res.totalAmount, currency, exchangeRate)}</div>
+                            <div className="text-xs font-bold text-zinc-50">
+                              {formatCurrency(
+                                hotelWithCatalog
+                                  ? computeReservationTaxAwareDisplay(
+                                      res,
+                                      hotelWithCatalog,
+                                      (guestLedger.length > 0 ? guestLedger : allLedgerEntries).filter(e => e.reservationId === res.id),
+                                      { taxVisibilityField: 'showOnFolio' }
+                                    ).netStayCharges
+                                  : res.totalAmount,
+                                currency,
+                                exchangeRate
+                              )}
+                            </div>
                             <div className={cn(
                               "text-[8px] font-black uppercase px-1.5 py-0.5 rounded-[4px] inline-block mt-1",
                               res.status === 'checked_out' ? "bg-emerald-500/10 text-emerald-500" : 

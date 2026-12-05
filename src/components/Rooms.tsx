@@ -48,6 +48,7 @@ import { canBlockRoom, canUnblockRoom, canCheckout, isCheckoutBlockedOnlyByPendi
 import { showPolicyBlockedToast } from '../utils/policyToast';
 import { ensureBaseRateSnapshot } from '../utils/rateSnapshot';
 import { calculateBilling, parseLocalDateTime, getReservationLiveBalance, BillingService } from '../utils/billingEngine';
+import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { calculateStayDuration, safeFormatDate, parseTimestampToDate } from '../utils/dateUtils';
 import { postToLedger, transferToCityLedger, processAutomatedBillingForReservation, reconcileAndRepairReservationFinancials, reconcileCorporateAccountBalance, applyPolicyPenaltyForReservation } from '../services/ledgerService';
 import { motion, AnimatePresence } from 'motion/react';
@@ -1136,6 +1137,9 @@ export function Rooms() {
   const getCheckoutPreviewData = (res: Reservation) => {
     const resLedger = ledgerEntries.filter(e => e.reservationId === res.id);
     const billing = calculateBilling(res, hotelWithCatalog, resLedger);
+    const taxDisplay = computeReservationTaxAwareDisplay(res, hotelWithCatalog, resLedger, {
+      taxVisibilityField: 'showOnFolio',
+    });
     const { checkOutDateTime, originalNights } = BillingService.calculateStayWindow(res, hotelWithCatalog);
     const nightlyRate = res.nightlyRate || (originalNights > 0 ? (res.totalAmount / originalNights) : 0) || 0;
     
@@ -1151,6 +1155,7 @@ export function Rooms() {
     
     return {
       billing,
+      taxDisplay,
       checkOutDateTime,
       originalNights,
       nightlyRate,
@@ -3058,7 +3063,14 @@ export function Rooms() {
                               <Wrench size={10} className="text-amber-500" />
                               <span className="text-[6px] font-black uppercase text-zinc-500">Blocked</span>
                             </div>
-                          ) : reservation ? (
+                          ) : reservation ? (() => {
+                            const tileTaxDisplay = computeReservationTaxAwareDisplay(
+                              reservation,
+                              hotelWithCatalog,
+                              ledgerEntries.filter(e => e.reservationId === reservation.id),
+                              { taxVisibilityField: 'showOnFolio' }
+                            );
+                            return (
                             <button 
                               onClick={() => {
                                 setSelectedReservation(reservation);
@@ -3068,7 +3080,7 @@ export function Rooms() {
                                 "absolute inset-1 rounded-md p-1 text-[8px] font-bold overflow-hidden shadow-lg border text-left transition-all hover:scale-[1.02] active:scale-95 z-10",
                                 reservation.status === 'checked_in' ? "bg-blue-500/20 border-blue-500/30 text-blue-400" : "bg-emerald-500/20 border-emerald-500/30 text-emerald-400"
                               )}
-                              title={`${reservation.guestName} (${safeFormatDate(reservation.checkIn, 'MMM dd')} - ${safeFormatDate(reservation.checkOut, 'MMM dd')})`}
+                              title={`${reservation.guestName} (${safeFormatDate(reservation.checkIn, 'MMM dd')} - ${safeFormatDate(reservation.checkOut, 'MMM dd')}) • Stay: ${formatCurrency(tileTaxDisplay.netStayCharges, currency, exchangeRate)} • Bal: ${formatCurrency(tileTaxDisplay.balance, currency, exchangeRate)}`}
                             >
                               <div className="truncate">{reservation.guestName}</div>
                               <div className="opacity-60 flex items-center justify-between">
@@ -3076,17 +3088,27 @@ export function Rooms() {
                                 {reservation.status === 'checked_in' && <div className="w-1 h-1 rounded-full bg-blue-400 animate-pulse" />}
                               </div>
                             </button>
-                          ) : checkoutToday ? (
+                            );
+                          })() : checkoutToday ? (() => {
+                            const checkoutTileTax = computeReservationTaxAwareDisplay(
+                              checkoutToday,
+                              hotelWithCatalog,
+                              ledgerEntries.filter(e => e.reservationId === checkoutToday.id),
+                              { taxVisibilityField: 'showOnFolio' }
+                            );
+                            return (
                             <button
                               onClick={() => {
                                 setSelectedReservation(checkoutToday);
                                 setShowQuickActionMenu(true);
                               }}
+                              title={`Out: ${checkoutToday.guestName} • Stay: ${formatCurrency(checkoutTileTax.netStayCharges, currency, exchangeRate)} • Bal: ${formatCurrency(checkoutTileTax.balance, currency, exchangeRate)}`}
                               className="absolute inset-x-1 top-1 h-1/2 bg-zinc-800/50 border border-zinc-700 rounded-t-md p-1 text-[6px] font-bold text-zinc-500 overflow-hidden hover:bg-zinc-700 transition-colors z-10"
                             >
                               <div className="truncate">Out: {checkoutToday.guestName}</div>
                             </button>
-                          ) : (
+                            );
+                          })() : (
                             <div className="w-full h-full flex items-center justify-center opacity-0 group-hover/cell:opacity-100 transition-opacity">
                               <Plus size={14} className="text-zinc-700" />
                             </div>
@@ -3165,7 +3187,7 @@ export function Rooms() {
               </div>
 
               <div className="p-6 space-y-3">
-                <div className="grid grid-cols-2 gap-3 mb-4">
+                <div className="grid grid-cols-2 gap-3 mb-2">
                   <div className="bg-zinc-950 p-3 rounded-2xl border border-zinc-800">
                     <div className="text-[10px] text-zinc-500 font-bold uppercase tracking-wider mb-1">Check-In</div>
                     <div className="text-xs font-bold text-zinc-50">{safeFormatDate(selectedReservation.checkIn, 'MMM dd, yyyy')}</div>
@@ -3175,6 +3197,43 @@ export function Rooms() {
                     <div className="text-xs font-bold text-zinc-50">{safeFormatDate(selectedReservation.checkOut, 'MMM dd, yyyy')}</div>
                   </div>
                 </div>
+
+                {(() => {
+                  const quickTaxDisplay = computeReservationTaxAwareDisplay(
+                    selectedReservation,
+                    hotelWithCatalog,
+                    ledgerEntries.filter(e => e.reservationId === selectedReservation.id),
+                    { taxVisibilityField: 'showOnFolio' }
+                  );
+                  return (
+                    <div className="grid grid-cols-2 gap-3 mb-4">
+                      <div className="bg-zinc-950 p-3 rounded-2xl border border-zinc-800">
+                        <div className="text-[10px] text-zinc-500 font-bold uppercase tracking-wider mb-1">Stay Total</div>
+                        <div className="text-xs font-bold text-zinc-50">
+                          {formatCurrency(quickTaxDisplay.netStayCharges, currency, exchangeRate)}
+                        </div>
+                        {quickTaxDisplay.taxTotal > 0.01 && (
+                          <div className="text-[9px] text-zinc-500 mt-0.5">
+                            {quickTaxDisplay.exclusiveTaxTotal > 0.01
+                              ? `Incl. ${formatCurrency(quickTaxDisplay.exclusiveTaxTotal, currency, exchangeRate)} Excl. Tax`
+                              : `Includes ${formatCurrency(quickTaxDisplay.inclusiveTaxTotal, currency, exchangeRate)} Tax`}
+                          </div>
+                        )}
+                      </div>
+                      <div className="bg-zinc-950 p-3 rounded-2xl border border-zinc-800">
+                        <div className="text-[10px] text-zinc-500 font-bold uppercase tracking-wider mb-1">
+                          {quickTaxDisplay.balance < -0.01 ? 'Credit Balance' : 'Balance Due'}
+                        </div>
+                        <div className={cn(
+                          "text-xs font-bold",
+                          quickTaxDisplay.balance > 0.01 ? "text-red-400" : quickTaxDisplay.balance < -0.01 ? "text-blue-400" : "text-emerald-400"
+                        )}>
+                          {formatCurrency(Math.abs(quickTaxDisplay.balance), currency, exchangeRate)}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {selectedReservation.status === 'pending' && (
                   <button 
@@ -3427,7 +3486,7 @@ export function Rooms() {
 
       {checkoutPreviewRes && (() => {
         const preview = getCheckoutPreviewData(checkoutPreviewRes);
-        const bal = getReservationLiveBalance(checkoutPreviewRes, hotelWithCatalog, ledgerEntries.filter(e => e.reservationId === checkoutPreviewRes.id));
+        const bal = preview.taxDisplay.balance;
         
         return (
           <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-[60]">
@@ -3519,11 +3578,27 @@ export function Rooms() {
                 <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-3">
                   <div className="flex items-center justify-between text-xs text-zinc-400">
                     <span>Subtotal charges:</span>
-                    <span>{formatCurrency(preview.billing.totalCharges, currency, exchangeRate)}</span>
+                    <span>{formatCurrency(preview.taxDisplay.subtotal, currency, exchangeRate)}</span>
+                  </div>
+                  {preview.taxDisplay.taxBreakdown.filter(t => t.showOnFolio !== false).map((tax, idx) => (
+                    <div key={`${tax.id || tax.name}-${idx}`} className="flex items-center justify-between text-xs text-zinc-400">
+                      <span>{tax.name} ({tax.percentage}%) {tax.isInclusive ? '[Incl.]' : '[Excl.]'}:</span>
+                      <span>{tax.isInclusive ? '' : '+'}{formatCurrency(tax.amount, currency, exchangeRate)}</span>
+                    </div>
+                  ))}
+                  {preview.taxDisplay.totalRateAdjustments !== 0 && (
+                    <div className="flex items-center justify-between text-xs text-sky-400">
+                      <span>Rate Adjustments:</span>
+                      <span>{preview.taxDisplay.totalRateAdjustments > 0 ? '+' : ''}{formatCurrency(preview.taxDisplay.totalRateAdjustments, currency, exchangeRate)}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between text-xs font-semibold text-zinc-200 pt-1 border-t border-zinc-800/60">
+                    <span>Total Stay Charges:</span>
+                    <span>{formatCurrency(preview.taxDisplay.netStayCharges, currency, exchangeRate)}</span>
                   </div>
                   <div className="flex items-center justify-between text-xs text-zinc-400">
-                    <span>Total payments received:</span>
-                    <span className="text-emerald-400">{formatCurrency(preview.billing.totalPayments, currency, exchangeRate)}</span>
+                    <span>Total payments / credits received:</span>
+                    <span className="text-emerald-400">{formatCurrency(preview.taxDisplay.netPaid, currency, exchangeRate)}</span>
                   </div>
                   <div className="border-t border-zinc-800 pt-2.5 flex items-center justify-between">
                     <span className="text-sm font-extrabold text-zinc-100">Outstanding Balance:</span>

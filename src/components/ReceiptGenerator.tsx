@@ -14,7 +14,10 @@ import { db } from '../firebase';
 import { printDocument } from '../utils/printUtils';
 import {
   computeReceiptFinancialSummary,
+  processLedgerTaxes,
+  reconcileMissingRoomInclusiveTaxes,
 } from '../utils/receiptStayReconciliation';
+export { processLedgerTaxes, reconcileMissingRoomInclusiveTaxes };
 import {
   formatRoomChargeDisplayLabel,
   isRateAdjustmentEntry,
@@ -41,218 +44,6 @@ const formatReceiptDescription = (val: any, fallback: string = ''): string => {
     .replace(/\s{2,}/g, ' ')
     .trim();
 };
-
-export function processLedgerTaxes(
-  entries: LedgerEntry[],
-  taxes: Tax[] = [],
-  showOnField: 'showOnReceipt' | 'showOnFolio'
-): LedgerEntry[] {
-  const result: LedgerEntry[] = [];
-  const taxEntriesToMerge: { taxEntry: LedgerEntry; targetParentDesc: string }[] = [];
-
-  const nonTaxEntries = entries
-    .filter(e => String(e.category) !== 'tax' || e.type !== 'debit')
-    .map(e => ({ ...e }));
-
-  const taxDebits = entries.filter(e => String(e.category) === 'tax' && e.type === 'debit');
-  const sortedTaxes = [...(taxes || [])].sort((a, b) => b.name.length - a.name.length);
-
-  for (const taxEntry of taxDebits) {
-    const taxDesc = getSafeStr(taxEntry.description).toLowerCase();
-    const matchedTax = sortedTaxes.find(t => 
-      taxDesc.includes((t.name || '').toLowerCase())
-    );
-
-    const isVisible = matchedTax ? (matchedTax[showOnField] !== false) : true;
-
-    if (!isVisible) {
-      let parentDesc = '';
-      const forIndex = taxDesc.lastIndexOf(' for ');
-      if (forIndex !== -1) {
-        parentDesc = taxDesc.slice(forIndex + 5).trim();
-      }
-
-      taxEntriesToMerge.push({
-        taxEntry,
-        targetParentDesc: parentDesc.toLowerCase()
-      });
-    } else {
-      result.push({ ...taxEntry });
-    }
-  }
-
-  for (const { taxEntry, targetParentDesc } of taxEntriesToMerge) {
-    let merged = false;
-    
-    const parent = nonTaxEntries.find(parentEntry => {
-      if (parentEntry.type !== 'debit') return false;
-      const pDesc = getSafeStr(parentEntry.description).toLowerCase();
-      const descMatches = pDesc === targetParentDesc ||
-                          targetParentDesc.includes(pDesc) ||
-                          pDesc.includes(targetParentDesc);
-      
-      const timeMatches = parentEntry.timestamp === taxEntry.timestamp || 
-                          Math.abs(parseTimestampToDate(parentEntry.timestamp).getTime() - parseTimestampToDate(taxEntry.timestamp).getTime()) < 5000;
-      return descMatches && timeMatches;
-    });
-
-    if (parent) {
-      parent.amount += taxEntry.amount;
-      merged = true;
-    }
-
-    if (!merged) {
-      result.push({ ...taxEntry });
-    }
-  }
-
-  return [...nonTaxEntries, ...result];
-}
-
-/**
- * Safeguard for receipt accuracy when a posted room or overstay debit was split to its
- * pre-tax net base (e.g. ₦73,016 from a ₦90,000 inclusive rate) but one or more of its
- * matching [Inclusive] tax ledger entries are missing from the ledger.
- * Pure read-only reconciliation for receipt totals/taxes; never mutates stored data or
- * alters business logic, and only triggers when the posted debit mathematically matches
- * the exact pre-tax split of its gross rate.
- */
-export function reconcileMissingRoomInclusiveTaxes(
-  entries: LedgerEntry[],
-  hotel: Hotel | null | undefined,
-  reservation?: Reservation,
-  corporateReservations?: Reservation[]
-): LedgerEntry[] {
-  if (!entries || entries.length === 0 || !hotel?.taxes || hotel.taxes.length === 0) {
-    return entries;
-  }
-
-  const activeRoomInclusiveTaxes = hotel.taxes.filter(t => {
-    const status = (t.status || '').toLowerCase().trim();
-    const category = (t.category || '').toLowerCase().trim();
-    return (
-      status === 'active' &&
-      Boolean(t.isInclusive) &&
-      (t.percentage || 0) > 0 &&
-      category !== 'f & b' &&
-      category !== 'restaurant' &&
-      category !== 'food'
-    );
-  });
-
-  if (activeRoomInclusiveTaxes.length === 0) {
-    return entries;
-  }
-
-  const taxFractionSum = activeRoomInclusiveTaxes.reduce(
-    (sum, t) => sum + (t.percentage / (100 + t.percentage)),
-    0
-  );
-  if (taxFractionSum <= 0 || taxFractionSum >= 1) {
-    return entries;
-  }
-
-  const existingTaxDebits = entries.filter(
-    e => e.type === 'debit' && getSafeStr(e.category).toLowerCase() === 'tax'
-  );
-
-  const synthesizedTaxes: LedgerEntry[] = [];
-
-  for (const entry of entries) {
-    if (entry.type !== 'debit') continue;
-    const cat = getSafeStr(entry.category).toLowerCase();
-    const isRoomCharge =
-      cat === 'room' ||
-      entry.chargeType === 'room_rate' ||
-      entry.chargeType === 'overstay';
-    if (!isRoomCharge || !(entry.amount > 0)) continue;
-
-    const entryDesc = getSafeStr(entry.description).toLowerCase().trim();
-    const entryTime = entry.timestamp ? parseTimestampToDate(entry.timestamp).getTime() : NaN;
-
-    // Identify which active inclusive taxes are already present for this room debit
-    const missingTaxes = activeRoomInclusiveTaxes.filter(tax => {
-      const taxNameLower = (tax.name || '').toLowerCase().trim();
-      const hasMatchingTax = existingTaxDebits.some(t => {
-        const tDesc = getSafeStr(t.description).toLowerCase();
-        if (!tDesc.includes('inclusive')) return false;
-        if (taxNameLower && !tDesc.includes(taxNameLower)) return false;
-
-        const forIndex = tDesc.lastIndexOf(' for ');
-        if (forIndex === -1) return false;
-        const parentDesc = tDesc.slice(forIndex + 5).trim();
-        const descMatches =
-          parentDesc.length > 0 &&
-          (entryDesc === parentDesc || parentDesc.includes(entryDesc) || entryDesc.includes(parentDesc));
-        if (!descMatches) return false;
-
-        if (entry.timestamp === t.timestamp) return true;
-        if (!isNaN(entryTime) && t.timestamp) {
-          const tTime = parseTimestampToDate(t.timestamp).getTime();
-          if (!isNaN(tTime)) {
-            return Math.abs(entryTime - tTime) < 5000;
-          }
-        }
-        return true;
-      });
-      return !hasMatchingTax;
-    });
-
-    if (missingTaxes.length === 0) continue;
-
-    // Resolve candidate gross nightly rates for this debit
-    const matchedRes =
-      reservation && (!entry.reservationId || entry.reservationId === reservation.id)
-        ? reservation
-        : corporateReservations?.find(r => r.id === entry.reservationId);
-
-    const candidateGrossRates: number[] = [];
-    const appliedRate = Number((entry as any).appliedNightlyRate || 0);
-    if (appliedRate > 0) candidateGrossRates.push(appliedRate);
-
-    if (matchedRes) {
-      const engineRate = BillingEngine.getNightlyRate(matchedRes, hotel, entries);
-      if (engineRate > 0 && !candidateGrossRates.includes(engineRate)) {
-        candidateGrossRates.push(engineRate);
-      }
-      const snapshotRates = matchedRes.rateSnapshot?.nightlyRates || [];
-      snapshotRates.forEach(sn => {
-        if (sn.rate > 0 && !candidateGrossRates.includes(sn.rate)) {
-          candidateGrossRates.push(sn.rate);
-        }
-      });
-    }
-
-    // Only recover missing inclusive taxes when entry.amount matches the pre-tax split of a valid gross rate
-    const matchedGross = candidateGrossRates.find(gross => {
-      if (gross <= entry.amount + 0.5) return false;
-      const expectedPreTax = gross * (1 - taxFractionSum);
-      const tolerance = Math.max(2, gross * 0.005);
-      return Math.abs(entry.amount - expectedPreTax) <= tolerance;
-    });
-
-    if (!matchedGross) continue;
-
-    for (const tax of missingTaxes) {
-      const taxAmount = matchedGross - (matchedGross / (1 + tax.percentage / 100));
-      synthesizedTaxes.push({
-        id: `reconciled-tax-${entry.id || entryDesc}-${tax.id || tax.name}`,
-        hotelId: entry.hotelId || hotel.id,
-        guestId: entry.guestId || matchedRes?.guestId || '',
-        reservationId: entry.reservationId || matchedRes?.id,
-        corporateId: entry.corporateId,
-        type: 'debit',
-        category: 'tax',
-        amount: taxAmount,
-        description: `${tax.name} (${tax.percentage}%) [Inclusive] for ${getSafeStr(entry.description)}`,
-        timestamp: entry.timestamp,
-        postedBy: entry.postedBy || 'system'
-      });
-    }
-  }
-
-  return synthesizedTaxes.length > 0 ? [...entries, ...synthesizedTaxes] : entries;
-}
 
 interface ReceiptProps {
   hotel: Hotel;
@@ -1052,7 +843,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                 {(() => {
                   const items: React.ReactNode[] = [];
                   
-                  taxBreakdown.filter(t => t.showOnReceipt).forEach((tax, index) => {
+                  taxBreakdown.filter(t => t.showOnReceipt !== false).forEach((tax, index) => {
                     items.push(
                       <div key={`${tax.id || tax.name || 'tax'}-${index}`} className="flex justify-between items-start gap-4 py-1">
                         <div className="flex-1 min-w-0">
@@ -1274,7 +1065,7 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
           <span className="font-bold text-sm">{formatCurrency(subtotal, currency, exchangeRate)}</span>
         </div>
 
-        {taxBreakdown.filter(t => t.showOnReceipt).map((tax, index) => (
+        {taxBreakdown.filter(t => t.showOnReceipt !== false).map((tax, index) => (
           <div key={`${tax.id || tax.name || 'tax-summary'}-${index}`} className="flex justify-between items-center text-[10px]">
             <span className="text-zinc-500 uppercase tracking-widest font-bold">
               {tax.name} ({tax.percentage}%)

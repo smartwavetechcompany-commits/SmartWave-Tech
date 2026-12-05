@@ -12,13 +12,230 @@ import {
 } from './financialUtils';
 import { calculateStayDuration, parseTimestampToDate, safeFormatDate } from './dateUtils';
 import { isPostedPenaltyLedgerEntry } from './policyUtils';
-import { computeFolioSummary, isRateAdjustmentEntry, type FolioSummary } from '../modules/shared/folioSummary';
+import {
+  computeFolioSummary,
+  isRateAdjustmentEntry,
+  isValidPostedLedgerEntry,
+  type FolioSummary,
+} from '../modules/shared/folioSummary';
 
 const getSafeStr = (val: any, fallback = ''): string => {
   if (typeof val === 'string') return val;
   if (val && typeof val === 'object') return String(val.name || val.text || val.description || fallback);
   return String(val || fallback);
 };
+
+export function processLedgerTaxes(
+  entries: LedgerEntry[],
+  taxes: Tax[] = [],
+  showOnField: 'showOnReceipt' | 'showOnFolio'
+): LedgerEntry[] {
+  const result: LedgerEntry[] = [];
+  const taxEntriesToMerge: { taxEntry: LedgerEntry; targetParentDesc: string }[] = [];
+
+  const nonTaxEntries = entries
+    .filter((e) => String(e.category) !== 'tax' || e.type !== 'debit')
+    .map((e) => ({ ...e }));
+
+  const taxDebits = entries.filter((e) => String(e.category) === 'tax' && e.type === 'debit');
+  const sortedTaxes = [...(taxes || [])].sort((a, b) => b.name.length - a.name.length);
+
+  for (const taxEntry of taxDebits) {
+    const taxDesc = getSafeStr(taxEntry.description).toLowerCase();
+    const matchedTax = sortedTaxes.find((t) =>
+      taxDesc.includes((t.name || '').toLowerCase())
+    );
+
+    const isVisible = matchedTax ? matchedTax[showOnField] !== false : true;
+
+    if (!isVisible) {
+      let parentDesc = '';
+      const forIndex = taxDesc.lastIndexOf(' for ');
+      if (forIndex !== -1) {
+        parentDesc = taxDesc.slice(forIndex + 5).trim();
+      }
+
+      taxEntriesToMerge.push({
+        taxEntry,
+        targetParentDesc: parentDesc.toLowerCase(),
+      });
+    } else {
+      result.push({ ...taxEntry });
+    }
+  }
+
+  for (const { taxEntry, targetParentDesc } of taxEntriesToMerge) {
+    let merged = false;
+
+    const parent = nonTaxEntries.find((parentEntry) => {
+      if (parentEntry.type !== 'debit') return false;
+      const pDesc = getSafeStr(parentEntry.description).toLowerCase();
+      const descMatches =
+        pDesc === targetParentDesc ||
+        targetParentDesc.includes(pDesc) ||
+        pDesc.includes(targetParentDesc);
+
+      const timeMatches =
+        parentEntry.timestamp === taxEntry.timestamp ||
+        Math.abs(
+          parseTimestampToDate(parentEntry.timestamp).getTime() -
+            parseTimestampToDate(taxEntry.timestamp).getTime()
+        ) < 5000;
+      return descMatches && timeMatches;
+    });
+
+    if (parent) {
+      parent.amount += taxEntry.amount;
+      merged = true;
+    }
+
+    if (!merged) {
+      result.push({ ...taxEntry });
+    }
+  }
+
+  return [...nonTaxEntries, ...result];
+}
+
+/**
+ * Safeguard for receipt/display accuracy when a posted room or overstay debit was split to its
+ * pre-tax net base (e.g. ₦73,016 from a ₦90,000 inclusive rate) but one or more of its
+ * matching [Inclusive] tax ledger entries are missing from the ledger.
+ * Pure read-only reconciliation for totals/taxes; never mutates stored data or
+ * alters business logic, and only triggers when the posted debit mathematically matches
+ * the exact pre-tax split of its gross rate.
+ */
+export function reconcileMissingRoomInclusiveTaxes(
+  entries: LedgerEntry[],
+  hotel: Hotel | null | undefined,
+  reservation?: Reservation,
+  corporateReservations?: Reservation[]
+): LedgerEntry[] {
+  if (!entries || entries.length === 0 || !hotel?.taxes || hotel.taxes.length === 0) {
+    return entries;
+  }
+
+  const activeRoomInclusiveTaxes = hotel.taxes.filter((t) => {
+    const status = (t.status || '').toLowerCase().trim();
+    const category = (t.category || '').toLowerCase().trim();
+    return (
+      status === 'active' &&
+      Boolean(t.isInclusive) &&
+      (t.percentage || 0) > 0 &&
+      category !== 'f & b' &&
+      category !== 'restaurant' &&
+      category !== 'food'
+    );
+  });
+
+  if (activeRoomInclusiveTaxes.length === 0) {
+    return entries;
+  }
+
+  const taxFractionSum = activeRoomInclusiveTaxes.reduce(
+    (sum, t) => sum + t.percentage / (100 + t.percentage),
+    0
+  );
+  if (taxFractionSum <= 0 || taxFractionSum >= 1) {
+    return entries;
+  }
+
+  const existingTaxDebits = entries.filter(
+    (e) => e.type === 'debit' && getSafeStr(e.category).toLowerCase() === 'tax'
+  );
+
+  const synthesizedTaxes: LedgerEntry[] = [];
+
+  for (const entry of entries) {
+    if (entry.type !== 'debit') continue;
+    const cat = getSafeStr(entry.category).toLowerCase();
+    const isRoomCharge =
+      cat === 'room' || entry.chargeType === 'room_rate' || entry.chargeType === 'overstay';
+    if (!isRoomCharge || !(entry.amount > 0)) continue;
+
+    const entryDesc = getSafeStr(entry.description).toLowerCase().trim();
+    const entryTime = entry.timestamp ? parseTimestampToDate(entry.timestamp).getTime() : NaN;
+
+    const missingTaxes = activeRoomInclusiveTaxes.filter((tax) => {
+      const taxNameLower = (tax.name || '').toLowerCase().trim();
+      const hasMatchingTax = existingTaxDebits.some((t) => {
+        const tDesc = getSafeStr(t.description).toLowerCase();
+        if (!tDesc.includes('inclusive')) return false;
+        if (taxNameLower && !tDesc.includes(taxNameLower)) return false;
+
+        const forIndex = tDesc.lastIndexOf(' for ');
+        if (forIndex === -1) return false;
+        const parentDesc = tDesc.slice(forIndex + 5).trim();
+        const descMatches =
+          parentDesc.length > 0 &&
+          (entryDesc === parentDesc || parentDesc.includes(entryDesc) || entryDesc.includes(parentDesc));
+        if (!descMatches) return false;
+
+        if (entry.timestamp === t.timestamp) return true;
+        if (!isNaN(entryTime) && t.timestamp) {
+          const tTime = parseTimestampToDate(t.timestamp).getTime();
+          if (!isNaN(tTime)) {
+            return Math.abs(entryTime - tTime) < 5000;
+          }
+        }
+        return true;
+      });
+      return !hasMatchingTax;
+    });
+
+    if (missingTaxes.length === 0) continue;
+
+    const matchedRes =
+      reservation && (!entry.reservationId || entry.reservationId === reservation.id)
+        ? reservation
+        : corporateReservations?.find((r) => r.id === entry.reservationId);
+
+    const candidateGrossRates: number[] = [];
+    const appliedRate = Number((entry as any).appliedNightlyRate || 0);
+    if (appliedRate > 0) candidateGrossRates.push(appliedRate);
+
+    if (matchedRes) {
+      const engineRate = BillingEngine.getNightlyRate(matchedRes, hotel, entries);
+      if (engineRate > 0 && !candidateGrossRates.includes(engineRate)) {
+        candidateGrossRates.push(engineRate);
+      }
+      const snapshotRates = matchedRes.rateSnapshot?.nightlyRates || [];
+      snapshotRates.forEach((sn) => {
+        if (sn.rate > 0 && !candidateGrossRates.includes(sn.rate)) {
+          candidateGrossRates.push(sn.rate);
+        }
+      });
+    }
+
+    const matchedGross = candidateGrossRates.find((gross) => {
+      if (gross <= entry.amount + 0.5) return false;
+      const expectedPreTax = gross * (1 - taxFractionSum);
+      const tolerance = Math.max(2, gross * 0.005);
+      return Math.abs(entry.amount - expectedPreTax) <= tolerance;
+    });
+
+    if (!matchedGross) continue;
+
+    for (const tax of missingTaxes) {
+      const taxAmount = matchedGross - matchedGross / (1 + tax.percentage / 100);
+      synthesizedTaxes.push({
+        id: `reconciled-tax-${entry.id || entryDesc}-${tax.id || tax.name}`,
+        hotelId: entry.hotelId || hotel.id,
+        guestId: entry.guestId || matchedRes?.guestId || '',
+        reservationId: entry.reservationId || matchedRes?.id,
+        corporateId: entry.corporateId,
+        type: 'debit',
+        category: 'tax',
+        amount: taxAmount,
+        description: `${tax.name} (${tax.percentage}%) [Inclusive] for ${getSafeStr(entry.description)}`,
+        timestamp: entry.timestamp,
+        postedBy: entry.postedBy || 'system',
+      });
+    }
+  }
+
+  return synthesizedTaxes.length > 0 ? [...entries, ...synthesizedTaxes] : entries;
+}
 
 export interface ReceiptRoomTaxContext {
   activeRoomExclusiveTaxes: Tax[];
@@ -388,6 +605,13 @@ export function shouldUseStoredReservationTax(params: {
   if (reservation.rateSnapshot?.extensions && reservation.rateSnapshot.extensions.length > 0) {
     return false;
   }
+  const storedTax = reservation.taxDetails?.find((t) => t.name === tax.name);
+  if (storedTax && Boolean((storedTax as any).isInclusive) !== Boolean(tax.isInclusive)) {
+    return false;
+  }
+  if (storedTax && Math.abs((Number((storedTax as any).percentage) || 0) - (Number(tax.percentage) || 0)) > 0.001) {
+    return false;
+  }
   const pct = Number(tax.percentage) || 0;
   if (pct <= 0) return true;
   const expectedFromSubtotal = tax.isInclusive
@@ -654,6 +878,52 @@ export function computeReceiptFinancialSummary(params: {
       ? Number((unpostedOverstayNights * overstayNightlyRate).toFixed(2))
       : 0;
 
+  const isCheckedOutRes = reservation?.status === 'checked_out';
+  const allowLiveTaxModeSync = Boolean(!isCheckedOutRes && !isNoShowOrCancelledRes);
+
+  const activeTaxes = (hotel.taxes || []).filter((t) => {
+    const status = (t.status || '').toLowerCase();
+    const category = (t.category || '').toLowerCase();
+    if (status !== 'active') return false;
+    if (type === 'restaurant') {
+      return category === 'restaurant' || category === 'all';
+    }
+    if (type === 'comprehensive' || type === 'corporate') {
+      return true;
+    }
+    return category === 'all';
+  });
+
+  // For active (non-checked-out) stays, detect any stale non-inclusive tax debits in ledger
+  // that belong to a tax rule currently configured as Inclusive so Grand Total / Balance stays synced.
+  let staleExclusiveTaxDebits = 0;
+  let staleMergedExclusiveTax = 0;
+  if (allowLiveTaxModeSync && useLedgerAsSingleSource && (hotel.taxes || []).length > 0) {
+    const sortedTaxes = [...(hotel.taxes || [])].sort(
+      (a, b) => getSafeStr(b.name).length - getSafeStr(a.name).length
+    );
+    const processedIdSet = new Set(processedEntries.map((e) => e.id).filter(Boolean));
+    for (const e of processedEntries) {
+      if (getSafeStr(e.category).toLowerCase() !== 'tax' || e.type !== 'debit') continue;
+      const desc = getSafeStr(e.description).toLowerCase();
+      if (desc.includes('inclusive')) continue;
+      const matched = sortedTaxes.find((t) => desc.includes(getSafeStr(t.name).toLowerCase()));
+      if (matched && (matched.status || '').toLowerCase() === 'active' && Boolean(matched.isInclusive)) {
+        staleExclusiveTaxDebits += Number(e.amount) || 0;
+      }
+    }
+    for (const e of reconciledEntries) {
+      if (getSafeStr(e.category).toLowerCase() !== 'tax' || e.type !== 'debit') continue;
+      if (e.id && processedIdSet.has(e.id)) continue;
+      const desc = getSafeStr(e.description).toLowerCase();
+      if (desc.includes('inclusive')) continue;
+      const matched = sortedTaxes.find((t) => desc.includes(getSafeStr(t.name).toLowerCase()));
+      if (matched && (matched.status || '').toLowerCase() === 'active' && Boolean(matched.isInclusive)) {
+        staleMergedExclusiveTax += Number(e.amount) || 0;
+      }
+    }
+  }
+
   const totalChargeDebits = chargeDebits.reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
 
   const subtotal = useLedgerAsSingleSource
@@ -662,7 +932,8 @@ export function computeReceiptFinancialSummary(params: {
         Number(
           (
             folioSummary.grossTotal -
-            folioSummary.exclusiveTaxes +
+            folioSummary.exclusiveTaxes -
+            staleMergedExclusiveTax +
             unpostedRoomBase +
             unpostedLiveOverstayAmount
           ).toFixed(2)
@@ -681,23 +952,66 @@ export function computeReceiptFinancialSummary(params: {
         )
       );
 
-  const activeTaxes = (hotel.taxes || []).filter((t) => {
-    const status = (t.status || '').toLowerCase();
-    const category = (t.category || '').toLowerCase();
-    if (status !== 'active') return false;
-    if (type === 'restaurant') {
-      return category === 'restaurant' || category === 'all';
-    }
-    if (type === 'comprehensive' || type === 'corporate') {
-      return true;
-    }
-    return category === 'all';
-  });
+  const unpostedRoomTaxBase = Number((unpostedRoomBase + unpostedLiveOverstayAmount).toFixed(2));
+  const postedRoomNonTaxSum = debits
+    .filter((e) => {
+      if (isRateAdjustmentEntry(e)) return false;
+      const cat = getSafeStr(e.category).toLowerCase();
+      const ct = getSafeStr(e.chargeType).toLowerCase();
+      return cat === 'room' || ct === 'room_rate' || ct === 'overstay' || ct === 'stay_extension' || ct === 'extension';
+    })
+    .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+  const postedRoomInclusiveTaxSum = processedEntries
+    .filter((e) => {
+      if (e.type !== 'debit' || getSafeStr(e.category).toLowerCase() !== 'tax') return false;
+      const desc = getSafeStr(e.description).toLowerCase();
+      return (
+        desc.includes('inclusive') &&
+        !desc.includes('restaurant') &&
+        !desc.includes('f & b') &&
+        !desc.includes('food')
+      );
+    })
+    .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+  const roomOnlySubtotal = Math.max(
+    0,
+    Number((postedRoomNonTaxSum + postedRoomInclusiveTaxSum + unpostedRoomTaxBase).toFixed(2))
+  );
+  const postedFnbNonTaxSum = debits
+    .filter((e) => {
+      if (isRateAdjustmentEntry(e)) return false;
+      const cat = getSafeStr(e.category).toLowerCase().trim();
+      return (
+        cat === 'f & b' ||
+        cat === 'f&b' ||
+        cat === 'restaurant' ||
+        cat === 'food' ||
+        cat === 'drink' ||
+        cat === 'bar'
+      );
+    })
+    .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+  const postedFnbInclusiveTaxSum = processedEntries
+    .filter((e) => {
+      if (e.type !== 'debit' || getSafeStr(e.category).toLowerCase() !== 'tax') return false;
+      const desc = getSafeStr(e.description).toLowerCase();
+      return (
+        desc.includes('inclusive') &&
+        (desc.includes('restaurant') || desc.includes('f & b') || desc.includes('f&b') || desc.includes('food'))
+      );
+    })
+    .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+  const fbSubtotal =
+    type === 'restaurant'
+      ? subtotal
+      : Math.max(0, Number((postedFnbNonTaxSum + postedFnbInclusiveTaxSum).toFixed(2)));
 
   let taxTotal = 0;
   let exclusiveTaxTotal = 0;
   let unpostedRoomExclusiveTax = 0;
-  const unpostedRoomTaxBase = Number((unpostedRoomBase + unpostedLiveOverstayAmount).toFixed(2));
+  let missingPostedExclusiveTax = 0;
+
+  const processedIdSetForHiddenCheck = new Set(processedEntries.map((e) => e.id).filter(Boolean));
 
   const taxBreakdown: ReceiptTaxBreakdownItem[] = activeTaxes.map((tax) => {
     let amount = 0;
@@ -707,41 +1021,101 @@ export function computeReceiptFinancialSummary(params: {
     }
 
     const taxNameLower = getSafeStr(tax.name).toLowerCase();
+    const taxCat = getSafeStr(tax.category).toLowerCase().trim();
     const pct = Number(tax.percentage) || 0;
+    const applicableSubtotal =
+      taxCat === 'room'
+        ? roomOnlySubtotal
+        : taxCat === 'restaurant' || taxCat === 'f & b' || taxCat === 'food'
+          ? fbSubtotal
+          : subtotal;
 
     if (totalTaxDebits > 0) {
-      amount = processedEntries
-        .filter(
-          (e) =>
-            getSafeStr(e.category).toLowerCase() === 'tax' &&
-            e.type === 'debit' &&
-            getSafeStr(e.description).toLowerCase().includes(taxNameLower)
-        )
-        .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+      const matchingAllTaxDebits = processedEntries.filter(
+        (e) =>
+          getSafeStr(e.category).toLowerCase() === 'tax' &&
+          e.type === 'debit' &&
+          taxNameLower.length > 0 &&
+          getSafeStr(e.description).toLowerCase().includes(taxNameLower)
+      );
+      const matchingExclusiveTaxDebits = matchingAllTaxDebits.filter(
+        (e) => !getSafeStr(e.description).toLowerCase().includes('inclusive')
+      );
+      const matchingInclusiveTaxDebits = matchingAllTaxDebits.filter((e) =>
+        getSafeStr(e.description).toLowerCase().includes('inclusive')
+      );
 
-      if (
-        (type === 'corporate' || type === 'comprehensive') &&
-        unpostedRoomTaxBase > 0 &&
-        !tax.isInclusive &&
-        isRoomApplicableTax(tax)
-      ) {
-        const addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
-        amount += addedExcl;
-        unpostedRoomExclusiveTax += addedExcl;
-      }
+      if (allowLiveTaxModeSync && tax.isInclusive) {
+        // Active stay switched to or configured as Inclusive: compute built-in portion on applicable subtotal
+        amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
+      } else if (allowLiveTaxModeSync && !tax.isInclusive && matchingExclusiveTaxDebits.length === 0) {
+        // Active stay configured as Exclusive, but this tax rule has 0 posted exclusive debits
+        // (e.g. only [Inclusive] debits exist after toggling Inclusive -> Exclusive, or another tax posted while this didn't)
+        const hasMergedHiddenExclTax =
+          useLedgerAsSingleSource &&
+          reconciledEntries.some(
+            (e) =>
+              getSafeStr(e.category).toLowerCase() === 'tax' &&
+              e.type === 'debit' &&
+              !getSafeStr(e.description).toLowerCase().includes('inclusive') &&
+              taxNameLower.length > 0 &&
+              getSafeStr(e.description).toLowerCase().includes(taxNameLower) &&
+              (!e.id || !processedIdSetForHiddenCheck.has(e.id))
+          );
 
-      if (
-        amount > 0 &&
-        tax.isInclusive &&
-        unpostedRoomTaxBase > 0 &&
-        isRoomApplicableTax(tax)
-      ) {
-        amount += Number((unpostedRoomTaxBase - unpostedRoomTaxBase / (1 + pct / 100)).toFixed(2));
-      }
+        if (hasMergedHiddenExclTax) {
+          if (
+            (type === 'corporate' || type === 'comprehensive') &&
+            unpostedRoomTaxBase > 0 &&
+            isRoomApplicableTax(tax)
+          ) {
+            const addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
+            amount = addedExcl;
+            unpostedRoomExclusiveTax += addedExcl;
+          }
+        } else {
+          const totalExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          const unpostedPart =
+            (type === 'corporate' || type === 'comprehensive') &&
+            unpostedRoomTaxBase > 0 &&
+            isRoomApplicableTax(tax)
+              ? Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2))
+              : 0;
+          const postedPart = Math.max(0, Number((totalExcl - unpostedPart).toFixed(2)));
+          amount = totalExcl;
+          unpostedRoomExclusiveTax += unpostedPart;
+          missingPostedExclusiveTax += postedPart;
+        }
+      } else {
+        amount = (tax.isInclusive && matchingInclusiveTaxDebits.length > 0
+          ? matchingInclusiveTaxDebits
+          : matchingAllTaxDebits
+        ).reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
 
-      // If inclusive tax wasn't split into a separate ledger entry, compute from subtotal
-      if (amount === 0 && tax.isInclusive) {
-        amount = Number((subtotal - subtotal / (1 + pct / 100)).toFixed(2));
+        if (
+          (type === 'corporate' || type === 'comprehensive') &&
+          unpostedRoomTaxBase > 0 &&
+          !tax.isInclusive &&
+          isRoomApplicableTax(tax)
+        ) {
+          const addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
+          amount += addedExcl;
+          unpostedRoomExclusiveTax += addedExcl;
+        }
+
+        if (
+          amount > 0 &&
+          tax.isInclusive &&
+          unpostedRoomTaxBase > 0 &&
+          isRoomApplicableTax(tax)
+        ) {
+          amount += Number((unpostedRoomTaxBase - unpostedRoomTaxBase / (1 + pct / 100)).toFixed(2));
+        }
+
+        // If inclusive tax wasn't split into a separate ledger entry, compute from subtotal
+        if (amount === 0 && tax.isInclusive) {
+          amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
+        }
       }
 
       taxTotal += amount;
@@ -758,21 +1132,47 @@ export function computeReceiptFinancialSummary(params: {
             taxNameLower.length > 0 &&
             getSafeStr(e.description).toLowerCase().includes(taxNameLower)
         );
+      const hasMergedHiddenExclTaxInLedger =
+        useLedgerAsSingleSource &&
+        reconciledEntries.some(
+          (e) =>
+            getSafeStr(e.category).toLowerCase() === 'tax' &&
+            e.type === 'debit' &&
+            !getSafeStr(e.description).toLowerCase().includes('inclusive') &&
+            taxNameLower.length > 0 &&
+            getSafeStr(e.description).toLowerCase().includes(taxNameLower)
+        );
 
       if (useLedgerAsSingleSource) {
         if (tax.isInclusive) {
-          amount = Number((subtotal - subtotal / (1 + pct / 100)).toFixed(2));
+          amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
+        } else if (
+          allowLiveTaxModeSync &&
+          !hasMergedHiddenExclTaxInLedger &&
+          applicableSubtotal > 0.01
+        ) {
+          // Active stay with Exclusive tax rule and ZERO posted exclusive tax entries in ledger
+          // (e.g., Night 1 posted at pre-tax rate ₦141,500 + Night 2 unposted ₦141,500):
+          // apply Exclusive tax consistently across both posted & unposted taxable charges.
+          const totalExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          const unpostedPart =
+            (type === 'corporate' || type === 'comprehensive') &&
+            unpostedRoomTaxBase > 0 &&
+            isRoomApplicableTax(tax)
+              ? Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2))
+              : 0;
+          const postedPart = Math.max(0, Number((totalExcl - unpostedPart).toFixed(2)));
+          amount = totalExcl;
+          unpostedRoomExclusiveTax += unpostedPart;
+          missingPostedExclusiveTax += postedPart;
         } else if (hasMergedHiddenTaxInLedger || folioSummary.grossTotal > 0.01) {
-          // Posted charges in ledger had no visible exclusive tax debit (either hidden merged tax
-          // or pre-tax posted charges); only compute exclusive tax on unposted booked/overstay nights
+          // Historical checked-out stay or hidden merged exclusive tax: only compute on unposted booked/overstay nights
           if (unpostedRoomTaxBase > 0 && isRoomApplicableTax(tax)) {
             const addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
             amount = addedExcl;
             unpostedRoomExclusiveTax += addedExcl;
           }
         } else {
-          // Ledger only holds credits/payments (e.g. confirmed booking with advance deposit):
-          // subtotal equals unposted room/overstay charges
           if (unpostedRoomTaxBase > 0 && isRoomApplicableTax(tax)) {
             const addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
             amount = addedExcl;
@@ -786,7 +1186,7 @@ export function computeReceiptFinancialSummary(params: {
           shouldUseStoredReservationTax({
             reservation,
             tax,
-            subtotal,
+            subtotal: applicableSubtotal,
             storedTaxAmount: Number(storedTax.amount) || 0,
           })
         ) {
@@ -799,11 +1199,11 @@ export function computeReceiptFinancialSummary(params: {
             : overstayCharge * (pct / 100);
           amount = Number((baseTaxAmount + overstayTaxAmount).toFixed(2));
         } else if (tax.isInclusive) {
-          amount = Number((subtotal - subtotal / (1 + pct / 100)).toFixed(2));
-        } else if (type === 'restaurant' || subtotal > unpostedRoomTaxBase + 0.01) {
-          amount = Number((subtotal * (pct / 100)).toFixed(2));
+          amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
+        } else if (type === 'restaurant' || applicableSubtotal > unpostedRoomTaxBase + 0.01) {
+          amount = Number((applicableSubtotal * (pct / 100)).toFixed(2));
         } else if (isRoomApplicableTax(tax)) {
-          amount = Number((subtotal * (pct / 100)).toFixed(2));
+          amount = Number((applicableSubtotal * (pct / 100)).toFixed(2));
         }
       }
 
@@ -817,13 +1217,17 @@ export function computeReceiptFinancialSummary(params: {
   });
 
   let otherTaxAmount = 0;
+  const effectiveTotalExclusiveTaxDebits = Math.max(
+    0,
+    Number((totalExclusiveTaxDebits - staleExclusiveTaxDebits).toFixed(2))
+  );
   if (totalTaxDebits > 0 && !isNoShowOrCancelledRes) {
     const matchedExclusiveTaxTotal = taxBreakdown
       .filter((t) => !t.isInclusive)
       .reduce((acc, t) => acc + t.amount, 0);
     otherTaxAmount =
-      totalExclusiveTaxDebits > matchedExclusiveTaxTotal
-        ? Number((totalExclusiveTaxDebits - matchedExclusiveTaxTotal).toFixed(2))
+      effectiveTotalExclusiveTaxDebits > matchedExclusiveTaxTotal
+        ? Number((effectiveTotalExclusiveTaxDebits - matchedExclusiveTaxTotal).toFixed(2))
         : 0;
     if (otherTaxAmount > 0.01) {
       exclusiveTaxTotal += otherTaxAmount;
@@ -831,18 +1235,55 @@ export function computeReceiptFinancialSummary(params: {
   }
 
   unpostedRoomExclusiveTax = Number(unpostedRoomExclusiveTax.toFixed(2));
+  missingPostedExclusiveTax = Number(missingPostedExclusiveTax.toFixed(2));
+  const totalStaleExclusiveToStrip = Number(
+    (staleExclusiveTaxDebits + staleMergedExclusiveTax).toFixed(2)
+  );
   const unpostedChargesWithTax = Number(
     (unpostedRoomBase + unpostedLiveOverstayAmount + unpostedRoomExclusiveTax).toFixed(2)
   );
 
   let grandTotal = useLedgerAsSingleSource
     ? Number(
-        (folioSummary.grossTotal + folioSummary.rateAdjustments + unpostedChargesWithTax).toFixed(2)
+        (
+          folioSummary.grossTotal +
+          folioSummary.rateAdjustments +
+          unpostedChargesWithTax +
+          missingPostedExclusiveTax -
+          totalStaleExclusiveToStrip
+        ).toFixed(2)
       )
     : Number((subtotal + exclusiveTaxTotal + totalRateAdjustments).toFixed(2));
 
   const hasTransfer =
     reservation ? hasReservationRoomTransfer(reservation, hotel, reconciledEntries) : false;
+
+  const hasStoredTaxInclusivityConflict = Boolean(
+    allowLiveTaxModeSync &&
+      reservation &&
+      ((reservation.taxDetails || []).some((st) => {
+        const stName = getSafeStr(st?.name).toLowerCase().trim();
+        const matchedActive = (hotel.taxes || []).find(
+          (t) =>
+            (t.status || '').toLowerCase() === 'active' &&
+            getSafeStr(t.name).toLowerCase().trim() === stName
+        );
+        if (matchedActive) {
+          return Boolean((st as any).isInclusive) !== Boolean(matchedActive.isInclusive);
+        }
+        return !st.isInclusive;
+      }) ||
+        (() => {
+          const resTot = Number(reservation.totalAmount) || 0;
+          if (resTot <= subtotal + 0.5 || subtotal <= 0) return false;
+          const activeInclPct = activeTaxes
+            .filter((t) => t.isInclusive)
+            .reduce((s, t) => s + (Number(t.percentage) || 0), 0);
+          if (activeInclPct <= 0) return false;
+          const expectedOldExcl = subtotal * (1 + activeInclPct / 100);
+          return Math.abs(resTot - expectedOldExcl) <= Math.max(2, resTot * 0.005);
+        })())
+  );
 
   if (
     !useLedgerAsSingleSource &&
@@ -852,6 +1293,7 @@ export function computeReceiptFinancialSummary(params: {
     folioType !== 'company' &&
     !isNoShowOrCancelledRes &&
     !hasTransfer &&
+    !hasStoredTaxInclusivityConflict &&
     (reservation.totalAmount || 0) > grandTotal + 0.01
   ) {
     grandTotal = Number((reservation.totalAmount || 0).toFixed(2));
@@ -880,7 +1322,14 @@ export function computeReceiptFinancialSummary(params: {
   );
 
   let balance = useLedgerAsSingleSource
-    ? Number((folioSummary.balanceDue + unpostedChargesWithTax).toFixed(2))
+    ? Number(
+        (
+          folioSummary.balanceDue +
+          unpostedChargesWithTax +
+          missingPostedExclusiveTax -
+          totalStaleExclusiveToStrip
+        ).toFixed(2)
+      )
     : Number((grandTotal - netPaid).toFixed(2));
 
   if (!useLedgerAsSingleSource && reservation && type !== 'corporate' && type !== 'restaurant') {
@@ -888,7 +1337,7 @@ export function computeReceiptFinancialSummary(params: {
     if (isNoShowOrCancelledRes) {
       grandTotal = Math.max(0, Number(totalChargeDebits.toFixed(2)));
       balance = Number((grandTotal - netPaid).toFixed(2));
-    } else if (liveBal > balance + 0.01) {
+    } else if (!hasStoredTaxInclusivityConflict && liveBal > balance + 0.01) {
       balance = liveBal;
       if (grandTotal < netPaid + liveBal) {
         grandTotal = Number((netPaid + liveBal).toFixed(2));
@@ -938,4 +1387,141 @@ export function computeReceiptFinancialSummary(params: {
     balance,
   };
 }
+
+export interface ReservationTaxAwareDisplay {
+  summary: ReceiptFinancialSummaryResult;
+  subtotal: number;
+  taxBreakdown: ReceiptTaxBreakdownItem[];
+  taxTotal: number;
+  exclusiveTaxTotal: number;
+  inclusiveTaxTotal: number;
+  otherTaxAmount: number;
+  grossChargesBeforeAdjustments: number;
+  netStayCharges: number;
+  totalRateAdjustments: number;
+  totalPayments: number;
+  totalDiscounts: number;
+  totalTransfers: number;
+  totalReversals: number;
+  totalRefunds: number;
+  totalLinkedRoomAllocations: number;
+  netPaid: number;
+  balance: number;
+  displayMode: 'inclusive' | 'exclusive' | 'none';
+}
+
+/**
+ * Unified, strictly read-only tax-aware display resolver used across Booking Rows,
+ * Guest Profile Debt, Guest Folio, Room Calendar, and Checkout Preview so every screen
+ * produces identical numbers to the Official Receipt without modifying PMS business logic.
+ */
+export function computeReservationTaxAwareDisplay(
+  reservation: Reservation,
+  hotel: Hotel,
+  ledgerEntries: LedgerEntry[] = [],
+  options?: {
+    folioType?: 'guest' | 'company' | 'all';
+    taxVisibilityField?: 'showOnReceipt' | 'showOnFolio';
+  }
+): ReservationTaxAwareDisplay {
+  const folioType = options?.folioType || 'all';
+  const showField = options?.taxVisibilityField || 'showOnFolio';
+
+  const activeLedger = (ledgerEntries || []).filter(isValidPostedLedgerEntry);
+  const resLedger = activeLedger.filter(
+    (e) => !e.reservationId || e.reservationId === reservation.id
+  );
+
+  let filteredEntries = resLedger;
+  if (reservation.corporateId && folioType !== 'all') {
+    const companyEntries = resLedger.filter((e) => Boolean(e.corporateId));
+    const guestEntries = resLedger.filter(
+      (e) =>
+        !e.corporateId ||
+        (e.type === 'credit' && (e.category === 'payment' || e.category === 'city_ledger'))
+    );
+    if (folioType === 'company') {
+      filteredEntries = companyEntries;
+    } else {
+      filteredEntries = guestEntries;
+      const cityLedgerCredits = guestEntries.filter(
+        (e) => e.category === 'city_ledger' && e.type === 'credit'
+      );
+      if (cityLedgerCredits.length > 0) {
+        const corpPayments = companyEntries
+          .filter((e) => e.type === 'credit' && e.category === 'payment')
+          .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+        const totalTransferred = cityLedgerCredits.reduce(
+          (acc, e) => acc + (Number(e.amount) || 0),
+          0
+        );
+        if (totalTransferred - corpPayments > 0) {
+          let remainingCorpPayments = corpPayments;
+          filteredEntries = guestEntries.map((entry) => {
+            if (entry.category === 'city_ledger' && entry.type === 'credit') {
+              const applicableCredit = Math.min(Number(entry.amount) || 0, remainingCorpPayments);
+              remainingCorpPayments -= applicableCredit;
+              return { ...entry, amount: applicableCredit };
+            }
+            return entry;
+          });
+        }
+      }
+    }
+  }
+
+  const reconciledEntries = reconcileMissingRoomInclusiveTaxes(filteredEntries, hotel, reservation);
+  const processedEntries = processLedgerTaxes(reconciledEntries, hotel?.taxes || [], showField);
+
+  const summary = computeReceiptFinancialSummary({
+    hotel,
+    reservation,
+    type: 'comprehensive',
+    folioType,
+    activeLedger: resLedger,
+    filteredEntries,
+    reconciledEntries,
+    processedEntries,
+  });
+
+  const inclusiveTaxTotal = Number(
+    summary.taxBreakdown
+      .filter((t) => t.isInclusive)
+      .reduce((acc, t) => acc + t.amount, 0)
+      .toFixed(2)
+  );
+  const grossChargesBeforeAdjustments = Math.max(
+    0,
+    Number((summary.grandTotal - summary.totalRateAdjustments).toFixed(2))
+  );
+  const displayMode: 'inclusive' | 'exclusive' | 'none' =
+    summary.exclusiveTaxTotal > 0.01
+      ? 'exclusive'
+      : inclusiveTaxTotal > 0.01
+        ? 'inclusive'
+        : 'none';
+
+  return {
+    summary,
+    subtotal: summary.subtotal,
+    taxBreakdown: summary.taxBreakdown,
+    taxTotal: summary.taxTotal,
+    exclusiveTaxTotal: summary.exclusiveTaxTotal,
+    inclusiveTaxTotal,
+    otherTaxAmount: summary.otherTaxAmount,
+    grossChargesBeforeAdjustments,
+    netStayCharges: summary.grandTotal,
+    totalRateAdjustments: summary.totalRateAdjustments,
+    totalPayments: summary.totalPayments,
+    totalDiscounts: summary.totalDiscounts,
+    totalTransfers: summary.totalTransfers,
+    totalReversals: summary.totalReversals,
+    totalRefunds: summary.totalRefunds,
+    totalLinkedRoomAllocations: summary.totalLinkedRoomAllocations,
+    netPaid: summary.netPaid,
+    balance: summary.balance,
+    displayMode,
+  };
+}
+
 
