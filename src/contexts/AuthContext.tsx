@@ -11,6 +11,16 @@ import { logActivity } from '../utils/activityLogger';
 import { toast } from 'sonner';
 import { queryClient } from '../queryClient';
 import { safeStringify } from '../utils';
+import {
+  IDLE_ACTIVITY_EVENTS,
+  ACTIVITY_THROTTLE_MS,
+  parseSessionTimeoutMinutes,
+  evaluateIdleTimeout,
+  getIdleActivityStorageKey,
+  readStoredLastActivity,
+  writeStoredLastActivity,
+  clearStoredLastActivity,
+} from '../utils/sessionIdleUtils';
 
 const SUPER_ADMIN_EMAILS = ['admin@tyyltech.com', 'smartwavetechcompany@gmail.com'];
 
@@ -80,6 +90,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('pms_session_id') : null;
   });
   const isSigningOutRef = useRef(false);
+  const currentAuthUidRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(currentSessionId);
+  const profileHotelIdRef = useRef<string | undefined>(undefined);
+  const userUidRef = useRef<string | undefined>(undefined);
+  profileHotelIdRef.current = profile?.hotelId;
+  userUidRef.current = user?.uid;
   const [currency, setCurrencyState] = useState<'NGN' | 'USD'>(() => {
     return (typeof localStorage !== 'undefined' ? localStorage.getItem('pms_currency') as 'NGN' | 'USD' : null) || 'NGN';
   });
@@ -137,15 +153,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (isSigningOutRef.current) return;
     isSigningOutRef.current = true;
     const sessionIdToRevoke =
-      currentSessionId ||
+      activeSessionIdRef.current ||
       (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('pms_session_id') : null);
+    const activeHotelId = profileHotelIdRef.current;
+    const activeUid = userUidRef.current || auth.currentUser?.uid || null;
     try {
       if (typeof sessionStorage !== 'undefined') {
         sessionStorage.removeItem('pms_session_id');
+        sessionStorage.removeItem('pms_session_uid');
       }
+      clearStoredLastActivity(activeUid);
+      activeSessionIdRef.current = null;
+      setCurrentSessionId(null);
       settingsManager.cleanup();
-      if (sessionIdToRevoke && profile?.hotelId && profile.hotelId !== 'system') {
-        const sessionRef = doc(db, 'hotels', profile.hotelId, 'sessions', sessionIdToRevoke);
+      if (sessionIdToRevoke && activeHotelId && activeHotelId !== 'system') {
+        const sessionRef = doc(db, 'hotels', activeHotelId, 'sessions', sessionIdToRevoke);
         await updateDoc(sessionRef, {
           status: 'revoked',
           lastActivityAt: new Date().toISOString()
@@ -156,10 +178,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       console.error('Sign out error:', err);
     } finally {
+      activeSessionIdRef.current = null;
       setCurrentSessionId(null);
       isSigningOutRef.current = false;
     }
-  }, [currentSessionId, profile?.hotelId]);
+  }, []);
 
   // Apply theme class synchronously before paint
   useLayoutEffect(() => {
@@ -203,29 +226,49 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       if (!isMounted) return;
       cleanupOnlineRetry();
-      queryClient.clear();
       
       if (firebaseUser) {
-        setProfile(null);
-        setHotel(null);
-        setProfileResolved(false);
-        setHotelResolved(false);
-        setHasProfileError(false);
-        setHasHotelError(false);
+        const isUidChange = currentAuthUidRef.current !== firebaseUser.uid;
+        currentAuthUidRef.current = firebaseUser.uid;
+
+        if (isUidChange) {
+          queryClient.clear();
+          const storedUid = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('pms_session_uid') : null;
+          const isSameTabReload = storedUid === firebaseUser.uid;
+          if (!isSameTabReload) {
+            if (typeof sessionStorage !== 'undefined') {
+              sessionStorage.removeItem('pms_session_id');
+              sessionStorage.removeItem('pms_session_uid');
+            }
+            activeSessionIdRef.current = null;
+            setCurrentSessionId(null);
+            // Fresh sign-in or reopened browser tab: start idle clock cleanly from now
+            writeStoredLastActivity(firebaseUser.uid, Date.now());
+          }
+          setProfile(null);
+          setHotel(null);
+          setProfileResolved(false);
+          setHotelResolved(false);
+          setHasProfileError(false);
+          setHasHotelError(false);
+        }
+
+        // Resolve user immediately so login transitions on the first click without stalling AuthPage behind reload()
+        setUser(firebaseUser);
+        setAuthResolved(true);
 
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-          setUser(firebaseUser);
-          setAuthResolved(true);
           scheduleSilentOnlineReload();
           return;
         }
         
         firebaseUser.reload()
           .then(() => {
-            if (!isMounted) return;
+            if (!isMounted || auth.currentUser?.uid !== firebaseUser.uid) return;
             const freshUser = auth.currentUser;
-            setUser(freshUser);
-            setAuthResolved(true);
+            if (freshUser) {
+              setUser(freshUser);
+            }
           })
           .catch((err: any) => {
             if (!isMounted) return;
@@ -237,20 +280,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               message.includes('network-request-failed') ||
               (typeof navigator !== 'undefined' && navigator.onLine === false);
 
+            if (
+              code === 'auth/user-disabled' ||
+              code === 'auth/user-token-expired' ||
+              code === 'auth/user-not-found' ||
+              code === 'auth/invalid-user-token'
+            ) {
+              void fbSignOut(auth);
+              return;
+            }
+
             if (isNetworkError) {
               console.warn("Session re-validation deferred due to network connectivity; using active cached session.");
               scheduleSilentOnlineReload();
             } else {
               console.error("Session re-validation error:", err);
             }
-            setUser(firebaseUser);
-            setAuthResolved(true);
           });
       } else {
+        const prevUid = currentAuthUidRef.current;
+        currentAuthUidRef.current = null;
+        queryClient.clear();
         settingsManager.cleanup();
+        clearStoredLastActivity(prevUid);
         if (typeof sessionStorage !== 'undefined') {
           sessionStorage.removeItem('pms_session_id');
+          sessionStorage.removeItem('pms_session_uid');
         }
+        activeSessionIdRef.current = null;
         setCurrentSessionId(null);
         setUser(null);
         setProfile(null);
@@ -531,21 +588,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const hotelId = profile?.hotelId;
     const userId = user?.uid;
-    if (!hotelId || hotelId === 'system' || !userId || !profile || isSigningOutRef.current) return;
+    if (!hotelId || hotelId === 'system' || !userId || !profile || isSigningOutRef.current || auth.currentUser?.uid !== userId) return;
 
     let isCancelled = false;
     let unsubSession: (() => void) | null = null;
 
-    let sessionId = currentSessionId;
+    const storedSessionId = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('pms_session_id') : null;
+    const storedSessionUid = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('pms_session_uid') : null;
+    let sessionId =
+      (activeSessionIdRef.current && storedSessionUid === userId ? activeSessionIdRef.current : null) ||
+      (storedSessionId && storedSessionUid === userId ? storedSessionId : null);
+
     if (!sessionId) {
-      sessionId =
-        (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('pms_session_id') : null) ||
-        `sess_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-      if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.setItem('pms_session_id', sessionId);
-      }
-      setCurrentSessionId(sessionId);
+      sessionId = `sess_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
     }
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem('pms_session_id', sessionId);
+      sessionStorage.setItem('pms_session_uid', userId);
+    }
+    activeSessionIdRef.current = sessionId;
+    setCurrentSessionId(sessionId);
 
     const sessionDocRef = doc(db, 'hotels', hotelId, 'sessions', sessionId);
     const info = getClientDeviceInfo();
@@ -555,6 +617,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const trackDeviceAndIp = liveSec?.enableIpTracking !== false;
       const blockMultipleLogins = liveSec?.restrictMultipleLogins === true;
 
+      let registered = false;
       // Register/activate session before attaching revocation listener to avoid stale revoked snapshots
       try {
         await setDoc(sessionDocRef, {
@@ -571,6 +634,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           lastActivityAt: new Date().toISOString(),
           status: 'active'
         }, { merge: true });
+        registered = true;
 
         if (trackDeviceAndIp) {
           void logActivity(
@@ -609,7 +673,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         console.warn("Session doc registration notice:", err);
       }
 
-      if (isCancelled || isSigningOutRef.current || auth.currentUser?.uid !== userId) return;
+      if (!registered || isCancelled || isSigningOutRef.current || auth.currentUser?.uid !== userId) return;
 
       // Listen to session document - if admin revokes it, logout immediately
       unsubSession = onSnapshot(sessionDocRef, (snap) => {
@@ -619,7 +683,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (sessData.status === 'revoked') {
             if (typeof sessionStorage !== 'undefined') {
               sessionStorage.removeItem('pms_session_id');
+              sessionStorage.removeItem('pms_session_uid');
             }
+            clearStoredLastActivity(userId);
+            activeSessionIdRef.current = null;
             setCurrentSessionId(null);
             toast.error((sessData as any).revokedReason || "Your session has been revoked by an administrator.");
             fbSignOut(auth);
@@ -645,48 +712,116 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (unsubSession) unsubSession();
       } catch (_) {}
     };
-  }, [profile?.hotelId, user?.uid, currentSessionId]);
+  }, [profile?.hotelId, user?.uid]);
 
   // 5b. Idle Session Timeout Enforcement (Admin Controls -> Security -> Auto-Logout Buffer)
+  const configuredTimeoutMinutes = parseSessionTimeoutMinutes(
+    hotel?.settings?.security?.sessionTimeoutMinutes
+  );
+
   useEffect(() => {
-    const timeoutMinutes = hotel?.settings?.security?.sessionTimeoutMinutes ?? 30;
-    if (!user || !profile || !timeoutMinutes || timeoutMinutes <= 0) return;
+    const userId = user?.uid;
+    const profileUid = profile?.uid;
+    if (!userId || !profileUid || configuredTimeoutMinutes <= 0) return;
 
-    const timeoutMs = timeoutMinutes * 60 * 1000;
+    let isDisposed = false;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastResetAt = Date.now();
+    const initialNow = Date.now();
+    const storedInitial = readStoredLastActivity(userId);
+    let lastActivityAt = storedInitial > 0 ? storedInitial : initialNow;
+    if (storedInitial <= 0) {
+      writeStoredLastActivity(userId, lastActivityAt);
+    }
+    let lastWriteAt = lastActivityAt;
 
-    const triggerLogout = () => {
-      toast.info(`Session timed out after ${timeoutMinutes} minutes of inactivity.`);
-      signOut();
-    };
-
-    const scheduleTimer = () => {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(triggerLogout, timeoutMs);
-    };
-
-    const handleActivity = () => {
-      const now = Date.now();
-      if (now - lastResetAt > 5000) {
-        lastResetAt = now;
-        scheduleTimer();
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
       }
     };
 
-    scheduleTimer();
-    const events: (keyof WindowEventMap)[] = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll'];
+    const evaluateAndSchedule = () => {
+      if (isDisposed || isSigningOutRef.current) return;
+
+      const now = Date.now();
+      const storedActivity = readStoredLastActivity(userId);
+      if (storedActivity > lastActivityAt) {
+        lastActivityAt = storedActivity;
+      }
+
+      const evalResult = evaluateIdleTimeout(lastActivityAt, now, configuredTimeoutMinutes);
+      if (!evalResult.enabled) {
+        clearIdleTimer();
+        return;
+      }
+
+      if (evalResult.expired) {
+        clearIdleTimer();
+        toast.info(`Session timed out after ${configuredTimeoutMinutes} minutes of inactivity.`);
+        void signOut();
+        return;
+      }
+
+      clearIdleTimer();
+      idleTimer = setTimeout(evaluateAndSchedule, evalResult.nextCheckDelayMs);
+    };
+
+    const recordActivity = () => {
+      if (isDisposed || isSigningOutRef.current) return;
+      const now = Date.now();
+      lastActivityAt = now;
+      if (now - lastWriteAt >= ACTIVITY_THROTTLE_MS) {
+        lastWriteAt = now;
+        writeStoredLastActivity(userId, now);
+        evaluateAndSchedule();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        evaluateAndSchedule();
+      }
+    };
+
+    const activityStorageKey = getIdleActivityStorageKey(userId);
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.key !== activityStorageKey || !e.newValue) return;
+      const remoteTs = Number(e.newValue);
+      if (Number.isFinite(remoteTs) && remoteTs > lastActivityAt) {
+        lastActivityAt = remoteTs;
+        evaluateAndSchedule();
+      }
+    };
+
+    evaluateAndSchedule();
+
+    // Capture phase is required so non-bubbling scroll events inside inner containers
+    // and interactions inside stopPropagation() overlays still count as active usage.
+    if (typeof document !== 'undefined') {
+      IDLE_ACTIVITY_EVENTS.forEach(ev =>
+        document.addEventListener(ev, recordActivity, { capture: true, passive: true })
+      );
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
     if (typeof window !== 'undefined') {
-      events.forEach(ev => window.addEventListener(ev, handleActivity, { passive: true }));
+      window.addEventListener('storage', handleStorageSync);
     }
 
     return () => {
-      if (idleTimer) clearTimeout(idleTimer);
+      isDisposed = true;
+      clearIdleTimer();
+      if (typeof document !== 'undefined') {
+        IDLE_ACTIVITY_EVENTS.forEach(ev =>
+          document.removeEventListener(ev, recordActivity, { capture: true })
+        );
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       if (typeof window !== 'undefined') {
-        events.forEach(ev => window.removeEventListener(ev, handleActivity));
+        window.removeEventListener('storage', handleStorageSync);
       }
     };
-  }, [user, profile, hotel?.settings?.security?.sessionTimeoutMinutes, signOut]);
+  }, [user?.uid, profile?.uid, configuredTimeoutMinutes, signOut]);
 
   // 6. Real-Time System Settings Listener (propagates SuperAdmin support email & platform settings live to all accounts)
   useEffect(() => {

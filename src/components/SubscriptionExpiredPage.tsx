@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { doc, onSnapshot, addDoc, collection, query, where, getDocs, setDoc, updateDoc, getDoc } from 'firebase/firestore';
-import { db, auth, handleFirestoreError } from '../firebase';
+import { db, handleFirestoreError } from '../firebase';
 import { database } from '../utils/database';
 import { useAuth } from '../contexts/AuthContext';
 import { SystemSettings, OperationType, TrackingCode, Hotel, GlobalAuditLog, PlanType } from '../types';
@@ -20,7 +20,7 @@ import { playNotificationSound } from '../utils/notificationSound';
 import { notifyTrackingCodeRequestAlert, notifyPlatformEvent } from '../services/transactionalEmailClient';
 
 export function SubscriptionExpiredPage() {
-  const { hotel, profile } = useAuth();
+  const { hotel, profile, signOut } = useAuth();
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [isRequesting, setIsRequesting] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -265,7 +265,7 @@ export function SubscriptionExpiredPage() {
                   Request Renewal
                 </button>
                 <button 
-                  onClick={() => auth.signOut()}
+                  onClick={() => void signOut()}
                   className="bg-zinc-800 text-zinc-50 font-bold py-3 rounded-xl hover:bg-zinc-700 transition-all active:scale-95 flex items-center justify-center gap-2"
                 >
                   <ArrowLeft size={20} />

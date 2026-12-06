@@ -37,7 +37,7 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
     accountName: '',
   });
 
-  const { user, profile } = useAuth();
+  const { user, profile, signOut } = useAuth();
 
   useEffect(() => {
     if (initialEmail) {
@@ -258,7 +258,7 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
         }
 
         try {
-          const userCredential = await signInWithEmailAndPassword(auth, formData.email, formData.password);
+          const userCredential = await signInWithEmailAndPassword(auth, formData.email.trim(), formData.password);
           try {
             if (typeof localStorage !== 'undefined') {
               localStorage.removeItem(lockoutStorageKey);
@@ -281,7 +281,7 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
             if (verifyResp.status === 403) {
               const errData = await verifyResp.json();
               if (errData.error?.includes('suspended')) {
-                await auth.signOut();
+                await signOut();
                 throw new Error(errData.error);
               }
             }
@@ -385,7 +385,7 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
               }
             }
             if (profileData.status === 'suspended') {
-              await auth.signOut();
+              await signOut();
               throw new Error('Your account has been suspended. Please contact your Hotel Administrator.');
             }
           }
@@ -1034,7 +1034,7 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
           {user && (
             <button
               type="button"
-              onClick={() => auth.signOut()}
+              onClick={() => void signOut()}
               className="block w-full text-zinc-500 text-sm hover:text-white transition-all active:opacity-70"
             >
               Sign out and try another account

@@ -32,7 +32,6 @@ import { useModuleAccess } from './PermissionGuard';
 import { cn } from '../utils';
 import { isModuleEnabled } from '../utils/plans';
 import { hasFinancialVisibility, hasPermission } from '../utils/permissions';
-import { auth } from '../firebase';
 import { toast } from 'sonner';
 
 import { useTranslation } from 'react-i18next';
@@ -40,7 +39,7 @@ import { useTranslation } from 'react-i18next';
 export function Sidebar({ onClose }: { onClose?: () => void }) {
   const navigate = useNavigate();
   const { t } = useTranslation();
-  const { profile, hotel, isSubscriptionActive, systemSettings, setSelectedHotelId, customRoles } = useAuth();
+  const { profile, hotel, isSubscriptionActive, systemSettings, setSelectedHotelId, customRoles, signOut } = useAuth();
   const { settings: liveSettings } = useSettings(hotel?.id);
   const liveFinancialSettings = liveSettings?.financial || hotel?.settings?.financial;
   const { canAccessModule, canAccessPMSModule } = useModuleAccess();
@@ -235,7 +234,7 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
           </a>
         )}
         <button 
-          onClick={() => auth.signOut()}
+          onClick={() => void signOut()}
           className="flex items-center gap-3 px-3 py-2.5 min-h-[42px] w-full text-left rounded-lg hover:bg-red-500/10 hover:text-red-500 transition-all duration-200 active:scale-[0.98]"
         >
           <LogOut size={18} className="shrink-0" />
