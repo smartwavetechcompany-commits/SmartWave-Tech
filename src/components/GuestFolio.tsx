@@ -25,7 +25,10 @@ import { canEditInvoice, canVoidTransaction, canApplyDiscount, canProcessRefund,
 import { showPolicyBlockedToast } from '../utils/policyToast';
 import { useSettings } from '../hooks/useSettings';
 import { ReceiptGenerator, processLedgerTaxes } from './ReceiptGenerator';
-import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
+import {
+  computeReservationTaxAwareDisplay,
+  resolveFnbDebitTaxSplit,
+} from '../utils/receiptStayReconciliation';
 import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 import { DiscountApplication } from './DiscountApplication';
 import { ConfirmModal } from './ConfirmModal';
@@ -1351,13 +1354,29 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
           ).toFixed(2)
         )
       : 0;
+  const ancillaryItemsWithDisplayAmount = folioBreakdown.tier1.ancillaryCharges.map((e) => {
+    const split = resolveFnbDebitTaxSplit(e, hotelWithCatalog, displayedEntries, {
+      allowLiveTaxModeSync:
+        currentReservation.status !== 'checked_out' &&
+        currentReservation.status !== 'no_show' &&
+        currentReservation.status !== 'cancelled',
+    });
+    const displayAmount = split.carriesOwnExclusiveTax
+      ? split.preTaxAmount
+      : e.amount * displayTier1InclusiveRatio;
+    return { entry: e, split, displayAmount };
+  });
+  const displayTier1AncillaryTotal = ancillaryItemsWithDisplayAmount.reduce(
+    (sum, item) => sum + item.displayAmount,
+    0
+  );
   const displayTier1BaseRoomGross = Math.max(
     0,
     Number(
       (
         displayTier1TotalGross -
         displayTier1OverstayGross -
-        folioBreakdown.tier1.ancillaryTotal * displayTier1InclusiveRatio
+        displayTier1AncillaryTotal
       ).toFixed(2)
     )
   );
@@ -2624,15 +2643,17 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                   )}
                   
                   {/* Ancillary services or posted policy penalties list if any */}
-                  {folioBreakdown.tier1.ancillaryCharges.length > 0 ? (
+                  {ancillaryItemsWithDisplayAmount.length > 0 ? (
                     <div className="pt-2 border-t border-zinc-900 space-y-1">
                       <span className="text-[9px] font-bold text-zinc-600 uppercase">
                         {isNoShowOrCancelled ? 'Posted Policy Penalty / Fee' : 'Ancillary Gross Charges'}
                       </span>
-                      {folioBreakdown.tier1.ancillaryCharges.map((e, idx) => (
+                      {ancillaryItemsWithDisplayAmount.map(({ entry: e, split, displayAmount }, idx) => (
                         <div key={idx} className="flex justify-between text-[11px] text-zinc-400 pl-2">
-                          <span className="truncate max-w-[200px]">{e.description}</span>
-                          <span className="font-mono">{formatCurrency(e.amount * displayTier1InclusiveRatio, currency, exchangeRate)}</span>
+                          <span className="truncate max-w-[200px]" title={split.carriesOwnExclusiveTax ? `Bill total ${formatCurrency(e.amount, currency, exchangeRate)} incl. ${formatCurrency(split.embeddedExclusiveTax, currency, exchangeRate)} POS tax` : e.description}>
+                            {e.description}
+                          </span>
+                          <span className="font-mono">{formatCurrency(displayAmount, currency, exchangeRate)}</span>
                         </div>
                       ))}
                     </div>

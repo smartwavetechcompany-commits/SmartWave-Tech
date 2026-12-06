@@ -134,6 +134,26 @@
           }
         }
 
+        function recordBootReloadDiag(reason) {
+          try {
+            var raw = localStorage.getItem('pms_auth_diag_v1');
+            var list = raw ? JSON.parse(raw) : [];
+            if (!Array.isArray(list)) list = [];
+            list.push({
+              reason: 'version/service-worker reload',
+              timestamp: new Date().toISOString(),
+              secondsSinceLastActivity: null,
+              secondsSinceLogin: null,
+              tokenExpiryTime: null,
+              visibility: document.visibilityState || 'unknown',
+              online: typeof navigator !== 'undefined' ? navigator.onLine : null,
+              tabId: sessionStorage.getItem('pms_diag_tab_id') || 'boot_tab',
+              detail: String(reason || 'boot reload')
+            });
+            localStorage.setItem('pms_auth_diag_v1', JSON.stringify(list.slice(-50)));
+          } catch (e) {}
+        }
+
         function attemptSafeRecovery(reason) {
           if (isMounted()) return;
           try {
@@ -141,6 +161,7 @@
             var now = Date.now();
             if (!last || now - last > 30000) {
               sessionStorage.setItem(RELOAD_KEY, String(now));
+              recordBootReloadDiag(reason);
               window.location.reload();
               return;
             }

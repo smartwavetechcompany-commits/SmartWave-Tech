@@ -634,6 +634,278 @@ export function isRoomApplicableTax(tax: Tax): boolean {
   return taxCat !== 'restaurant' && taxCat !== 'f & b' && taxCat !== 'food' && taxCat !== 'service';
 }
 
+const isFnbLedgerBucket = (entry: LedgerEntry): boolean => {
+  const cat = getSafeStr(entry.category).toLowerCase().trim();
+  return (
+    cat === 'f & b' ||
+    cat === 'f&b' ||
+    cat === 'restaurant' ||
+    cat === 'food' ||
+    cat === 'drink' ||
+    cat === 'bar' ||
+    cat === 'beverage'
+  );
+};
+
+export interface FnbDebitTaxSplitResult {
+  grossAmount: number;
+  preTaxAmount: number;
+  embeddedExclusiveTax: number;
+  carriesOwnExclusiveTax: boolean;
+  embeddedTaxByRuleKey: Record<string, number>;
+  unattributedEmbeddedTax: number;
+}
+
+const getTaxRuleMatchKey = (t: Pick<Tax, 'id' | 'name'>): string =>
+  t.id ? `id:${String(t.id)}` : `name:${getSafeStr(t.name).toLowerCase().trim()}`;
+
+const isFnbApplicableTaxRule = (t: Tax): boolean => {
+  const cat = getSafeStr(t.category).toLowerCase().trim();
+  return (
+    cat === '' ||
+    cat === 'all' ||
+    cat === 'restaurant' ||
+    cat === 'f & b' ||
+    cat === 'f&b' ||
+    cat === 'food'
+  );
+};
+
+/**
+ * Pure read-only resolver determining whether a posted F&B debit entry already carries its own
+ * embedded POS exclusive tax (explicit via taxBreakdown/taxAmount/preTaxAmount or unsplit from POS
+ * e.g. "Add More Items") vs requiring folio-level tax calculation.
+ * Never mutates ledger data or changes POS/tax business logic.
+ */
+export function resolveFnbDebitTaxSplit(
+  entry: LedgerEntry,
+  hotel: Hotel | null | undefined,
+  reconciledEntries?: LedgerEntry[],
+  options?: { allowLiveTaxModeSync?: boolean }
+): FnbDebitTaxSplitResult {
+  const grossAmount = Number(entry?.amount) || 0;
+  const zeroResult: FnbDebitTaxSplitResult = {
+    grossAmount,
+    preTaxAmount: grossAmount,
+    embeddedExclusiveTax: 0,
+    carriesOwnExclusiveTax: false,
+    embeddedTaxByRuleKey: {},
+    unattributedEmbeddedTax: 0,
+  };
+
+  if (!entry || entry.type !== 'debit' || isRateAdjustmentEntry(entry) || !isFnbLedgerBucket(entry)) {
+    return zeroResult;
+  }
+  if (grossAmount <= 0.005) {
+    return zeroResult;
+  }
+
+  const allowLiveTaxModeSync = options?.allowLiveTaxModeSync ?? true;
+  const allTaxes = hotel?.taxes || [];
+
+  // Check 1: If a separate category:'tax' ledger debit was posted alongside this F&B charge,
+  // `entry.amount` is already the pre-tax base and ledger tax entries handle its tax.
+  const eDesc = getSafeStr(entry.description).toLowerCase().trim();
+  const eTime = entry.timestamp ? parseTimestampToDate(entry.timestamp).getTime() : NaN;
+  if (reconciledEntries && reconciledEntries.length > 0 && eDesc) {
+    const hasSeparateLedgerTax = reconciledEntries.some((t) => {
+      if (t.type !== 'debit' || getSafeStr(t.category).toLowerCase() !== 'tax') return false;
+      const tDesc = getSafeStr(t.description).toLowerCase();
+      const forIdx = tDesc.lastIndexOf(' for ');
+      if (forIdx === -1) return false;
+      const parentDesc = tDesc.slice(forIdx + 5).trim();
+      if (!parentDesc) return false;
+      const exactMatch = parentDesc === eDesc;
+      const fuzzyMatch = parentDesc.includes(eDesc) || eDesc.includes(parentDesc);
+      if (!exactMatch && !fuzzyMatch) return false;
+
+      if (entry.timestamp && t.timestamp) {
+        if (entry.timestamp === t.timestamp) return true;
+        const tTime = parseTimestampToDate(t.timestamp).getTime();
+        if (!isNaN(eTime) && !isNaN(tTime)) {
+          return Math.abs(eTime - tTime) < 5000;
+        }
+      }
+      return exactMatch;
+    });
+    if (hasSeparateLedgerTax) {
+      return zeroResult;
+    }
+  }
+
+  const activeFnbExclusiveTaxes = allTaxes.filter(
+    (t) =>
+      getSafeStr(t.status).toLowerCase().trim() === 'active' &&
+      (Number(t.percentage) || 0) > 0 &&
+      !t.isInclusive &&
+      isFnbApplicableTaxRule(t)
+  );
+
+  const allocateAcrossActiveFnbTaxes = (
+    totalTaxToAllocate: number
+  ): { byKey: Record<string, number>; unattributed: number } => {
+    const byKey: Record<string, number> = {};
+    if (totalTaxToAllocate <= 0.005) return { byKey, unattributed: 0 };
+    if (activeFnbExclusiveTaxes.length === 0) {
+      return { byKey, unattributed: Number(totalTaxToAllocate.toFixed(2)) };
+    }
+    const pctSum = activeFnbExclusiveTaxes.reduce((s, t) => s + (Number(t.percentage) || 0), 0);
+    if (pctSum <= 0) {
+      return { byKey, unattributed: Number(totalTaxToAllocate.toFixed(2)) };
+    }
+    let remaining = Number(totalTaxToAllocate.toFixed(2));
+    activeFnbExclusiveTaxes.forEach((t, idx) => {
+      const key = getTaxRuleMatchKey(t);
+      const share =
+        idx === activeFnbExclusiveTaxes.length - 1
+          ? Number(remaining.toFixed(2))
+          : Number(((totalTaxToAllocate * (Number(t.percentage) || 0)) / pctSum).toFixed(2));
+      remaining = Number((remaining - share).toFixed(2));
+      byKey[key] = Number(((byKey[key] || 0) + share).toFixed(2));
+    });
+    return { byKey, unattributed: 0 };
+  };
+
+  const entryTaxBreakdown = Array.isArray((entry as any).taxBreakdown)
+    ? ((entry as any).taxBreakdown as Array<Record<string, any>>)
+    : [];
+  const totalOrderAmt = Number((entry as any).totalOrderAmount) || 0;
+  const orderScale =
+    totalOrderAmt > 0.01 && Math.abs(grossAmount - totalOrderAmt) > 0.05
+      ? grossAmount / totalOrderAmt
+      : 1;
+
+  // Check 2A: Explicit taxBreakdown metadata (primary POS path from FandB.tsx)
+  if (entryTaxBreakdown.length > 0) {
+    const embeddedTaxByRuleKey: Record<string, number> = {};
+    let unattributedEmbeddedTax = 0;
+    let totalExcl = 0;
+
+    for (const tb of entryTaxBreakdown) {
+      if (tb?.isInclusive) continue;
+      const rawAmt = Number(tb?.amount) || 0;
+      if (rawAmt <= 0.005) continue;
+      const scaledAmt = Number((rawAmt * orderScale).toFixed(2));
+      const tbName = getSafeStr(tb?.name).toLowerCase().trim();
+      const matchedRule = allTaxes.find(
+        (t) =>
+          (tb?.id && t.id && String(t.id) === String(tb.id)) ||
+          (tbName && getSafeStr(t.name).toLowerCase().trim() === tbName)
+      );
+
+      if (matchedRule && allowLiveTaxModeSync && matchedRule.isInclusive) {
+        continue;
+      }
+
+      if (
+        matchedRule &&
+        getSafeStr(matchedRule.status).toLowerCase().trim() === 'active' &&
+        !matchedRule.isInclusive &&
+        (Number(matchedRule.percentage) || 0) > 0
+      ) {
+        const key = getTaxRuleMatchKey(matchedRule);
+        embeddedTaxByRuleKey[key] = Number(((embeddedTaxByRuleKey[key] || 0) + scaledAmt).toFixed(2));
+        totalExcl += scaledAmt;
+      } else {
+        unattributedEmbeddedTax = Number((unattributedEmbeddedTax + scaledAmt).toFixed(2));
+        totalExcl += scaledAmt;
+      }
+    }
+
+    totalExcl = Math.min(grossAmount, Number(totalExcl.toFixed(2)));
+    if (totalExcl > 0.005) {
+      return {
+        grossAmount,
+        preTaxAmount: Math.max(0, Number((grossAmount - totalExcl).toFixed(2))),
+        embeddedExclusiveTax: totalExcl,
+        carriesOwnExclusiveTax: true,
+        embeddedTaxByRuleKey,
+        unattributedEmbeddedTax,
+      };
+    }
+    return zeroResult;
+  }
+
+  // Check 2B: Explicit taxAmount metadata
+  const explicitTaxAmt = Number((entry as any).taxAmount);
+  if (Number.isFinite(explicitTaxAmt) && explicitTaxAmt > 0.005) {
+    const scaledTax = Math.min(grossAmount, Number((explicitTaxAmt * orderScale).toFixed(2)));
+    if (!allowLiveTaxModeSync || activeFnbExclusiveTaxes.length > 0) {
+      const { byKey, unattributed } = allocateAcrossActiveFnbTaxes(scaledTax);
+      return {
+        grossAmount,
+        preTaxAmount: Math.max(0, Number((grossAmount - scaledTax).toFixed(2))),
+        embeddedExclusiveTax: scaledTax,
+        carriesOwnExclusiveTax: true,
+        embeddedTaxByRuleKey: byKey,
+        unattributedEmbeddedTax: unattributed,
+      };
+    }
+  }
+
+  // Check 2C: Explicit preTaxAmount metadata (e.g. Charge-to-Room in FandB.tsx)
+  const explicitPreTax = Number((entry as any).preTaxAmount);
+  if (Number.isFinite(explicitPreTax) && explicitPreTax > 0.005) {
+    const refTotal = totalOrderAmt > 0.01 ? totalOrderAmt : grossAmount;
+    if (refTotal > explicitPreTax + 0.01) {
+      const preTax = Math.min(
+        grossAmount,
+        Number((explicitPreTax * (grossAmount / refTotal)).toFixed(2))
+      );
+      const excl = Number((grossAmount - preTax).toFixed(2));
+      if (excl > 0.005 && (!allowLiveTaxModeSync || activeFnbExclusiveTaxes.length > 0)) {
+        const { byKey, unattributed } = allocateAcrossActiveFnbTaxes(excl);
+        return {
+          grossAmount,
+          preTaxAmount: preTax,
+          embeddedExclusiveTax: excl,
+          carriesOwnExclusiveTax: true,
+          embeddedTaxByRuleKey: byKey,
+          unattributedEmbeddedTax: unattributed,
+        };
+      }
+    }
+    return zeroResult;
+  }
+
+  // Check 3: Unsplit POS F&B entry (e.g. "Add More Items" in FandB.tsx or POS Bill without metadata)
+  const refLower = getSafeStr((entry as any).referenceId).toLowerCase();
+  const isPosFnbEntry = Boolean(
+    (entry as any).skipAutomaticTax === true ||
+      (entry as any).billNumber ||
+      (entry as any).outletName ||
+      getSafeStr((entry as any).settlementSource).toLowerCase() === 'f&b outlet' ||
+      (entry as any).totalOrderAmount !== undefined ||
+      eDesc.includes('f & b order additional items') ||
+      eDesc.includes('f&b order additional items') ||
+      eDesc.includes('f&b charge') ||
+      eDesc.includes('f & b charge') ||
+      eDesc.includes('(bill #') ||
+      refLower.includes('_add_')
+  );
+
+  if (isPosFnbEntry && activeFnbExclusiveTaxes.length > 0) {
+    const pctSum = activeFnbExclusiveTaxes.reduce((s, t) => s + (Number(t.percentage) || 0), 0);
+    if (pctSum > 0) {
+      const preTax = Number((grossAmount / (1 + pctSum / 100)).toFixed(2));
+      const excl = Math.max(0, Number((grossAmount - preTax).toFixed(2)));
+      if (excl > 0.005) {
+        const { byKey } = allocateAcrossActiveFnbTaxes(excl);
+        return {
+          grossAmount,
+          preTaxAmount: preTax,
+          embeddedExclusiveTax: excl,
+          carriesOwnExclusiveTax: true,
+          embeddedTaxByRuleKey: byKey,
+          unattributedEmbeddedTax: 0,
+        };
+      }
+    }
+  }
+
+  return zeroResult;
+}
+
 const isLinkedRoomCreditAllocationEntry = (e: LedgerEntry): boolean => {
   const desc = getSafeStr(e.description).toLowerCase();
   return desc.includes('linked room') || desc.includes('master credit applied');
@@ -661,6 +933,7 @@ export interface ReceiptFinancialSummaryResult {
   unpostedOverstayNights: number;
   overstayNightlyRate: number;
   unpostedLiveOverstayAmount: number;
+  fnbEmbeddedExclusiveTax: number;
   subtotal: number;
   taxBreakdown: ReceiptTaxBreakdownItem[];
   taxTotal: number;
@@ -929,6 +1202,29 @@ export function computeReceiptFinancialSummary(params: {
     }
   }
 
+  // Separate out embedded POS exclusive taxes already carried inside F&B debits so
+  // room+F&B subtotal is pre-tax and F&B bills are never double-taxed on receipts/folios/dashboards.
+  const embeddedFnbTaxByRuleKey: Record<string, number> = {};
+  let totalFnbEmbeddedExclTax = 0;
+  let totalUnattributedFnbEmbeddedExclTax = 0;
+  let totalFnbSelfTaxedPreTaxBase = 0;
+  if (type !== 'restaurant' && !isNoShowOrCancelledRes) {
+    for (const e of debits) {
+      if (isRateAdjustmentEntry(e) || !isFnbLedgerBucket(e)) continue;
+      const split = resolveFnbDebitTaxSplit(e, hotel, reconciledEntries, { allowLiveTaxModeSync });
+      if (!split.carriesOwnExclusiveTax) continue;
+      totalFnbEmbeddedExclTax += split.embeddedExclusiveTax;
+      totalFnbSelfTaxedPreTaxBase += split.preTaxAmount;
+      totalUnattributedFnbEmbeddedExclTax += split.unattributedEmbeddedTax;
+      for (const [k, v] of Object.entries(split.embeddedTaxByRuleKey)) {
+        embeddedFnbTaxByRuleKey[k] = Number(((embeddedFnbTaxByRuleKey[k] || 0) + v).toFixed(2));
+      }
+    }
+    totalFnbEmbeddedExclTax = Number(totalFnbEmbeddedExclTax.toFixed(2));
+    totalUnattributedFnbEmbeddedExclTax = Number(totalUnattributedFnbEmbeddedExclTax.toFixed(2));
+    totalFnbSelfTaxedPreTaxBase = Number(totalFnbSelfTaxedPreTaxBase.toFixed(2));
+  }
+
   const totalChargeDebits = chargeDebits.reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
   const postedTransferDebits = debits
     .filter((e) => {
@@ -945,6 +1241,7 @@ export function computeReceiptFinancialSummary(params: {
           (
             folioSummary.grossTotal -
             folioSummary.exclusiveTaxes -
+            totalFnbEmbeddedExclTax -
             staleMergedExclusiveTax -
             postedTransferDebits +
             unpostedRoomBase +
@@ -959,6 +1256,7 @@ export function computeReceiptFinancialSummary(params: {
             totalChargeDebits -
             folioSummary.rateAdjustmentIncreases -
             totalExclusiveTaxDebits -
+            totalFnbEmbeddedExclTax -
             postedTransferDebits +
             unpostedRoomBase +
             unpostedLiveOverstayAmount
@@ -982,7 +1280,7 @@ export function computeReceiptFinancialSummary(params: {
       const ct = getSafeStr(e.chargeType).toLowerCase().trim();
       if (cat === 'tax' || cat === 'refund' || cat === 'transfer' || cat === 'city_ledger') return false;
       if (cat === 'room' || ct === 'room_rate' || ct === 'overstay' || ct === 'stay_extension' || ct === 'extension') return false;
-      if (cat === 'f & b' || cat === 'f&b' || cat === 'restaurant' || cat === 'food' || cat === 'drink' || cat === 'bar') return false;
+      if (isFnbLedgerBucket(e)) return false;
       return true;
     })
     .map((e) => getSafeStr(e.description).toLowerCase().trim())
@@ -1013,18 +1311,7 @@ export function computeReceiptFinancialSummary(params: {
     Number((postedRoomNonTaxSum + postedRoomInclusiveTaxSum + unpostedRoomTaxBase).toFixed(2))
   );
   const postedFnbNonTaxSum = debits
-    .filter((e) => {
-      if (isRateAdjustmentEntry(e)) return false;
-      const cat = getSafeStr(e.category).toLowerCase().trim();
-      return (
-        cat === 'f & b' ||
-        cat === 'f&b' ||
-        cat === 'restaurant' ||
-        cat === 'food' ||
-        cat === 'drink' ||
-        cat === 'bar'
-      );
-    })
+    .filter((e) => !isRateAdjustmentEntry(e) && isFnbLedgerBucket(e))
     .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
   const postedFnbInclusiveTaxSum = processedEntries
     .filter((e) => {
@@ -1039,7 +1326,10 @@ export function computeReceiptFinancialSummary(params: {
   const fbSubtotal =
     type === 'restaurant'
       ? subtotal
-      : Math.max(0, Number((postedFnbNonTaxSum + postedFnbInclusiveTaxSum).toFixed(2)));
+      : Math.max(
+          0,
+          Number((postedFnbNonTaxSum - totalFnbEmbeddedExclTax + postedFnbInclusiveTaxSum).toFixed(2))
+        );
   const serviceOnlySubtotal =
     type === 'restaurant'
       ? 0
@@ -1065,22 +1355,35 @@ export function computeReceiptFinancialSummary(params: {
     const taxNameLower = getSafeStr(tax.name).toLowerCase();
     const taxCat = getSafeStr(tax.category).toLowerCase().trim();
     const pct = Number(tax.percentage) || 0;
+    const taxRuleKey = getTaxRuleMatchKey(tax);
+    const embeddedFnbTaxForThisTax =
+      type !== 'restaurant' && !tax.isInclusive
+        ? Number((embeddedFnbTaxByRuleKey[taxRuleKey] || 0).toFixed(2))
+        : 0;
+    const fnbPreTaxToExclude =
+      type !== 'restaurant' && !tax.isInclusive
+        ? totalFnbSelfTaxedPreTaxBase
+        : 0;
     const rawApplicableSubtotal =
       taxCat === 'room'
         ? roomOnlySubtotal
-        : taxCat === 'restaurant' || taxCat === 'f & b' || taxCat === 'food'
-          ? fbSubtotal
+        : taxCat === 'restaurant' || taxCat === 'f & b' || taxCat === 'f&b' || taxCat === 'food'
+          ? Math.max(0, Number((fbSubtotal - fnbPreTaxToExclude).toFixed(2)))
           : taxCat === 'service'
             ? serviceOnlySubtotal
-            : subtotal;
+            : Math.max(0, Number((subtotal - fnbPreTaxToExclude).toFixed(2)));
     const reducesTaxableBase =
       allowLiveTaxModeSync &&
       totalDiscounts > 0.01 &&
       tax.discountReducesTaxableBase !== false;
+    const nonPreTaxedDiscountRatio =
+      rawApplicableSubtotal > 0 && fnbPreTaxToExclude > 0 && (taxCat === 'all' || !taxCat)
+        ? Math.max(0, (rawApplicableSubtotal - totalDiscounts) / rawApplicableSubtotal)
+        : discountRatio;
     const applicableSubtotal = reducesTaxableBase
       ? taxCat === 'all' || !taxCat
-        ? Math.max(0, Number((subtotal - totalDiscounts).toFixed(2)))
-        : Math.max(0, Number((rawApplicableSubtotal * discountRatio).toFixed(2)))
+        ? Math.max(0, Number((rawApplicableSubtotal - totalDiscounts).toFixed(2)))
+        : Math.max(0, Number((rawApplicableSubtotal * nonPreTaxedDiscountRatio).toFixed(2)))
       : rawApplicableSubtotal;
 
     if (totalTaxDebits > 0) {
@@ -1128,7 +1431,7 @@ export function computeReceiptFinancialSummary(params: {
                   ).toFixed(2)
                 )
               : 0;
-          amount = addedExcl;
+          amount = Number((embeddedFnbTaxForThisTax + addedExcl).toFixed(2));
           unpostedRoomExclusiveTax += addedExcl;
           if (reducesTaxableBase) {
             const fullTaxEst = Number((rawApplicableSubtotal * (pct / 100)).toFixed(2));
@@ -1136,7 +1439,8 @@ export function computeReceiptFinancialSummary(params: {
             taxSyncAdjustment += Number((reducedTaxEst - fullTaxEst).toFixed(2));
           }
         } else {
-          const totalExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          const nonPreTaxedExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          const totalExcl = Number((nonPreTaxedExcl + embeddedFnbTaxForThisTax).toFixed(2));
           const unpostedPart =
             (type === 'corporate' || type === 'comprehensive') &&
             unpostedRoomTaxBase > 0 &&
@@ -1148,7 +1452,8 @@ export function computeReceiptFinancialSummary(params: {
                   ).toFixed(2)
                 )
               : 0;
-          const postedPart = Math.max(0, Number((totalExcl - unpostedPart).toFixed(2)));
+          // Only add missing non-pre-taxed portion: embeddedFnbTaxForThisTax is already included in folioSummary.grossTotal
+          const postedPart = Math.max(0, Number((nonPreTaxedExcl - unpostedPart).toFixed(2)));
           amount = totalExcl;
           unpostedRoomExclusiveTax += unpostedPart;
           missingPostedExclusiveTax += postedPart;
@@ -1160,6 +1465,10 @@ export function computeReceiptFinancialSummary(params: {
             ? matchingExclusiveTaxDebits
             : matchingAllTaxDebits
         ).reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+
+        if (embeddedFnbTaxForThisTax > 0) {
+          amount += embeddedFnbTaxForThisTax;
+        }
 
         const baseUnpostedExcl =
           (type === 'corporate' || type === 'comprehensive') &&
@@ -1199,7 +1508,8 @@ export function computeReceiptFinancialSummary(params: {
             (e) => !getSafeStr(e.description).includes(`(${pct}%)`)
           );
         if (allowLiveTaxModeSync && !tax.isInclusive && pct > 0) {
-          const targetExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          const nonPreTaxedTargetExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          const targetExcl = Number((nonPreTaxedTargetExcl + embeddedFnbTaxForThisTax).toFixed(2));
           if (reducesTaxableBase || hasRateChangeInLedger) {
             taxSyncAdjustment += Number((targetExcl - amount).toFixed(2));
             amount = targetExcl;
@@ -1241,12 +1551,13 @@ export function computeReceiptFinancialSummary(params: {
         } else if (
           allowLiveTaxModeSync &&
           !hasMergedHiddenExclTaxInLedger &&
-          applicableSubtotal > 0.01
+          (applicableSubtotal > 0.01 || embeddedFnbTaxForThisTax > 0.01)
         ) {
           // Active stay with Exclusive tax rule and ZERO posted exclusive tax entries in ledger
           // (e.g., Night 1 posted at pre-tax rate ₦141,500 + Night 2 unposted ₦141,500):
-          // apply Exclusive tax consistently across both posted & unposted taxable charges.
-          const totalExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          // apply Exclusive tax to non-pre-taxed charges + preserve F&B embedded tax once.
+          const nonPreTaxedExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          const totalExcl = Number((nonPreTaxedExcl + embeddedFnbTaxForThisTax).toFixed(2));
           const unpostedPart =
             (type === 'corporate' || type === 'comprehensive') &&
             unpostedRoomTaxBase > 0 &&
@@ -1258,17 +1569,19 @@ export function computeReceiptFinancialSummary(params: {
                   ).toFixed(2)
                 )
               : 0;
-          const postedPart = Math.max(0, Number((totalExcl - unpostedPart).toFixed(2)));
+          const postedPart = Math.max(0, Number((nonPreTaxedExcl - unpostedPart).toFixed(2)));
           amount = totalExcl;
           unpostedRoomExclusiveTax += unpostedPart;
           missingPostedExclusiveTax += postedPart;
         } else if (hasMergedHiddenTaxInLedger || folioSummary.grossTotal > 0.01) {
           // Historical checked-out stay or hidden merged exclusive tax: only compute on unposted booked/overstay nights
+          // while preserving any embedded exclusive tax already extracted from POS F&B debits
+          let addedExcl = 0;
           if (unpostedRoomTaxBase > 0 && isRoomApplicableTax(tax)) {
-            const addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
-            amount = addedExcl;
+            addedExcl = Number((unpostedRoomTaxBase * (pct / 100)).toFixed(2));
             unpostedRoomExclusiveTax += addedExcl;
           }
+          amount = Number((embeddedFnbTaxForThisTax + addedExcl).toFixed(2));
           if (hasMergedHiddenExclTaxInLedger && reducesTaxableBase) {
             const fullTaxEst = Number((rawApplicableSubtotal * (pct / 100)).toFixed(2));
             const reducedTaxEst = Number((applicableSubtotal * (pct / 100)).toFixed(2));
@@ -1305,13 +1618,15 @@ export function computeReceiptFinancialSummary(params: {
           const overstayTaxAmount = tax.isInclusive
             ? overstayCharge - overstayCharge / (1 + pct / 100)
             : overstayCharge * (pct / 100);
-          amount = Number((baseTaxAmount + overstayTaxAmount).toFixed(2));
+          amount = Number((baseTaxAmount + overstayTaxAmount + embeddedFnbTaxForThisTax).toFixed(2));
         } else if (tax.isInclusive) {
           amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
         } else if (type === 'restaurant' || applicableSubtotal > unpostedRoomTaxBase + 0.01) {
-          amount = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          amount = Number((applicableSubtotal * (pct / 100) + embeddedFnbTaxForThisTax).toFixed(2));
         } else if (isRoomApplicableTax(tax)) {
-          amount = Number((applicableSubtotal * (pct / 100)).toFixed(2));
+          amount = Number((applicableSubtotal * (pct / 100) + embeddedFnbTaxForThisTax).toFixed(2));
+        } else if (embeddedFnbTaxForThisTax > 0) {
+          amount = embeddedFnbTaxForThisTax;
         }
       }
 
@@ -1339,7 +1654,13 @@ export function computeReceiptFinancialSummary(params: {
         : 0;
     if (otherTaxAmount > 0.01) {
       exclusiveTaxTotal += otherTaxAmount;
+      taxTotal += otherTaxAmount;
     }
+  }
+  if (totalUnattributedFnbEmbeddedExclTax > 0.005) {
+    otherTaxAmount = Number((otherTaxAmount + totalUnattributedFnbEmbeddedExclTax).toFixed(2));
+    exclusiveTaxTotal += totalUnattributedFnbEmbeddedExclTax;
+    taxTotal += totalUnattributedFnbEmbeddedExclTax;
   }
 
   unpostedRoomExclusiveTax = Number(unpostedRoomExclusiveTax.toFixed(2));
@@ -1474,6 +1795,7 @@ export function computeReceiptFinancialSummary(params: {
     unpostedOverstayNights,
     overstayNightlyRate,
     unpostedLiveOverstayAmount,
+    fnbEmbeddedExclusiveTax: totalFnbEmbeddedExclTax,
     subtotal,
     taxBreakdown,
     taxTotal: Number(taxTotal.toFixed(2)),
@@ -1655,19 +1977,6 @@ const isRoomLedgerBucket = (entry: LedgerEntry): boolean => {
     ct === 'overstay' ||
     ct === 'stay_extension' ||
     ct === 'extension'
-  );
-};
-
-const isFnbLedgerBucket = (entry: LedgerEntry): boolean => {
-  const cat = getSafeStr(entry.category).toLowerCase().trim();
-  return (
-    cat === 'f & b' ||
-    cat === 'f&b' ||
-    cat === 'restaurant' ||
-    cat === 'food' ||
-    cat === 'drink' ||
-    cat === 'bar' ||
-    cat === 'beverage'
   );
 };
 
@@ -1884,7 +2193,7 @@ export function computeMonthlySalesReportRows(params: {
           s.unpostedLiveOverstayAmount +
           s.totalRateAdjustments
       );
-      rawFb = Math.max(0, postedFnbNonTax + postedFnbInclTax);
+      rawFb = Math.max(0, postedFnbNonTax - s.fnbEmbeddedExclusiveTax + postedFnbInclTax);
       rawOther = Math.max(0, postedOtherNonTax + postedOtherInclTax);
 
       // Zero-ledger reservation fallback: entire pre-tax + inclusive base is room revenue

@@ -2,6 +2,7 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { errorService, ErrorSeverity } from '../services/errorService';
 import { AlertCircle, RotateCcw, Home } from 'lucide-react';
+import { recordAuthDiagnostic } from '../utils/authDiagnosticLog';
 
 interface Props {
   children: ReactNode;
@@ -31,6 +32,9 @@ export class GlobalErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     this.setState({ errorInfo });
+    recordAuthDiagnostic('error-boundary reset', {
+      detail: `GlobalErrorBoundary caught: ${error?.name || 'Error'}: ${(error?.message || '').slice(0, 120)}`,
+    });
     console.error('[GlobalErrorBoundary] Caught unexpected view crash:', error?.message || error);
     errorService.handleError(error, {
       module: 'ComponentBoundary',
@@ -44,6 +48,9 @@ export class GlobalErrorBoundary extends Component<Props, State> {
   };
 
   private handleGoHome = () => {
+    recordAuthDiagnostic('error-boundary reset', {
+      detail: 'GlobalErrorBoundary handleGoHome full navigation to /',
+    });
     this.setState({ hasError: false, error: null, errorInfo: null });
     window.location.href = '/';
   };

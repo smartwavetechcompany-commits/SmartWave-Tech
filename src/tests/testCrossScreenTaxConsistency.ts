@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import {
+  computeMonthlySalesReportRows,
   computeReceiptFinancialSummary,
   computeReservationTaxAwareDisplay,
   processLedgerTaxes,
   reconcileMissingRoomInclusiveTaxes,
+  resolveFnbDebitTaxSplit,
 } from '../utils/receiptStayReconciliation.ts';
 import {
   computeEmailFinancialBreakdown,
@@ -443,7 +445,8 @@ runTest('8. #JEPOKK4E 12:01 partial exclusive tax (Night 1 untaxed + F&B 10,750 
     },
   ];
 
-  // 8A: Applicability = 'all' -> matches 10:47 baseline (VAT 22,031.25, Total 315,781.25, Balance 300,000.25)
+  // 8A: Applicability = 'all' -> 1x Beans (Bill #FB-20261205-1902) already carries N750 POS VAT inside N10,750:
+  // Room base 283,000 (VAT 21,225) + F&B pre-tax 10,000 (VAT 750) = Subtotal 293,000, VAT 21,975, Grand Total 314,975, Balance 299,194
   const hotelAll = makeHotelWithTax({ isInclusive: false, category: 'all' });
   const res = buildJepokk4eReservation();
 
@@ -455,28 +458,26 @@ runTest('8. #JEPOKK4E 12:01 partial exclusive tax (Night 1 untaxed + F&B 10,750 
     ledgerEntries: partialTaxLedger,
   });
 
-  assert.equal(receiptAll.subtotal, 293750);
-  assert.equal(receiptAll.exclusiveTaxTotal, 22031.25);
-  assert.equal(receiptAll.grandTotal, 315781.25);
-  assert.equal(receiptAll.balance, 300000.25);
+  assert.equal(receiptAll.subtotal, 293000);
+  assert.equal(receiptAll.exclusiveTaxTotal, 21975);
+  assert.equal(receiptAll.grandTotal, 314975);
+  assert.equal(receiptAll.balance, 299194);
 
-  assert.equal(displayAll.exclusiveTaxTotal, 22031.25);
-  assert.equal(displayAll.netStayCharges, 315781.25);
-  assert.equal(displayAll.balance, 300000.25);
-  assert.equal(Math.round(displayAll.balance), 300000);
-  assert.equal(Math.round(displayAll.netStayCharges), 315781);
+  assert.equal(displayAll.exclusiveTaxTotal, 21975);
+  assert.equal(displayAll.netStayCharges, 314975);
+  assert.equal(displayAll.balance, 299194);
 
-  assert.equal(emailAll.originalAmount, 315781.25);
-  assert.equal(emailAll.netPayableAmount, 315781.25);
-  assert.equal(emailAll.remainingBalance, 300000.25);
+  assert.equal(emailAll.originalAmount, 314975);
+  assert.equal(emailAll.netPayableAmount, 314975);
+  assert.equal(emailAll.remainingBalance, 299194);
 
   // Settle Payment breakdown math check
   const settleTaxes = Number((displayAll.exclusiveTaxTotal + displayAll.inclusiveTaxTotal).toFixed(2));
   const settlePayments = displayAll.netPaid;
   const settleTotalCharges = Number((displayAll.balance + settlePayments).toFixed(2));
   const settlePrincipal = Number((settleTotalCharges - settleTaxes).toFixed(2));
-  assert.equal(settlePrincipal, 293750);
-  assert.equal(settleTaxes, 22031.25);
+  assert.equal(settlePrincipal, 293000);
+  assert.equal(settleTaxes, 21975);
   assert.equal(settlePayments, 15781);
   assert.equal(Number((settlePrincipal + settleTaxes - settlePayments).toFixed(2)), displayAll.balance);
 
@@ -563,6 +564,166 @@ runTest('9. Mixed [Inclusive] Night 1 + Exclusive Night 2 ledger debits under ac
   assert.equal(display.balance, 304225);
   assert.equal(email.netPayableAmount, 304225);
   assert.equal(email.remainingBalance, 304225);
+});
+
+runTest('10. Francis Royce Dec 6 10:39 full case (2x Beans = 20,000 + 1,500 POS VAT, 2 nights room = 283,000 + 21,225 VAT): exact Subtotal 303,000 / VAT 22,725 / Total 325,725 / Balance 309,944 across all screens + Monthly Report', () => {
+  const hotel = makeHotelWithTax({ isInclusive: false, category: 'all', discountsReduceTaxableBase: true });
+  const res = buildJepokk4eReservation();
+  const fullDec6Ledger: LedgerEntry[] = [
+    ...night1OnlyLedger,
+    {
+      id: 'le-fb-1',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'F & B',
+      amount: 10750,
+      preTaxAmount: 10000,
+      taxAmount: 750,
+      totalOrderAmount: 10750,
+      billNumber: 'FB-20261205-1902',
+      outletName: 'Main Restaurant',
+      settlementSource: 'F&B Outlet',
+      skipAutomaticTax: true,
+      taxBreakdown: [{ id: 'tax-vat', name: 'VAT', percentage: 7.5, amount: 750, isInclusive: false }],
+      description: 'Main Restaurant — F&B Charge (Bill #FB-20261205-1902): 1x Beans',
+      referenceId: 'order-fb-1',
+      timestamp: '2026-12-05T10:43:00.000Z',
+    } as LedgerEntry,
+    {
+      id: 'le-dep-pay',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'credit',
+      category: 'payment',
+      paymentMethod: 'deposit',
+      amount: 15781,
+      description: 'Paid from Guest Account Deposit',
+      timestamp: '2026-12-05T11:26:00.000Z',
+    },
+    {
+      id: 'le-night-2',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'room',
+      chargeType: 'stay_extension',
+      amount: 141500,
+      description: 'Nightly Room Charge [Extension]: 309 (Night of Dec 05, 2026) (Night 2 of 2)',
+      referenceId: 'JEPOKK4E_RES_NIGHT_2',
+      timestamp: '2026-12-05T11:45:00.000Z',
+    },
+    {
+      id: 'le-night-2-vat',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'tax',
+      amount: 10612.5,
+      description: 'VAT (7.5%) for Nightly Room Charge [Extension]: 309 (Night of Dec 05, 2026) (Night 2 of 2)',
+      timestamp: '2026-12-05T11:45:00.000Z',
+    },
+    {
+      // Add More Items path (FandB.tsx:1731): unsplit gross debit without billNumber/taxBreakdown
+      id: 'le-fb-2-add',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'F & B',
+      amount: 10750,
+      description: 'F & B Order Additional Items (Room 309): 1x beans',
+      referenceId: 'order-fb-1_ADD_1765017420000',
+      timestamp: '2026-12-06T10:37:00.000Z',
+    },
+  ];
+
+  // Per-entry F&B split helper
+  const split1 = resolveFnbDebitTaxSplit(fullDec6Ledger[1], hotel, fullDec6Ledger);
+  const split2 = resolveFnbDebitTaxSplit(fullDec6Ledger[5], hotel, fullDec6Ledger);
+  assert.equal(split1.carriesOwnExclusiveTax, true);
+  assert.equal(split1.preTaxAmount, 10000);
+  assert.equal(split1.embeddedExclusiveTax, 750);
+  assert.equal(split2.carriesOwnExclusiveTax, true);
+  assert.equal(split2.preTaxAmount, 10000);
+  assert.equal(split2.embeddedExclusiveTax, 750);
+
+  // Receipt, Folio/FrontDesk/GuestProfile/Dashboard, Email, Monthly Report
+  const receipt = runReceiptSummary(hotel, res, fullDec6Ledger);
+  const display = computeReservationTaxAwareDisplay(res, hotel, fullDec6Ledger);
+  const email = computeEmailFinancialBreakdown({ hotel, reservation: res, ledgerEntries: fullDec6Ledger });
+  const monthlyRows = computeMonthlySalesReportRows({
+    reservations: [res],
+    hotel,
+    ledgerEntries: fullDec6Ledger,
+  });
+
+  assert.equal(receipt.fnbEmbeddedExclusiveTax, 1500);
+  assert.equal(receipt.subtotal, 303000);
+  assert.equal(receipt.exclusiveTaxTotal, 22725);
+  assert.equal(receipt.grandTotal, 325725);
+  assert.equal(receipt.balance, 309944);
+
+  assert.equal(display.subtotal, 303000);
+  assert.equal(display.exclusiveTaxTotal, 22725);
+  assert.equal(display.netStayCharges, 325725);
+  assert.equal(display.balance, 309944);
+
+  assert.equal(email.originalAmount, 325725);
+  assert.equal(email.netPayableAmount, 325725);
+  assert.equal(email.remainingBalance, 309944);
+
+  assert.equal(monthlyRows.length, 1);
+  assert.equal(monthlyRows[0]['Expected Room Rev'], 283000);
+  assert.equal(monthlyRows[0]['Expected F & B'], 20000);
+  assert.equal(monthlyRows[0].Taxes, 22725);
+  assert.equal(monthlyRows[0]['Total Expected'], 325725);
+  assert.equal(monthlyRows[0]['Actual Paid Collected'], 15781);
+  assert.equal(monthlyRows[0]['Outstanding Balance'], 309944);
+
+  // Zero-ledger-tax active stay (e.g. before Night 2 tax debit) + 2x Beans still produces 303,000 / 22,725 / 325,725
+  const noTaxDebitLedger = fullDec6Ledger.filter((e) => e.category !== 'tax');
+  const rNoTax = runReceiptSummary(hotel, res, noTaxDebitLedger);
+  const dNoTax = computeReservationTaxAwareDisplay(res, hotel, noTaxDebitLedger);
+  const eNoTax = computeEmailFinancialBreakdown({ hotel, reservation: res, ledgerEntries: noTaxDebitLedger });
+  assert.equal(rNoTax.subtotal, 303000);
+  assert.equal(rNoTax.exclusiveTaxTotal, 22725);
+  assert.equal(rNoTax.grandTotal, 325725);
+  assert.equal(rNoTax.balance, 309944);
+  assert.equal(dNoTax.netStayCharges, 325725);
+  assert.equal(eNoTax.netPayableAmount, 325725);
+
+  // With room discount (10,000) & discountsReduceTaxableBase: true -> reduces room taxable base only, preserves immutable 1,500 POS VAT
+  const discountedLedger: LedgerEntry[] = [
+    ...fullDec6Ledger,
+    {
+      id: 'le-disc',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      type: 'credit',
+      category: 'discount',
+      amount: 10000,
+      description: 'VIP Discount',
+      timestamp: '2026-12-06T11:00:00.000Z',
+    },
+  ];
+  const rDisc = runReceiptSummary(hotel, res, discountedLedger);
+  const dDisc = computeReservationTaxAwareDisplay(res, hotel, discountedLedger);
+  const eDisc = computeEmailFinancialBreakdown({ hotel, reservation: res, ledgerEntries: discountedLedger });
+  // Taxable room base = 283,000 - 10,000 = 273,000 -> VAT 20,475 + F&B VAT 1,500 = 21,975
+  // Gross stay before discount = 303,000 + 21,975 = 324,975; less 10,000 discount + 15,781 payment = 299,194
+  assert.equal(rDisc.exclusiveTaxTotal, 21975);
+  assert.equal(rDisc.grandTotal, 324975);
+  assert.equal(rDisc.balance, 299194);
+  assert.equal(dDisc.exclusiveTaxTotal, 21975);
+  assert.equal(dDisc.balance, 299194);
+  assert.equal(eDisc.originalAmount, 324975);
+  assert.equal(eDisc.netPayableAmount, 314975);
+  assert.equal(eDisc.remainingBalance, 299194);
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);

@@ -683,6 +683,219 @@ function resolveBookedStayBreakdownWithExclusiveTax(
   };
 }
 
+function isEmailFnbBucket(entry: Record<string, any>): boolean {
+  const cat = String(entry?.category || "").toLowerCase().trim();
+  return (
+    cat === "f & b" ||
+    cat === "f&b" ||
+    cat === "restaurant" ||
+    cat === "food" ||
+    cat === "drink" ||
+    cat === "bar" ||
+    cat === "beverage"
+  );
+}
+
+function getEmailTaxRuleKey(t: Record<string, any>): string {
+  return t?.id ? `id:${String(t.id)}` : `name:${String(t?.name || "").toLowerCase().trim()}`;
+}
+
+function isEmailFnbApplicableTaxRule(t: Record<string, any>): boolean {
+  const cat = String(t?.category || "").toLowerCase().trim();
+  return (
+    cat === "" ||
+    cat === "all" ||
+    cat === "restaurant" ||
+    cat === "f & b" ||
+    cat === "f&b" ||
+    cat === "food"
+  );
+}
+
+function resolveEmailFnbDebitTaxSplit(
+  entry: Record<string, any>,
+  hotel: Record<string, any> | null | undefined,
+  entries: Array<Record<string, any>>,
+  allowLiveTaxModeSync: boolean
+): {
+  preTaxAmount: number;
+  embeddedExclusiveTax: number;
+  carriesOwnExclusiveTax: boolean;
+  embeddedTaxByRuleKey: Record<string, number>;
+} {
+  const grossAmount = toFiniteNumber(entry?.amount) ?? 0;
+  const zero = {
+    preTaxAmount: grossAmount,
+    embeddedExclusiveTax: 0,
+    carriesOwnExclusiveTax: false,
+    embeddedTaxByRuleKey: {} as Record<string, number>,
+  };
+  if (!entry || entry.type !== "debit" || isRateAdjustmentEntry(entry) || !isEmailFnbBucket(entry)) {
+    return zero;
+  }
+  if (grossAmount <= 0.005) return zero;
+
+  const eDesc = String(entry.description || "").toLowerCase().trim();
+  const eTs = entry.timestamp ? new Date(entry.timestamp).getTime() : NaN;
+  if (eDesc) {
+    const hasSeparateLedgerTax = entries.some((t) => {
+      if (t.type !== "debit" || String(t.category || "").toLowerCase() !== "tax") return false;
+      const tDesc = String(t.description || "").toLowerCase();
+      const forIdx = tDesc.lastIndexOf(" for ");
+      if (forIdx === -1) return false;
+      const parentDesc = tDesc.slice(forIdx + 5).trim();
+      if (!parentDesc) return false;
+      const exactMatch = parentDesc === eDesc;
+      const fuzzyMatch = parentDesc.includes(eDesc) || eDesc.includes(parentDesc);
+      if (!exactMatch && !fuzzyMatch) return false;
+      if (entry.timestamp && t.timestamp) {
+        if (entry.timestamp === t.timestamp) return true;
+        const tTs = new Date(t.timestamp).getTime();
+        if (!Number.isNaN(eTs) && !Number.isNaN(tTs)) {
+          return Math.abs(eTs - tTs) < 5000;
+        }
+      }
+      return exactMatch;
+    });
+    if (hasSeparateLedgerTax) return zero;
+  }
+
+  const allTaxes: Array<Record<string, any>> = Array.isArray(hotel?.taxes) ? hotel!.taxes : [];
+  const activeFnbExclTaxes = allTaxes.filter(
+    (t) =>
+      String(t?.status || "").toLowerCase().trim() === "active" &&
+      (toFiniteNumber(t?.percentage) ?? 0) > 0 &&
+      !t?.isInclusive &&
+      isEmailFnbApplicableTaxRule(t)
+  );
+
+  const allocate = (totalAmt: number): Record<string, number> => {
+    const byKey: Record<string, number> = {};
+    const pctSum = activeFnbExclTaxes.reduce((s, t) => s + (toFiniteNumber(t?.percentage) ?? 0), 0);
+    if (pctSum <= 0 || activeFnbExclTaxes.length === 0) return byKey;
+    let remaining = round2(totalAmt);
+    activeFnbExclTaxes.forEach((t, idx) => {
+      const k = getEmailTaxRuleKey(t);
+      const share =
+        idx === activeFnbExclTaxes.length - 1
+          ? round2(remaining)
+          : round2((totalAmt * (toFiniteNumber(t?.percentage) ?? 0)) / pctSum);
+      remaining = Math.max(0, Number((remaining - share).toFixed(2)));
+      byKey[k] = Number(((byKey[k] || 0) + share).toFixed(2));
+    });
+    return byKey;
+  };
+
+  const entryTaxBreakdown = Array.isArray(entry.taxBreakdown) ? entry.taxBreakdown : [];
+  const totalOrderAmt = toFiniteNumber(entry.totalOrderAmount) ?? 0;
+  const orderScale =
+    totalOrderAmt > 0.01 && Math.abs(grossAmount - totalOrderAmt) > 0.05
+      ? grossAmount / totalOrderAmt
+      : 1;
+
+  if (entryTaxBreakdown.length > 0) {
+    const embeddedTaxByRuleKey: Record<string, number> = {};
+    let totalExcl = 0;
+    for (const tb of entryTaxBreakdown) {
+      if (tb?.isInclusive) continue;
+      const rawAmt = toFiniteNumber(tb?.amount) ?? 0;
+      if (rawAmt <= 0.005) continue;
+      const scaledAmt = round2(rawAmt * orderScale);
+      const tbName = String(tb?.name || "").toLowerCase().trim();
+      const matchedRule = allTaxes.find(
+        (t) =>
+          (tb?.id && t?.id && String(t.id) === String(tb.id)) ||
+          (tbName && String(t?.name || "").toLowerCase().trim() === tbName)
+      );
+      if (matchedRule && allowLiveTaxModeSync && matchedRule.isInclusive) continue;
+      if (
+        matchedRule &&
+        String(matchedRule.status || "").toLowerCase().trim() === "active" &&
+        !matchedRule.isInclusive &&
+        (toFiniteNumber(matchedRule.percentage) ?? 0) > 0
+      ) {
+        const k = getEmailTaxRuleKey(matchedRule);
+        embeddedTaxByRuleKey[k] = Number(((embeddedTaxByRuleKey[k] || 0) + scaledAmt).toFixed(2));
+      }
+      totalExcl += scaledAmt;
+    }
+    totalExcl = Math.min(grossAmount, round2(totalExcl));
+    if (totalExcl > 0.005) {
+      return {
+        preTaxAmount: Math.max(0, Number((grossAmount - totalExcl).toFixed(2))),
+        embeddedExclusiveTax: totalExcl,
+        carriesOwnExclusiveTax: true,
+        embeddedTaxByRuleKey,
+      };
+    }
+    return zero;
+  }
+
+  const explicitTaxAmt = toFiniteNumber(entry.taxAmount);
+  if (explicitTaxAmt !== undefined && explicitTaxAmt > 0.005) {
+    const scaledTax = Math.min(grossAmount, round2(explicitTaxAmt * orderScale));
+    if (!allowLiveTaxModeSync || activeFnbExclTaxes.length > 0) {
+      return {
+        preTaxAmount: Math.max(0, Number((grossAmount - scaledTax).toFixed(2))),
+        embeddedExclusiveTax: scaledTax,
+        carriesOwnExclusiveTax: true,
+        embeddedTaxByRuleKey: allocate(scaledTax),
+      };
+    }
+  }
+
+  const explicitPreTax = toFiniteNumber(entry.preTaxAmount);
+  if (explicitPreTax !== undefined && explicitPreTax > 0.005) {
+    const refTotal = totalOrderAmt > 0.01 ? totalOrderAmt : grossAmount;
+    if (refTotal > explicitPreTax + 0.01) {
+      const preTax = Math.min(grossAmount, round2(explicitPreTax * (grossAmount / refTotal)));
+      const excl = Math.max(0, Number((grossAmount - preTax).toFixed(2)));
+      if (excl > 0.005 && (!allowLiveTaxModeSync || activeFnbExclTaxes.length > 0)) {
+        return {
+          preTaxAmount: preTax,
+          embeddedExclusiveTax: excl,
+          carriesOwnExclusiveTax: true,
+          embeddedTaxByRuleKey: allocate(excl),
+        };
+      }
+    }
+    return zero;
+  }
+
+  const refLower = String(entry.referenceId || "").toLowerCase();
+  const isPosFnbEntry = Boolean(
+    entry.skipAutomaticTax === true ||
+      entry.billNumber ||
+      entry.outletName ||
+      String(entry.settlementSource || "").toLowerCase() === "f&b outlet" ||
+      entry.totalOrderAmount !== undefined ||
+      eDesc.includes("f & b order additional items") ||
+      eDesc.includes("f&b order additional items") ||
+      eDesc.includes("f&b charge") ||
+      eDesc.includes("f & b charge") ||
+      eDesc.includes("(bill #") ||
+      refLower.includes("_add_")
+  );
+
+  if (isPosFnbEntry && activeFnbExclTaxes.length > 0) {
+    const pctSum = activeFnbExclTaxes.reduce((s, t) => s + (toFiniteNumber(t?.percentage) ?? 0), 0);
+    if (pctSum > 0) {
+      const preTax = round2(grossAmount / (1 + pctSum / 100));
+      const excl = Math.max(0, Number((grossAmount - preTax).toFixed(2)));
+      if (excl > 0.005) {
+        return {
+          preTaxAmount: preTax,
+          embeddedExclusiveTax: excl,
+          carriesOwnExclusiveTax: true,
+          embeddedTaxByRuleKey: allocate(excl),
+        };
+      }
+    }
+  }
+
+  return zero;
+}
+
 /**
  * Computes accurate, read-only financial breakdown figures for outgoing emails
  * matching the authoritative PMS calculation and Receipt/Folio/FrontDesk tax-aware display.
@@ -811,10 +1024,32 @@ export function computeEmailFinancialBreakdown(
       staleExclusiveTaxDebits = round2(staleExclusiveTaxDebits);
     }
 
+    const embeddedFnbTaxByRuleKey: Record<string, number> = {};
+    let totalFnbEmbeddedExclTax = 0;
+    let totalFnbSelfTaxedPreTaxBase = 0;
+    if (!isNoShowOrCancelled) {
+      for (const e of reconciledEntries) {
+        const split = resolveEmailFnbDebitTaxSplit(
+          e,
+          input.hotel,
+          reconciledEntries,
+          allowLiveTaxModeSync
+        );
+        if (!split.carriesOwnExclusiveTax) continue;
+        totalFnbEmbeddedExclTax += split.embeddedExclusiveTax;
+        totalFnbSelfTaxedPreTaxBase += split.preTaxAmount;
+        for (const [k, v] of Object.entries(split.embeddedTaxByRuleKey)) {
+          embeddedFnbTaxByRuleKey[k] = Number(((embeddedFnbTaxByRuleKey[k] || 0) + v).toFixed(2));
+        }
+      }
+      totalFnbEmbeddedExclTax = round2(totalFnbEmbeddedExclTax);
+      totalFnbSelfTaxedPreTaxBase = round2(totalFnbSelfTaxedPreTaxBase);
+    }
+
     const unpostedRoomTaxBase = round2(unpostedBookedRoomBase + unpostedOverstayBase);
     const subtotalBeforeExclusiveTax = Math.max(
       0,
-      round2(summary.grossTotal - summary.exclusiveTaxes + unpostedRoomTaxBase)
+      round2(summary.grossTotal - summary.exclusiveTaxes - totalFnbEmbeddedExclTax + unpostedRoomTaxBase)
     );
 
     const postedRoomInclusiveTax = reconciledEntries
@@ -838,18 +1073,7 @@ export function computeEmailFinancialBreakdown(
     );
 
     const postedFnbNonTaxSum = reconciledEntries
-      .filter((e) => {
-        if (e.type !== "debit" || isRateAdjustmentEntry(e)) return false;
-        const cat = String(e.category || "").toLowerCase().trim();
-        return (
-          cat === "f & b" ||
-          cat === "f&b" ||
-          cat === "restaurant" ||
-          cat === "food" ||
-          cat === "drink" ||
-          cat === "bar"
-        );
-      })
+      .filter((e) => e.type === "debit" && !isRateAdjustmentEntry(e) && isEmailFnbBucket(e))
       .reduce((acc, e) => acc + (toFiniteNumber(e.amount) ?? 0), 0);
     const postedFnbInclusiveTax = reconciledEntries
       .filter((e) => {
@@ -861,7 +1085,10 @@ export function computeEmailFinancialBreakdown(
         );
       })
       .reduce((acc, e) => acc + (toFiniteNumber(e.amount) ?? 0), 0);
-    const fbSubtotal = Math.max(0, round2(postedFnbNonTaxSum + postedFnbInclusiveTax));
+    const fbSubtotal = Math.max(
+      0,
+      round2(postedFnbNonTaxSum - totalFnbEmbeddedExclTax + postedFnbInclusiveTax)
+    );
     const serviceOnlySubtotal = Math.max(
       0,
       round2(subtotalBeforeExclusiveTax - roomOnlySubtotal - fbSubtotal)
@@ -892,22 +1119,29 @@ export function computeEmailFinancialBreakdown(
       if (pct <= 0) continue;
       const taxNameLower = String(tax.name || "").toLowerCase();
       const taxCat = String(tax.category || "").toLowerCase().trim();
+      const taxRuleKey = getEmailTaxRuleKey(tax);
+      const embeddedFnbTaxForThisTax = round2(embeddedFnbTaxByRuleKey[taxRuleKey] || 0);
+      const fnbPreTaxToExclude = totalFnbSelfTaxedPreTaxBase;
       const rawApplicableSubtotal =
         taxCat === "room"
           ? roomOnlySubtotal
-          : taxCat === "restaurant" || taxCat === "f & b" || taxCat === "food"
-            ? fbSubtotal
+          : taxCat === "restaurant" || taxCat === "f & b" || taxCat === "f&b" || taxCat === "food"
+            ? Math.max(0, round2(fbSubtotal - fnbPreTaxToExclude))
             : taxCat === "service"
               ? serviceOnlySubtotal
-              : subtotalBeforeExclusiveTax;
+              : Math.max(0, round2(subtotalBeforeExclusiveTax - fnbPreTaxToExclude));
       const reducesTaxableBase =
         allowLiveTaxModeSync &&
         discountAmount > 0.01 &&
         tax.discountReducesTaxableBase !== false;
+      const nonPreTaxedDiscountRatio =
+        rawApplicableSubtotal > 0 && fnbPreTaxToExclude > 0 && (taxCat === "all" || !taxCat)
+          ? Math.max(0, (rawApplicableSubtotal - discountAmount) / rawApplicableSubtotal)
+          : discountRatio;
       const applicableSubtotal = reducesTaxableBase
         ? taxCat === "all" || !taxCat
-          ? Math.max(0, round2(subtotalBeforeExclusiveTax - discountAmount))
-          : Math.max(0, round2(rawApplicableSubtotal * discountRatio))
+          ? Math.max(0, round2(rawApplicableSubtotal - discountAmount))
+          : Math.max(0, round2(rawApplicableSubtotal * nonPreTaxedDiscountRatio))
         : rawApplicableSubtotal;
 
       const matchingExclusiveTaxDebits = reconciledEntries.filter(
@@ -929,18 +1163,20 @@ export function computeEmailFinancialBreakdown(
         (acc, e) => acc + (toFiniteNumber(e.amount) ?? 0),
         0
       );
-      const targetExcl = round2(applicableSubtotal * (pct / 100));
+      const nonPreTaxedTargetExcl = round2(applicableSubtotal * (pct / 100));
+      const targetExcl = round2(nonPreTaxedTargetExcl + embeddedFnbTaxForThisTax);
+      const alreadyInGrossForTax = round2(postedMatchingSum + embeddedFnbTaxForThisTax);
 
       if (allowLiveTaxModeSync && matchingExclusiveTaxDebits.length === 0) {
         if (applicableSubtotal > 0.01) {
-          additionalExclusiveTax += targetExcl;
+          additionalExclusiveTax += nonPreTaxedTargetExcl;
         }
       } else if (
         allowLiveTaxModeSync &&
         matchingExclusiveTaxDebits.length > 0 &&
-        (reducesTaxableBase || hasRateChangeInLedger || targetExcl > postedMatchingSum + 0.05)
+        (reducesTaxableBase || hasRateChangeInLedger || targetExcl > alreadyInGrossForTax + 0.05)
       ) {
-        additionalExclusiveTax += round2(targetExcl - postedMatchingSum);
+        additionalExclusiveTax += Number((targetExcl - alreadyInGrossForTax).toFixed(2));
       } else if (unpostedRoomTaxBase > 0 && isEmailRoomApplicableTax(tax)) {
         additionalExclusiveTax += round2(unpostedRoomTaxBase * (pct / 100));
       }

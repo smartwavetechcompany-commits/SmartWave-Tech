@@ -53,6 +53,7 @@ import { SetPasswordPage } from './components/SetPasswordPage';
 import { LandingLoadingScreen } from './components/LandingLoadingScreen';
 import { EmailTemplatesPage } from './modules/emailCustomization/ui/EmailTemplatesPage';
 import { emailCustomizationApi } from './modules/emailCustomization/ui/apiClient';
+import { recordAuthDiagnostic } from './utils/authDiagnosticLog';
 
 function DashboardRoute() {
   const { profile } = useAuth();
@@ -181,6 +182,36 @@ function AppContent() {
       window.clearInterval(intervalTimer);
     };
   }, [canTriggerDailyOpsHeartbeat, dailyOpsActiveHotelId]);
+
+  // Temporary auth diagnostic: detect unexpected UI gate transitions away from active workspace
+  const prevAppGateRef = React.useRef<string>('init');
+  React.useEffect(() => {
+    if (loading) return;
+    let nextGate = 'active';
+    if (!user) nextGate = 'no-user-authpage';
+    else if (!profile) nextGate = 'no-profile-authpage';
+    else if (profile.status === 'suspended') nextGate = 'suspended-modal';
+    else {
+      const expCheck = isPasswordExpired(profile, activeSecuritySettings?.forcePasswordResetDays);
+      if (profile.forcePasswordChange || (expCheck.expired && profile.role !== 'superAdmin')) {
+        nextGate = 'force-password-change';
+      } else if (!isSubscriptionActive && profile.role !== 'superAdmin') {
+        nextGate = 'subscription-expired';
+      }
+    }
+    const prevGate = prevAppGateRef.current;
+    prevAppGateRef.current = nextGate;
+    if (prevGate === 'active' && nextGate !== 'active') {
+      recordAuthDiagnostic(
+        nextGate === 'no-profile-authpage' ? 'profile-missing-redirect' : 'auth-state-null',
+        {
+          uid: user?.uid || null,
+          user: user || null,
+          detail: `App gate transitioned from active -> ${nextGate} on route ${location.pathname}`,
+        }
+      );
+    }
+  }, [loading, user, profile, activeSecuritySettings?.forcePasswordResetDays, isSubscriptionActive, location.pathname]);
 
   if (loading) {
     return <LandingLoadingScreen />;

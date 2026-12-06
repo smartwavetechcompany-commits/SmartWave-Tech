@@ -16,6 +16,7 @@ import {
   computeReceiptFinancialSummary,
   processLedgerTaxes,
   reconcileMissingRoomInclusiveTaxes,
+  resolveFnbDebitTaxSplit,
 } from '../utils/receiptStayReconciliation';
 export { processLedgerTaxes, reconcileMissingRoomInclusiveTaxes };
 import {
@@ -825,6 +826,13 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                           deptBadge = 'LAUNDRY';
                         }
 
+                        const fnbSplit = type !== 'restaurant'
+                          ? resolveFnbDebitTaxSplit(e, hotelWithCatalog, reconciledEntries, {
+                              allowLiveTaxModeSync: !isNoShowOrCancelledRes && reservation?.status !== 'checked_out',
+                            })
+                          : null;
+                        const lineDisplayAmount = fnbSplit?.carriesOwnExclusiveTax ? fnbSplit.preTaxAmount : e.amount;
+
                         return (
                           <div key={`${e.id || 'incidental'}-${index}`} className="flex justify-between items-start gap-4 py-1">
                             <div className="flex-1 min-w-0">
@@ -838,10 +846,13 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                               </p>
                               <p className="text-[10px] text-zinc-500 font-medium">
                                 <span className="font-semibold text-zinc-700">{deptBadge}</span> • Posted {safeFormatDate(e.timestamp, 'MMM dd, HH:mm')}
+                                {fnbSplit?.carriesOwnExclusiveTax
+                                  ? ` • Bill ${formatCurrency(e.amount, currency, exchangeRate)} (incl. ${formatCurrency(fnbSplit.embeddedExclusiveTax, currency, exchangeRate)} tax)`
+                                  : ''}
                                 {e.directPaidAmount && e.directPaidAmount > 0 ? ` • Outlet Paid: ${formatCurrency(e.directPaidAmount, currency, exchangeRate)}` : ''}
                               </p>
                             </div>
-                            <span className="font-bold text-sm text-right shrink-0 whitespace-nowrap">{formatCurrency(e.amount, currency, exchangeRate)}</span>
+                            <span className="font-bold text-sm text-right shrink-0 whitespace-nowrap">{formatCurrency(lineDisplayAmount, currency, exchangeRate)}</span>
                           </div>
                         );
                       })}

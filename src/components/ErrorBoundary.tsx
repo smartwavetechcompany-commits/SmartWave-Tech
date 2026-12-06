@@ -1,6 +1,7 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { safeStringify } from '../utils';
+import { recordAuthDiagnostic } from '../utils/authDiagnosticLog';
 
 interface Props {
   children: ReactNode;
@@ -26,6 +27,9 @@ export class ErrorBoundary extends React.Component<Props, State> {
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    recordAuthDiagnostic('error-boundary reset', {
+      detail: `ErrorBoundary caught: ${error?.name || 'Error'}: ${(error?.message || '').slice(0, 120)}`,
+    });
     console.error('Uncaught error:', error.message || String(error), safeStringify(errorInfo));
   }
 
@@ -43,7 +47,10 @@ export class ErrorBoundary extends React.Component<Props, State> {
             </p>
           </div>
           <button 
-            onClick={() => window.location.reload()}
+            onClick={() => {
+              recordAuthDiagnostic('error-boundary reset', { detail: 'ErrorBoundary Reload button clicked' });
+              window.location.reload();
+            }}
             className="inline-flex items-center gap-2 px-4 py-2 bg-zinc-800 text-zinc-50 rounded-lg text-sm font-medium hover:bg-zinc-700 transition-colors"
           >
             <RefreshCw size={14} />

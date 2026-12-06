@@ -12,6 +12,7 @@ import { cn } from '../utils';
 import { playNotificationSound } from '../utils/notificationSound';
 import { notifyTrackingCodeRequestAlert, notifyPlatformEvent } from '../services/transactionalEmailClient';
 import { evaluateLoginLockout } from '../utils/policyUtils';
+import { recordAuthDiagnostic, markAuthDiagLoginAt } from '../utils/authDiagnosticLog';
 
 interface AuthPageProps {
   initialEmail?: string;
@@ -258,6 +259,7 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
         }
 
         try {
+          recordAuthDiagnostic('login-attempt', { detail: 'AuthPage signInWithEmailAndPassword submit' });
           const userCredential = await signInWithEmailAndPassword(auth, formData.email.trim(), formData.password);
           try {
             if (typeof localStorage !== 'undefined') {
@@ -265,6 +267,12 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
             }
           } catch {}
           const loggedInUser = userCredential.user;
+          markAuthDiagLoginAt(loggedInUser.uid, Date.now());
+          recordAuthDiagnostic('login-success', {
+            uid: loggedInUser.uid,
+            user: loggedInUser,
+            detail: 'signInWithEmailAndPassword resolved',
+          });
           console.log("Login successful in AuthPage for UID:", loggedInUser.uid);
 
           // Phase 3: Retrieve Firebase ID Token and verify session / permissions with backend
@@ -278,12 +286,17 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
               },
               body: JSON.stringify({ idToken })
             });
-            if (verifyResp.status === 403) {
-              const errData = await verifyResp.json();
-              if (errData.error?.includes('suspended')) {
-                await signOut();
+            if (verifyResp.status === 401 || verifyResp.status === 403) {
+              const errData = await verifyResp.json().catch(() => ({}));
+              if (verifyResp.status === 403 && errData.error?.includes('suspended')) {
+                await signOut('permission-denied/401/403 handler', 'verify-token returned 403 suspended');
                 throw new Error(errData.error);
               }
+              recordAuthDiagnostic('permission-denied/401/403 handler', {
+                uid: loggedInUser.uid,
+                user: loggedInUser,
+                detail: `/api/auth/verify-token HTTP ${verifyResp.status}`,
+              });
             }
           } catch (tokenVerifyErr: any) {
             if (tokenVerifyErr.message?.includes('suspended')) {
@@ -385,11 +398,14 @@ export function AuthPage({ initialEmail, initialSuccessMessage }: AuthPageProps 
               }
             }
             if (profileData.status === 'suspended') {
-              await signOut();
+              await signOut('account-pending-or-suspended', 'AuthPage profileData.status === suspended');
               throw new Error('Your account has been suspended. Please contact your Hotel Administrator.');
             }
           }
         } catch (authErr: any) {
+          recordAuthDiagnostic('login-error', {
+            detail: `signIn failed (${authErr?.code || authErr?.message || 'unknown'})`,
+          });
           if (
             authErr?.code === 'auth/invalid-credential' ||
             authErr?.code === 'auth/wrong-password'

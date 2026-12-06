@@ -1,5 +1,6 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertCircle, RotateCcw } from 'lucide-react';
+import { recordAuthDiagnostic } from '../utils/authDiagnosticLog';
 
 interface Props {
   children: ReactNode;
@@ -27,6 +28,9 @@ export class ModuleErrorBoundary extends Component<Props, State> {
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    recordAuthDiagnostic('error-boundary reset', {
+      detail: `ModuleErrorBoundary caught: ${error?.name || 'Error'}: ${(error?.message || '').slice(0, 120)}`,
+    });
     console.error('[ModuleErrorBoundary] Caught module rendering issue:', error?.message || error, errorInfo);
   }
 

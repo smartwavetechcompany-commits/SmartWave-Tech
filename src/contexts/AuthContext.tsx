@@ -21,6 +21,13 @@ import {
   writeStoredLastActivity,
   clearStoredLastActivity,
 } from '../utils/sessionIdleUtils';
+import {
+  recordAuthDiagnostic,
+  markAuthDiagLoginAt,
+  getAuthDiagLoginAt,
+  broadcastSignoutToOtherTabs,
+  checkRecentCrossTabSignout,
+} from '../utils/authDiagnosticLog';
 
 const SUPER_ADMIN_EMAILS = ['admin@tyyltech.com', 'smartwavetechcompany@gmail.com'];
 
@@ -70,7 +77,7 @@ interface AuthContextType {
   setSelectedHotelId: (id: string | null) => void;
   currentSessionId: string | null;
   hasPermission: (permission: Permission) => boolean;
-  signOut: () => Promise<void>;
+  signOut: (reasonOrEvent?: unknown, detail?: string) => Promise<void>;
   hasHotelError: boolean;
 }
 
@@ -90,6 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('pms_session_id') : null;
   });
   const isSigningOutRef = useRef(false);
+  const localSignoutReasonRef = useRef<string | null>(null);
   const currentAuthUidRef = useRef<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(currentSessionId);
   const profileHotelIdRef = useRef<string | undefined>(undefined);
@@ -132,6 +140,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const retryConnection = () => {
     setIsOffline(false);
+    recordAuthDiagnostic('version/service-worker reload', {
+      uid: userUidRef.current,
+      user: auth.currentUser,
+      detail: 'retryConnection triggered window.location.reload()',
+    });
     window.location.reload();
   };
 
@@ -149,14 +162,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   // Sign out helper
-  const signOut = useCallback(async () => {
+  const signOut = useCallback(async (reasonOrEvent?: unknown, detail?: string) => {
     if (isSigningOutRef.current) return;
     isSigningOutRef.current = true;
+    const resolvedReason =
+      typeof reasonOrEvent === 'string' && reasonOrEvent.trim().length > 0
+        ? reasonOrEvent.trim()
+        : 'manual-sign-out';
+    localSignoutReasonRef.current = resolvedReason;
+
     const sessionIdToRevoke =
       activeSessionIdRef.current ||
       (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('pms_session_id') : null);
     const activeHotelId = profileHotelIdRef.current;
     const activeUid = userUidRef.current || auth.currentUser?.uid || null;
+
+    recordAuthDiagnostic(resolvedReason, {
+      uid: activeUid,
+      user: auth.currentUser,
+      detail: detail || (resolvedReason === 'manual-sign-out' ? 'User clicked Sign Out / signOut() invoked' : undefined),
+    });
+    broadcastSignoutToOtherTabs(resolvedReason);
+
     try {
       if (typeof sessionStorage !== 'undefined') {
         sessionStorage.removeItem('pms_session_id');
@@ -230,6 +257,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (firebaseUser) {
         const isUidChange = currentAuthUidRef.current !== firebaseUser.uid;
         currentAuthUidRef.current = firebaseUser.uid;
+        localSignoutReasonRef.current = null;
 
         if (isUidChange) {
           queryClient.clear();
@@ -243,7 +271,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             activeSessionIdRef.current = null;
             setCurrentSessionId(null);
             // Fresh sign-in or reopened browser tab: start idle clock cleanly from now
-            writeStoredLastActivity(firebaseUser.uid, Date.now());
+            const nowMs = Date.now();
+            writeStoredLastActivity(firebaseUser.uid, nowMs);
+            markAuthDiagLoginAt(firebaseUser.uid, nowMs);
+          } else if (!getAuthDiagLoginAt(firebaseUser.uid)) {
+            markAuthDiagLoginAt(firebaseUser.uid, Date.now());
           }
           setProfile(null);
           setHotel(null);
@@ -286,6 +318,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               code === 'auth/user-not-found' ||
               code === 'auth/invalid-user-token'
             ) {
+              localSignoutReasonRef.current = 'token-refresh-failed';
+              recordAuthDiagnostic('token-refresh-failed', {
+                uid: firebaseUser.uid,
+                user: firebaseUser,
+                detail: `firebaseUser.reload() rejected (${code})`,
+              });
+              broadcastSignoutToOtherTabs('token-refresh-failed');
               void fbSignOut(auth);
               return;
             }
@@ -300,6 +339,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } else {
         const prevUid = currentAuthUidRef.current;
         currentAuthUidRef.current = null;
+        if (prevUid && !localSignoutReasonRef.current) {
+          const crossTab = checkRecentCrossTabSignout(10_000);
+          if (crossTab.detected) {
+            recordAuthDiagnostic('cross-tab-signout', {
+              uid: prevUid,
+              detail: `Triggered by tab ${crossTab.fromTabId} (${crossTab.reason || 'signout'})`,
+            });
+          } else {
+            recordAuthDiagnostic('auth-state-null', {
+              uid: prevUid,
+              detail: 'onAuthStateChanged fired with null while previously signed in',
+            });
+          }
+        }
+        localSignoutReasonRef.current = null;
         queryClient.clear();
         settingsManager.cleanup();
         clearStoredLastActivity(prevUid);
@@ -358,6 +412,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // Check for Force Logout trigger
         if (data.forceLogout) {
           toast.error("Your session was terminated by an administrator.");
+          localSignoutReasonRef.current = 'force-logout-flag';
+          recordAuthDiagnostic('force-logout-flag', {
+            uid: currentUid,
+            user: auth.currentUser,
+            detail: 'users/{uid}.forceLogout === true',
+          });
+          broadcastSignoutToOtherTabs('force-logout-flag');
           // Clear flag in background so they can log back in later if unlocked
           await updateDoc(profileRef, { forceLogout: false }).catch(() => {});
           await fbSignOut(auth);
@@ -368,6 +429,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // Enforce account activation & status checks
         if (data.status === 'pending_activation') {
           toast.error("Your account is pending activation. Please use the activation link sent to your email to set your password.");
+          localSignoutReasonRef.current = 'account-pending-or-suspended';
+          recordAuthDiagnostic('account-pending-or-suspended', {
+            uid: currentUid,
+            user: auth.currentUser,
+            detail: 'users/{uid}.status === pending_activation',
+          });
+          broadcastSignoutToOtherTabs('account-pending-or-suspended');
           await fbSignOut(auth);
           setProfileResolved(true);
           return;
@@ -375,6 +443,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         if (data.status === 'suspended') {
           toast.error("Your account has been suspended. Please contact your Hotel Administrator.");
+          localSignoutReasonRef.current = 'account-pending-or-suspended';
+          recordAuthDiagnostic('account-pending-or-suspended', {
+            uid: currentUid,
+            user: auth.currentUser,
+            detail: 'users/{uid}.status === suspended',
+          });
+          broadcastSignoutToOtherTabs('account-pending-or-suspended');
           await fbSignOut(auth);
           setProfileResolved(true);
           return;
@@ -446,6 +521,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
         }
         if (auth.currentUser?.uid === currentUid) {
+          recordAuthDiagnostic('profile-missing-redirect', {
+            uid: currentUid,
+            user: auth.currentUser,
+            detail: 'users/{uid} missing and email fallback returned no profile -> setProfile(null)',
+          });
           setProfile(null);
           setProfileResolved(true);
         }
@@ -457,6 +537,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       handleFirestoreError(err, OperationType.GET, `users/${currentUid}`);
       if (err.code === 'permission-denied') {
+        recordAuthDiagnostic('permission-denied/401/403 handler', {
+          uid: currentUid,
+          user: auth.currentUser,
+          detail: `users/${currentUid} listener permission-denied`,
+        });
         setHasProfileError(true);
       }
       setProfileResolved(true);
@@ -523,6 +608,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setIsOffline(true);
       }
       if (err.code === 'permission-denied') {
+        recordAuthDiagnostic('permission-denied/401/403 handler', {
+          uid: profile?.uid,
+          user: auth.currentUser,
+          detail: `hotels/${hotelId} listener permission-denied`,
+        });
         setHasHotelError(true);
       }
       setHotelResolved(true);
@@ -676,11 +766,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!registered || isCancelled || isSigningOutRef.current || auth.currentUser?.uid !== userId) return;
 
       // Listen to session document - if admin revokes it, logout immediately
+      let hadSessionDoc = false;
       unsubSession = onSnapshot(sessionDocRef, (snap) => {
         if (isCancelled || isSigningOutRef.current || auth.currentUser?.uid !== userId) return;
         if (snap.exists()) {
+          hadSessionDoc = true;
           const sessData = snap.data() as ActiveSession;
           if (sessData.status === 'revoked') {
+            localSignoutReasonRef.current = 'session-revoked-by-another-login';
+            recordAuthDiagnostic('session-revoked-by-another-login', {
+              uid: userId,
+              user: auth.currentUser,
+              detail: `sessionId=${sessionId}; revokedReason=${(sessData as any).revokedReason || 'revoked'}`,
+            });
+            broadcastSignoutToOtherTabs('session-revoked-by-another-login');
             if (typeof sessionStorage !== 'undefined') {
               sessionStorage.removeItem('pms_session_id');
               sessionStorage.removeItem('pms_session_uid');
@@ -691,8 +790,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             toast.error((sessData as any).revokedReason || "Your session has been revoked by an administrator.");
             fbSignOut(auth);
           }
+        } else if (hadSessionDoc) {
+          recordAuthDiagnostic('session-document-missing', {
+            uid: userId,
+            user: auth.currentUser,
+            detail: `sessions/${sessionId} disappeared after initial registration`,
+          });
         }
-      }, () => {});
+      }, (sessErr: any) => {
+        if (isCancelled || isSigningOutRef.current) return;
+        recordAuthDiagnostic('permission-denied/401/403 handler', {
+          uid: userId,
+          user: auth.currentUser,
+          detail: `sessions/${sessionId} listener error: ${sessErr?.code || sessErr?.message || 'unknown'}`,
+        });
+      });
     };
 
     initSession();
@@ -702,7 +814,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (isCancelled || isSigningOutRef.current) return;
       updateDoc(sessionDocRef, {
         lastActivityAt: new Date().toISOString()
-      }).catch(() => {});
+      }).catch((hbErr: any) => {
+        if (isCancelled || isSigningOutRef.current) return;
+        recordAuthDiagnostic('heartbeat-failed', {
+          uid: userId,
+          user: auth.currentUser,
+          detail: `heartbeat updateDoc failed (${hbErr?.code || hbErr?.message || 'unknown'})`,
+        });
+      });
     }, 300000); // every 5 minutes
 
     return () => {
@@ -759,7 +878,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (evalResult.expired) {
         clearIdleTimer();
         toast.info(`Session timed out after ${configuredTimeoutMinutes} minutes of inactivity.`);
-        void signOut();
+        void signOut(
+          'idle-timeout',
+          `elapsedMs=${Math.round(evalResult.elapsedMs)}, timeoutMinutes=${configuredTimeoutMinutes}`
+        );
         return;
       }
 
