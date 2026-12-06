@@ -495,15 +495,32 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                       </p>
                     );
                   }
-                  const postedRoomItems = debits.filter(
-                    e =>
-                      !isRateAdjustmentEntry(e) &&
-                      (getSafeStr(e.category).toLowerCase() === 'room' ||
-                        e.chargeType === 'room_rate' ||
-                        e.chargeType === 'overstay' ||
-                        e.chargeType === 'stay_extension' ||
-                        e.chargeType === 'extension')
-                  );
+                  const postedRoomItems = debits
+                    .filter(
+                      e =>
+                        !isRateAdjustmentEntry(e) &&
+                        (getSafeStr(e.category).toLowerCase() === 'room' ||
+                          e.chargeType === 'room_rate' ||
+                          e.chargeType === 'overstay' ||
+                          e.chargeType === 'stay_extension' ||
+                          e.chargeType === 'extension')
+                    )
+                    .sort((a, b) => {
+                      const periodA = getSafeStr((a as any).chargePeriodStart);
+                      const periodB = getSafeStr((b as any).chargePeriodStart);
+                      if (periodA && periodB && periodA !== periodB) {
+                        return periodA.localeCompare(periodB);
+                      }
+                      const nightMatchA = getSafeStr(a.referenceId).match(/_NIGHT_(\d+)/i);
+                      const nightMatchB = getSafeStr(b.referenceId).match(/_NIGHT_(\d+)/i);
+                      if (nightMatchA && nightMatchB) {
+                        const diff = Number(nightMatchA[1]) - Number(nightMatchB[1]);
+                        if (diff !== 0) return diff;
+                      }
+                      const tA = parseTimestampToDate(a.timestamp)?.getTime() || 0;
+                      const tB = parseTimestampToDate(b.timestamp)?.getTime() || 0;
+                      return tA - tB;
+                    });
                   const renderedNights: React.ReactNode[] = [];
                   
                   // Render already posted room charges from the ledger with current room & transfer history

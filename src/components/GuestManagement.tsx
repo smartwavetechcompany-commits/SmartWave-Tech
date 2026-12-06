@@ -307,19 +307,29 @@ export function GuestManagement() {
     [hotel, catalogRooms, catalogRoomTypes, catalogCorporateRates]
   );
 
-  const computeGuestTaxAwareBalance = useCallback(
-    (guest: Guest, guestResList: Reservation[], scopedLedger: LedgerEntry[]): number => {
+  const computeGuestTaxAwareStats = useCallback(
+    (
+      guest: Guest,
+      guestResList: Reservation[],
+      scopedLedger: LedgerEntry[]
+    ): { balance: number; totalCharges: number } => {
       if (!hotelWithCatalog || guestResList.length === 0) {
-        return calculateGuestFinancialPosition(guest, [], hotelWithCatalog, scopedLedger).outstandingBalance;
+        const pos = calculateGuestFinancialPosition(guest, [], hotelWithCatalog, scopedLedger);
+        return {
+          balance: pos.outstandingBalance,
+          totalCharges: pos.totalCharges,
+        };
       }
       const resIds = new Set(guestResList.map((r) => r.id));
       let totalBal = 0;
+      let totalCharges = 0;
       for (const r of guestResList) {
         const rLedger = scopedLedger.filter((e) => e.reservationId === r.id);
         const disp = computeReservationTaxAwareDisplay(r, hotelWithCatalog, rLedger, {
           taxVisibilityField: 'showOnFolio',
         });
         totalBal += disp.balance;
+        totalCharges += disp.netStayCharges;
       }
       const gEmail = guest.email?.toLowerCase().trim();
       const gPhone = guest.phone?.trim();
@@ -332,16 +342,27 @@ export function GuestManagement() {
         return isGuestMatch && !e.voided && String(e.status || '').toLowerCase() !== 'voided';
       });
       if (unlinkedGuestEntries.length > 0) {
-        totalBal += calculateGuestFinancialPosition(
+        const unlinkedPos = calculateGuestFinancialPosition(
           guest,
           [],
           hotelWithCatalog,
           unlinkedGuestEntries
-        ).outstandingBalance;
+        );
+        totalBal += unlinkedPos.outstandingBalance;
+        totalCharges += unlinkedPos.totalCharges;
       }
-      return Number(totalBal.toFixed(2));
+      return {
+        balance: Number(totalBal.toFixed(2)),
+        totalCharges: Number(totalCharges.toFixed(2)),
+      };
     },
     [hotelWithCatalog]
+  );
+
+  const computeGuestTaxAwareBalance = useCallback(
+    (guest: Guest, guestResList: Reservation[], scopedLedger: LedgerEntry[]): number =>
+      computeGuestTaxAwareStats(guest, guestResList, scopedLedger).balance,
+    [computeGuestTaxAwareStats]
   );
 
   // Precompute authoritative live balance for every guest directly matching Guest Folio/Receipt
@@ -429,14 +450,15 @@ export function GuestManagement() {
       const actualStayedNights = position.actualStayedNights !== undefined ? position.actualStayedNights : calculatedNights;
       const chargeableNights = position.chargeableNights !== undefined ? position.chargeableNights : calculatedNights;
 
+      const taxAwareStats = computeGuestTaxAwareStats(g, guestRes, allLedgerEntries);
       // Total Spent = Sum of successful payments only (never room charges)
       const totalSpentVal = Math.max(0, position.totalPayments - position.totalRefunds);
-      // Revenue Generated = All posted charges (Room charges + Service charges + Taxes + Overstay)
-      const totalRevenueVal = position.totalCharges;
+      // Revenue Generated = Tax-aware stay charges matching Folio / Receipt / Booking Row
+      const totalRevenueVal = guestRes.length > 0 ? taxAwareStats.totalCharges : position.totalCharges;
       const totalDiscountsVal = position.totalDiscounts || 0;
       const taxAwareBal = guestLiveBalances[g.id] !== undefined
         ? guestLiveBalances[g.id]
-        : computeGuestTaxAwareBalance(g, guestRes, allLedgerEntries);
+        : taxAwareStats.balance;
       const outstandingDebtVal = guestRes.length > 0 ? Math.max(0, taxAwareBal) : Math.max(0, g.ledgerBalance || 0);
 
       statsMap[g.id] = {
@@ -454,7 +476,7 @@ export function GuestManagement() {
     });
 
     return statsMap;
-  }, [guests, allReservations, hotelWithCatalog, allLedgerEntries, allOutstandingDebts]);
+  }, [guests, allReservations, hotelWithCatalog, allLedgerEntries, allOutstandingDebts, guestLiveBalances, computeGuestTaxAwareStats]);
 
   // Reset pagination on filter changes
   useEffect(() => {
@@ -2717,9 +2739,12 @@ export function GuestManagement() {
                 const noshowCount = guestRes.filter(r => r.status === 'no_show').length;
                 const visitsCount = completedCount + activeCount;
                 
-                const pos = calculateGuestFinancialPosition(viewingHistory, guestRes, hotelWithCatalog, guestLedger.length > 0 ? guestLedger : allLedgerEntries);
+                const activeHistoryLedger = guestLedger.length > 0 ? guestLedger : allLedgerEntries;
+                const pos = calculateGuestFinancialPosition(viewingHistory, guestRes, hotelWithCatalog, activeHistoryLedger);
                 const totalSpentVal = Math.max(0, pos.totalPayments - pos.totalRefunds);
-                const totalRevenueVal = pos.totalCharges;
+                const totalRevenueVal = guestRes.length > 0
+                  ? computeGuestTaxAwareStats(viewingHistory, guestRes, activeHistoryLedger).totalCharges
+                  : pos.totalCharges;
 
                 return (
                   <>

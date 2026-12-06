@@ -925,20 +925,21 @@ export function computeEmailFinancialBreakdown(
           (e) => !String(e.description || "").includes(`(${pct}%)`)
         );
 
+      const postedMatchingSum = matchingExclusiveTaxDebits.reduce(
+        (acc, e) => acc + (toFiniteNumber(e.amount) ?? 0),
+        0
+      );
+      const targetExcl = round2(applicableSubtotal * (pct / 100));
+
       if (allowLiveTaxModeSync && matchingExclusiveTaxDebits.length === 0) {
         if (applicableSubtotal > 0.01) {
-          additionalExclusiveTax += round2(applicableSubtotal * (pct / 100));
+          additionalExclusiveTax += targetExcl;
         }
       } else if (
         allowLiveTaxModeSync &&
         matchingExclusiveTaxDebits.length > 0 &&
-        (reducesTaxableBase || hasRateChangeInLedger)
+        (reducesTaxableBase || hasRateChangeInLedger || targetExcl > postedMatchingSum + 0.05)
       ) {
-        const postedMatchingSum = matchingExclusiveTaxDebits.reduce(
-          (acc, e) => acc + (toFiniteNumber(e.amount) ?? 0),
-          0
-        );
-        const targetExcl = round2(applicableSubtotal * (pct / 100));
         additionalExclusiveTax += round2(targetExcl - postedMatchingSum);
       } else if (unpostedRoomTaxBase > 0 && isEmailRoomApplicableTax(tax)) {
         additionalExclusiveTax += round2(unpostedRoomTaxBase * (pct / 100));

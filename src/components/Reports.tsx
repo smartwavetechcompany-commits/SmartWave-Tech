@@ -62,7 +62,7 @@ import * as XLSX from 'xlsx';
 import { toast } from 'sonner';
 import { exportTableToPDF } from '../utils/pdfExport';
 import { calculateBilling, getReservationLiveBalance } from '../utils/billingEngine';
-import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
+import { computeReservationTaxAwareDisplay, computeMonthlySalesReportRows } from '../utils/receiptStayReconciliation';
 import { calculateStayDuration, formatStayDuration, StayDurationDisplay, safeFormatDate } from '../utils/dateUtils';
 import { calculateGuestAccount, calculateReservationAccount } from '../utils/financialUtils';
 import { PostStaySurveys } from './PostStaySurveys';
@@ -159,19 +159,26 @@ export function Reports() {
     [hotelWithCatalog, hotel, validLedgerEntries]
   );
 
-  const computeGuestTaxAwareBalance = useCallback(
-    (guest: Guest, guestResList: Reservation[], scopedLedger: LedgerEntry[]): number => {
+  const computeGuestTaxAwareStats = useCallback(
+    (
+      guest: Guest,
+      guestResList: Reservation[],
+      scopedLedger: LedgerEntry[]
+    ): { balance: number; totalCharges: number } => {
       if (!hotelWithCatalog || guestResList.length === 0) {
-        return calculateGuestFinancialPosition(guest, [], hotelWithCatalog, scopedLedger).outstandingBalance;
+        const pos = calculateGuestFinancialPosition(guest, [], hotelWithCatalog, scopedLedger);
+        return { balance: pos.outstandingBalance, totalCharges: pos.totalCharges };
       }
       const resIds = new Set(guestResList.map((r) => r.id));
       let totalBal = 0;
+      let totalCharges = 0;
       for (const r of guestResList) {
         const rLedger = scopedLedger.filter((e) => e.reservationId === r.id);
         const disp = computeReservationTaxAwareDisplay(r, hotelWithCatalog, rLedger, {
           taxVisibilityField: 'showOnFolio',
         });
         totalBal += disp.balance;
+        totalCharges += disp.netStayCharges;
       }
       const gEmail = guest.email?.toLowerCase().trim();
       const gPhone = guest.phone?.trim();
@@ -184,16 +191,27 @@ export function Reports() {
         return isGuestMatch && !e.voided && String(e.status || '').toLowerCase() !== 'voided';
       });
       if (unlinkedGuestEntries.length > 0) {
-        totalBal += calculateGuestFinancialPosition(
+        const unlinkedPos = calculateGuestFinancialPosition(
           guest,
           [],
           hotelWithCatalog,
           unlinkedGuestEntries
-        ).outstandingBalance;
+        );
+        totalBal += unlinkedPos.outstandingBalance;
+        totalCharges += unlinkedPos.totalCharges;
       }
-      return Number(totalBal.toFixed(2));
+      return {
+        balance: Number(totalBal.toFixed(2)),
+        totalCharges: Number(totalCharges.toFixed(2)),
+      };
     },
     [hotelWithCatalog]
+  );
+
+  const computeGuestTaxAwareBalance = useCallback(
+    (guest: Guest, guestResList: Reservation[], scopedLedger: LedgerEntry[]): number =>
+      computeGuestTaxAwareStats(guest, guestResList, scopedLedger).balance,
+    [computeGuestTaxAwareStats]
   );
 
   // 1. Real-time Firestore subscriptions for Reports
@@ -577,46 +595,11 @@ export function Reports() {
         return data;
       }
       case 'monthly_sales': {
-        const months: Record<string, { roomRev: number; fbRev: number; otherRev: number; taxRev: number; paidCollected: number }> = {};
-        
-        validLedgerEntries.forEach(e => {
-          const mDate = new Date(e.timestamp);
-          const monthStr = format(mDate, 'yyyy-MM');
-          if (!months[monthStr]) {
-            months[monthStr] = { roomRev: 0, fbRev: 0, otherRev: 0, taxRev: 0, paidCollected: 0 };
-          }
-          
-          const cat = (e.category || '').toLowerCase();
-          if (e.type === 'debit') {
-            if (cat === 'room') {
-              months[monthStr].roomRev += e.amount;
-            } else if (['restaurant', 'f & b', 'food', 'bar', 'beverage'].includes(cat)) {
-              months[monthStr].fbRev += e.amount;
-            } else if (cat === 'tax') {
-              months[monthStr].taxRev += e.amount;
-            } else if (cat !== 'refund') {
-              months[monthStr].otherRev += e.amount;
-            }
-          } else if (isActualPaymentLedgerEntry(e)) {
-            months[monthStr].paidCollected += e.amount;
-          }
+        return computeMonthlySalesReportRows({
+          reservations,
+          hotel: hotelWithCatalog || hotel,
+          ledgerEntries: validLedgerEntries,
         });
-        
-        return Object.entries(months)
-          .sort((a, b) => b[0].localeCompare(a[0]))
-          .map(([month, data]) => {
-            const totalExpected = data.roomRev + data.fbRev + data.otherRev + data.taxRev;
-            return {
-              Month: month,
-              'Expected Room Rev': data.roomRev,
-              'Expected F & B': data.fbRev,
-              'Expected Other': data.otherRev,
-              Taxes: data.taxRev,
-              'Total Expected': totalExpected,
-              'Actual Paid Collected': data.paidCollected,
-              'Outstanding Balance': Math.max(0, totalExpected - data.paidCollected)
-            };
-          });
       }
       case 'payments': {
         return ledgerEntries
@@ -747,8 +730,9 @@ export function Reports() {
           
           const pos = calculateGuestFinancialPosition(guest, guestRes, hotelWithCatalog || hotel, validLedgerEntries);
           const totalSpent = Math.max(0, pos.totalPayments - pos.totalRefunds);
-          const revenueGenerated = pos.totalCharges;
-          const taxAwareBal = computeGuestTaxAwareBalance(guest, guestRes, validLedgerEntries);
+          const taxAwareStats = computeGuestTaxAwareStats(guest, guestRes, validLedgerEntries);
+          const revenueGenerated = guestRes.length > 0 ? taxAwareStats.totalCharges : pos.totalCharges;
+          const taxAwareBal = taxAwareStats.balance;
           const outstandingDebt = guestRes.length > 0 ? Math.max(0, taxAwareBal) : Math.max(0, guest.ledgerBalance || 0);
 
           return {

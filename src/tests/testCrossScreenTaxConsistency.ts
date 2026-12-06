@@ -358,9 +358,17 @@ runTest('6. Checked-out reservations strictly preserve historical ledger/taxes e
 
 runTest('7. Audit Gate business logic (validateGuestAccount / canCheckout) remains completely untouched', () => {
   const hotel = makeHotelWithTax({ isInclusive: false });
+  const now = new Date();
+  const fmt = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const todayStr = fmt(now);
+  const tomorrowDate = new Date(now);
+  tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+  const tomorrowStr = fmt(tomorrowDate);
   const res = buildJepokk4eReservation({
     status: 'checked_in',
-    checkOut: '2026-12-05',
+    checkIn: todayStr,
+    checkOut: tomorrowStr,
     nights: 1,
     totalAmount: 141500,
     ledgerBalance: 141500,
@@ -381,6 +389,180 @@ runTest('7. Audit Gate business logic (validateGuestAccount / canCheckout) remai
   });
   assert.equal(audit.isValid, true);
   assert.equal(canCheckout(hotel, staff, res, night1OnlyLedger).allowed, true);
+});
+
+runTest('8. #JEPOKK4E 12:01 partial exclusive tax (Night 1 untaxed + F&B 10,750 + Deposit -15,781 + Night 2 + Night 2 VAT 10,612.50): reconciles consistently across all screens', () => {
+  const partialTaxLedger: LedgerEntry[] = [
+    ...night1OnlyLedger,
+    {
+      id: 'le-fb-beans',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'F & B',
+      amount: 10750,
+      description: 'Main Restaurant — F&B Charge (Bill #FB-20261205-1902): 1x Beans',
+      timestamp: '2026-12-05T10:43:00.000Z',
+    },
+    {
+      id: 'le-dep-pay',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'credit',
+      category: 'payment',
+      paymentMethod: 'deposit',
+      amount: 15781,
+      description: 'Paid from Guest Account Deposit',
+      timestamp: '2026-12-05T11:26:00.000Z',
+    },
+    {
+      id: 'le-night-2',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'room',
+      chargeType: 'stay_extension',
+      amount: 141500,
+      description: 'Nightly Room Charge [Extension]: 309 (Night of Dec 05, 2026) (Night 2 of 2)',
+      referenceId: 'JEPOKK4E_RES_NIGHT_2',
+      timestamp: '2026-12-05T11:45:00.000Z',
+    },
+    {
+      id: 'le-night-2-vat',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'tax',
+      amount: 10612.5,
+      description: 'VAT (7.5%) for Nightly Room Charge [Extension]: 309 (Night of Dec 05, 2026) (Night 2 of 2)',
+      timestamp: '2026-12-05T11:45:00.000Z',
+    },
+  ];
+
+  // 8A: Applicability = 'all' -> matches 10:47 baseline (VAT 22,031.25, Total 315,781.25, Balance 300,000.25)
+  const hotelAll = makeHotelWithTax({ isInclusive: false, category: 'all' });
+  const res = buildJepokk4eReservation();
+
+  const receiptAll = runReceiptSummary(hotelAll, res, partialTaxLedger);
+  const displayAll = computeReservationTaxAwareDisplay(res, hotelAll, partialTaxLedger);
+  const emailAll = computeEmailFinancialBreakdown({
+    hotel: hotelAll,
+    reservation: res,
+    ledgerEntries: partialTaxLedger,
+  });
+
+  assert.equal(receiptAll.subtotal, 293750);
+  assert.equal(receiptAll.exclusiveTaxTotal, 22031.25);
+  assert.equal(receiptAll.grandTotal, 315781.25);
+  assert.equal(receiptAll.balance, 300000.25);
+
+  assert.equal(displayAll.exclusiveTaxTotal, 22031.25);
+  assert.equal(displayAll.netStayCharges, 315781.25);
+  assert.equal(displayAll.balance, 300000.25);
+  assert.equal(Math.round(displayAll.balance), 300000);
+  assert.equal(Math.round(displayAll.netStayCharges), 315781);
+
+  assert.equal(emailAll.originalAmount, 315781.25);
+  assert.equal(emailAll.netPayableAmount, 315781.25);
+  assert.equal(emailAll.remainingBalance, 300000.25);
+
+  // Settle Payment breakdown math check
+  const settleTaxes = Number((displayAll.exclusiveTaxTotal + displayAll.inclusiveTaxTotal).toFixed(2));
+  const settlePayments = displayAll.netPaid;
+  const settleTotalCharges = Number((displayAll.balance + settlePayments).toFixed(2));
+  const settlePrincipal = Number((settleTotalCharges - settleTaxes).toFixed(2));
+  assert.equal(settlePrincipal, 293750);
+  assert.equal(settleTaxes, 22031.25);
+  assert.equal(settlePayments, 15781);
+  assert.equal(Number((settlePrincipal + settleTaxes - settlePayments).toFixed(2)), displayAll.balance);
+
+  // 8B: Applicability = 'room' -> VAT = 7.5% of 283,000 = 21,225, Total = 314,975, Balance = 299,194
+  const hotelRoom = makeHotelWithTax({ isInclusive: false, category: 'room' });
+  const receiptRoom = runReceiptSummary(hotelRoom, res, partialTaxLedger);
+  const displayRoom = computeReservationTaxAwareDisplay(res, hotelRoom, partialTaxLedger);
+  const emailRoom = computeEmailFinancialBreakdown({
+    hotel: hotelRoom,
+    reservation: res,
+    ledgerEntries: partialTaxLedger,
+  });
+
+  assert.equal(receiptRoom.subtotal, 293750);
+  assert.equal(receiptRoom.exclusiveTaxTotal, 21225);
+  assert.equal(receiptRoom.grandTotal, 314975);
+  assert.equal(receiptRoom.balance, 299194);
+  assert.equal(displayRoom.exclusiveTaxTotal, 21225);
+  assert.equal(displayRoom.netStayCharges, 314975);
+  assert.equal(displayRoom.balance, 299194);
+  assert.equal(emailRoom.netPayableAmount, 314975);
+  assert.equal(emailRoom.remainingBalance, 299194);
+});
+
+runTest('9. Mixed [Inclusive] Night 1 + Exclusive Night 2 ledger debits under active Exclusive rule still computes full exclusive tax', () => {
+  const hotelExcl = makeHotelWithTax({ isInclusive: false, category: 'room' });
+  const res = buildJepokk4eReservation();
+  const mixedLedger: LedgerEntry[] = [
+    {
+      id: 'mix-n1-net',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      type: 'debit',
+      category: 'room',
+      chargeType: 'room_rate',
+      amount: 131627.91,
+      description: 'Room Charge Night 1',
+      referenceId: 'JEPOKK4E_RES_NIGHT_1',
+      timestamp: '2026-12-04T10:17:00.000Z',
+    },
+    {
+      id: 'mix-n1-incl-tax',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      type: 'debit',
+      category: 'tax',
+      amount: 9872.09,
+      description: 'VAT (7.5%) [Inclusive] for Room Charge Night 1',
+      timestamp: '2026-12-04T10:17:00.000Z',
+    },
+    {
+      id: 'mix-n2',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      type: 'debit',
+      category: 'room',
+      chargeType: 'room_rate',
+      amount: 141500,
+      description: 'Room Charge Night 2',
+      referenceId: 'JEPOKK4E_RES_NIGHT_2',
+      timestamp: '2026-12-05T10:17:00.000Z',
+    },
+    {
+      id: 'mix-n2-excl-tax',
+      hotelId: 'hotel-tide',
+      reservationId: 'JEPOKK4E_RES',
+      type: 'debit',
+      category: 'tax',
+      amount: 10612.5,
+      description: 'VAT (7.5%) for Room Charge Night 2',
+      timestamp: '2026-12-05T10:17:00.000Z',
+    },
+  ];
+
+  const receipt = runReceiptSummary(hotelExcl, res, mixedLedger);
+  const display = computeReservationTaxAwareDisplay(res, hotelExcl, mixedLedger);
+  const email = computeEmailFinancialBreakdown({ hotel: hotelExcl, reservation: res, ledgerEntries: mixedLedger });
+
+  assert.equal(receipt.subtotal, 283000);
+  assert.equal(receipt.exclusiveTaxTotal, 21225);
+  assert.equal(receipt.grandTotal, 304225);
+  assert.equal(receipt.balance, 304225);
+  assert.equal(display.netStayCharges, 304225);
+  assert.equal(display.balance, 304225);
+  assert.equal(email.netPayableAmount, 304225);
+  assert.equal(email.remainingBalance, 304225);
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);

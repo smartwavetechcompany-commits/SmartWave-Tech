@@ -930,6 +930,13 @@ export function computeReceiptFinancialSummary(params: {
   }
 
   const totalChargeDebits = chargeDebits.reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+  const postedTransferDebits = debits
+    .filter((e) => {
+      if (isRateAdjustmentEntry(e)) return false;
+      const cat = getSafeStr(e.category).toLowerCase().trim();
+      return cat === 'transfer' || cat === 'city_ledger';
+    })
+    .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
 
   const subtotal = useLedgerAsSingleSource
     ? Math.max(
@@ -938,7 +945,8 @@ export function computeReceiptFinancialSummary(params: {
           (
             folioSummary.grossTotal -
             folioSummary.exclusiveTaxes -
-            staleMergedExclusiveTax +
+            staleMergedExclusiveTax -
+            postedTransferDebits +
             unpostedRoomBase +
             unpostedLiveOverstayAmount
           ).toFixed(2)
@@ -950,7 +958,8 @@ export function computeReceiptFinancialSummary(params: {
           (
             totalChargeDebits -
             folioSummary.rateAdjustmentIncreases -
-            totalExclusiveTaxDebits +
+            totalExclusiveTaxDebits -
+            postedTransferDebits +
             unpostedRoomBase +
             unpostedLiveOverstayAmount
           ).toFixed(2)
@@ -1147,7 +1156,9 @@ export function computeReceiptFinancialSummary(params: {
       } else {
         amount = (tax.isInclusive && matchingInclusiveTaxDebits.length > 0
           ? matchingInclusiveTaxDebits
-          : matchingAllTaxDebits
+          : !tax.isInclusive && matchingExclusiveTaxDebits.length > 0
+            ? matchingExclusiveTaxDebits
+            : matchingAllTaxDebits
         ).reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
 
         const baseUnpostedExcl =
@@ -1177,8 +1188,9 @@ export function computeReceiptFinancialSummary(params: {
           amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
         }
 
-        // For active stays with exclusive tax debits: keep display synced if discounts reduce taxable base
-        // or if the configured tax percentage changed after earlier nights posted
+        // For active stays with exclusive tax debits: keep display synced if discounts reduce taxable base,
+        // if the configured tax percentage changed after earlier nights posted,
+        // or if earlier/other applicable charges were posted without matching exclusive tax debits
         const hasRateChangeInLedger =
           allowLiveTaxModeSync &&
           !tax.isInclusive &&
@@ -1186,10 +1198,15 @@ export function computeReceiptFinancialSummary(params: {
           matchingExclusiveTaxDebits.some(
             (e) => !getSafeStr(e.description).includes(`(${pct}%)`)
           );
-        if (allowLiveTaxModeSync && !tax.isInclusive && (reducesTaxableBase || hasRateChangeInLedger)) {
+        if (allowLiveTaxModeSync && !tax.isInclusive && pct > 0) {
           const targetExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
-          taxSyncAdjustment += Number((targetExcl - amount).toFixed(2));
-          amount = targetExcl;
+          if (reducesTaxableBase || hasRateChangeInLedger) {
+            taxSyncAdjustment += Number((targetExcl - amount).toFixed(2));
+            amount = targetExcl;
+          } else if (targetExcl > amount + 0.05) {
+            missingPostedExclusiveTax += Number((targetExcl - amount).toFixed(2));
+            amount = targetExcl;
+          }
         }
       }
 
@@ -1617,5 +1634,445 @@ export function computeReservationTaxAwareDisplay(
     displayMode,
   };
 }
+
+export interface MonthlySalesReportRow {
+  Month: string;
+  'Expected Room Rev': number;
+  'Expected F & B': number;
+  'Expected Other': number;
+  Taxes: number;
+  'Total Expected': number;
+  'Actual Paid Collected': number;
+  'Outstanding Balance': number;
+}
+
+const isRoomLedgerBucket = (entry: LedgerEntry): boolean => {
+  const cat = getSafeStr(entry.category).toLowerCase().trim();
+  const ct = getSafeStr(entry.chargeType).toLowerCase().trim();
+  return (
+    cat === 'room' ||
+    ct === 'room_rate' ||
+    ct === 'overstay' ||
+    ct === 'stay_extension' ||
+    ct === 'extension'
+  );
+};
+
+const isFnbLedgerBucket = (entry: LedgerEntry): boolean => {
+  const cat = getSafeStr(entry.category).toLowerCase().trim();
+  return (
+    cat === 'f & b' ||
+    cat === 'f&b' ||
+    cat === 'restaurant' ||
+    cat === 'food' ||
+    cat === 'drink' ||
+    cat === 'bar' ||
+    cat === 'beverage'
+  );
+};
+
+const isActualPaymentEntryReadOnly = (entry: LedgerEntry): boolean => {
+  if (!entry || entry.type !== 'credit') return false;
+  const cat = getSafeStr(entry.category).toLowerCase().trim();
+  const desc = getSafeStr(entry.description).toLowerCase();
+  if (cat === 'payment' || cat === 'corporate_payment') return true;
+  if (cat === 'city_ledger' && !desc.includes('transfer')) return true;
+  return false;
+};
+
+const round2Monthly = (val: number): number => {
+  const r = Number(val.toFixed(2));
+  return Math.abs(r) < 0.005 ? 0 : r;
+};
+
+/**
+ * Pure, read-only aggregator for the Monthly Sale Report in Reports.tsx.
+ * Derives each reservation's figures from `computeReservationTaxAwareDisplay` so
+ * Room, F&B, Other, Taxes, Total Expected, Actual Paid Collected, and Outstanding Balance
+ * reflect live Tax Management settings (Exclusive / Inclusive / Inactive / Discounts reduce taxable base),
+ * unposted nights, overstays, rate adjustments, discounts, reversals, and refunds consistently with the PMS.
+ */
+export function computeMonthlySalesReportRows(params: {
+  reservations: Reservation[];
+  hotel: Hotel | null | undefined;
+  ledgerEntries: LedgerEntry[];
+}): MonthlySalesReportRow[] {
+  const { reservations = [], hotel, ledgerEntries = [] } = params;
+  const safeHotel = (hotel || ({ id: '', name: '', taxes: [] } as unknown as Hotel)) as Hotel;
+  const activeLedger = (ledgerEntries || []).filter(isValidPostedLedgerEntry);
+
+  const resIdSet = new Set(reservations.map((r) => r.id).filter(Boolean));
+  const ledgerByResId = new Map<string, LedgerEntry[]>();
+  const unlinkedEntries: LedgerEntry[] = [];
+
+  for (const entry of activeLedger) {
+    if (entry.reservationId && resIdSet.has(entry.reservationId)) {
+      const list = ledgerByResId.get(entry.reservationId);
+      if (list) list.push(entry);
+      else ledgerByResId.set(entry.reservationId, [entry]);
+    } else {
+      unlinkedEntries.push(entry);
+    }
+  }
+
+  interface MonthBucket {
+    roomRev: number;
+    fbRev: number;
+    otherRev: number;
+    taxRev: number;
+    totalExpected: number;
+    paidCollected: number;
+    outstanding: number;
+  }
+
+  const months = new Map<string, MonthBucket>();
+  const getOrCreateBucket = (monthStr: string): MonthBucket => {
+    let b = months.get(monthStr);
+    if (!b) {
+      b = {
+        roomRev: 0,
+        fbRev: 0,
+        otherRev: 0,
+        taxRev: 0,
+        totalExpected: 0,
+        paidCollected: 0,
+        outstanding: 0,
+      };
+      months.set(monthStr, b);
+    }
+    return b;
+  };
+
+  // 1. Aggregate every reservation via computeReservationTaxAwareDisplay
+  for (const res of reservations) {
+    const resLedger = ledgerByResId.get(res.id) || [];
+    const disp = computeReservationTaxAwareDisplay(res, safeHotel, resLedger, {
+      taxVisibilityField: 'showOnFolio',
+    });
+    const s = disp.summary;
+
+    if (
+      s.isNoShowOrCancelledRes &&
+      disp.netStayCharges <= 0.01 &&
+      disp.netPaid <= 0.01 &&
+      Math.abs(disp.balance) <= 0.01
+    ) {
+      continue;
+    }
+
+    const anchorTs = res.checkIn || (res as any).createdAt || resLedger[0]?.timestamp;
+    const monthStr = safeFormatDate(anchorTs, 'yyyy-MM', '');
+    if (!monthStr || monthStr === 'N/A') continue;
+
+    // Exclude internal AR transfers when both sides sit on the same reservation ledger
+    const transferDebitsAmt = s.chargeDebits
+      .filter((e) => {
+        const cat = getSafeStr(e.category).toLowerCase().trim();
+        return cat === 'city_ledger' || cat === 'transfer';
+      })
+      .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+    const offsetTransfer = Math.min(transferDebitsAmt, disp.totalTransfers);
+
+    const unmatchedExclusiveLedgerTax =
+      disp.otherTaxAmount > 0.01 && disp.taxTotal < disp.totalExclusiveTaxDebits - 0.01
+        ? Math.max(0, disp.totalExclusiveTaxDebits - disp.taxTotal)
+        : 0;
+    const resTaxes = round2Monthly(disp.taxTotal + unmatchedExclusiveLedgerTax);
+    const resTotalExpected = Math.max(
+      0,
+      round2Monthly(disp.netStayCharges - disp.totalDiscounts - disp.totalReversals - offsetTransfer)
+    );
+    const legacyResPaidFallback =
+      !s.hasPaymentInLedger && !s.useLedgerAsSingleSource && !s.isNoShowOrCancelledRes
+        ? Number(res.paidAmount) || 0
+        : 0;
+    const resGrossPaid = s.totalPayments + legacyResPaidFallback;
+    const resPaidCollected = Math.max(
+      0,
+      round2Monthly(resGrossPaid - disp.totalRefunds - disp.totalLinkedRoomAllocations)
+    );
+    const resOutstanding = Math.max(0, round2Monthly(disp.balance));
+
+    const netDeptRevenueTarget = Math.max(0, round2Monthly(resTotalExpected - resTaxes));
+
+    let rawRoom = 0;
+    let rawFb = 0;
+    let rawOther = 0;
+
+    if (s.isNoShowOrCancelledRes) {
+      for (const e of s.chargeDebits) {
+        const cat = getSafeStr(e.category).toLowerCase().trim();
+        if (cat === 'tax' || cat === 'refund' || cat === 'city_ledger' || cat === 'transfer') continue;
+        const amt = Number(e.amount) || 0;
+        if (isRoomLedgerBucket(e)) rawRoom += amt;
+        else if (isFnbLedgerBucket(e)) rawFb += amt;
+        else rawOther += amt;
+      }
+    } else {
+      const postedRoomNonTax = s.debits
+        .filter((e) => !isRateAdjustmentEntry(e) && isRoomLedgerBucket(e))
+        .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+
+      const postedFnbNonTax = s.debits
+        .filter((e) => !isRateAdjustmentEntry(e) && isFnbLedgerBucket(e))
+        .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+
+      const postedOtherEntries = s.debits.filter((e) => {
+        if (isRateAdjustmentEntry(e)) return false;
+        const cat = getSafeStr(e.category).toLowerCase().trim();
+        if (cat === 'tax' || cat === 'refund' || cat === 'transfer' || cat === 'city_ledger') {
+          return false;
+        }
+        return !isRoomLedgerBucket(e) && !isFnbLedgerBucket(e);
+      });
+      const postedOtherNonTax = postedOtherEntries.reduce(
+        (acc, e) => acc + (Number(e.amount) || 0),
+        0
+      );
+      const postedOtherDescs = postedOtherEntries
+        .map((e) => getSafeStr(e.description).toLowerCase().trim())
+        .filter(Boolean);
+
+      const isServiceInclDesc = (desc: string) =>
+        desc.includes('inclusive') &&
+        (desc.includes('service') ||
+          desc.includes('laundry') ||
+          postedOtherDescs.some((sd) => desc.includes(sd)));
+
+      const postedFnbInclTax = s.debits
+        .filter((e) => {
+          if (getSafeStr(e.category).toLowerCase() !== 'tax') return false;
+          const desc = getSafeStr(e.description).toLowerCase();
+          return (
+            desc.includes('inclusive') &&
+            (desc.includes('restaurant') ||
+              desc.includes('f & b') ||
+              desc.includes('f&b') ||
+              desc.includes('food'))
+          );
+        })
+        .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+
+      const postedOtherInclTax = s.debits
+        .filter((e) => {
+          if (getSafeStr(e.category).toLowerCase() !== 'tax') return false;
+          const desc = getSafeStr(e.description).toLowerCase();
+          return isServiceInclDesc(desc);
+        })
+        .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+
+      const postedRoomInclTax = s.debits
+        .filter((e) => {
+          if (getSafeStr(e.category).toLowerCase() !== 'tax') return false;
+          const desc = getSafeStr(e.description).toLowerCase();
+          return (
+            desc.includes('inclusive') &&
+            !desc.includes('restaurant') &&
+            !desc.includes('f & b') &&
+            !desc.includes('f&b') &&
+            !desc.includes('food') &&
+            !isServiceInclDesc(desc)
+          );
+        })
+        .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+
+      rawRoom = Math.max(
+        0,
+        postedRoomNonTax +
+          postedRoomInclTax +
+          s.unpostedRoomBase +
+          s.unpostedLiveOverstayAmount +
+          s.totalRateAdjustments
+      );
+      rawFb = Math.max(0, postedFnbNonTax + postedFnbInclTax);
+      rawOther = Math.max(0, postedOtherNonTax + postedOtherInclTax);
+
+      // Zero-ledger reservation fallback: entire pre-tax + inclusive base is room revenue
+      if (rawRoom + rawFb + rawOther <= 0.01 && netDeptRevenueTarget > 0.01) {
+        rawRoom = netDeptRevenueTarget + disp.inclusiveTaxTotal;
+      }
+
+      const hasCheckedOutExclusiveOnlyLedger =
+        res.status === 'checked_out' &&
+        s.totalTaxDebits > 0.01 &&
+        !s.debits.some(
+          (e) =>
+            getSafeStr(e.category).toLowerCase() === 'tax' &&
+            e.type === 'debit' &&
+            getSafeStr(e.description).toLowerCase().includes('inclusive')
+        );
+
+      // Subtract inclusive taxes from their respective departments so Room + F&B + Other + Taxes = Total Expected
+      if (!hasCheckedOutExclusiveOnlyLedger) {
+        for (const tax of s.taxBreakdown) {
+          if (!tax.isInclusive || !(tax.amount > 0)) continue;
+          const taxCat = getSafeStr(tax.category).toLowerCase().trim();
+          if (taxCat === 'room') {
+            rawRoom = Math.max(0, rawRoom - tax.amount);
+          } else if (taxCat === 'restaurant' || taxCat === 'f & b' || taxCat === 'f&b' || taxCat === 'food') {
+            rawFb = Math.max(0, rawFb - tax.amount);
+          } else if (taxCat === 'service') {
+            rawOther = Math.max(0, rawOther - tax.amount);
+          } else {
+            const totalGross = rawRoom + rawFb + rawOther;
+            if (totalGross > 0.01) {
+              const rShare = rawRoom / totalGross;
+              const fShare = rawFb / totalGross;
+              const oShare = rawOther / totalGross;
+              rawRoom = Math.max(0, rawRoom - tax.amount * rShare);
+              rawFb = Math.max(0, rawFb - tax.amount * fShare);
+              rawOther = Math.max(0, rawOther - tax.amount * oShare);
+            }
+          }
+        }
+      }
+    }
+
+    // Reconcile departmental revenue sum to exact netDeptRevenueTarget (handles discounts, reversals & legacy overrides)
+    const rawSum = rawRoom + rawFb + rawOther;
+    let resRoomRev = 0;
+    let resFbRev = 0;
+    let resOtherRev = 0;
+
+    if (netDeptRevenueTarget <= 0.005) {
+      resRoomRev = 0;
+      resFbRev = 0;
+      resOtherRev = 0;
+    } else if (rawSum > 0.01) {
+      const scale = netDeptRevenueTarget / rawSum;
+      resRoomRev = round2Monthly(rawRoom * scale);
+      resFbRev = round2Monthly(rawFb * scale);
+      resOtherRev = round2Monthly(netDeptRevenueTarget - resRoomRev - resFbRev);
+      if (resOtherRev < 0) {
+        resFbRev = Math.max(0, round2Monthly(resFbRev + resOtherRev));
+        resOtherRev = Math.max(0, round2Monthly(netDeptRevenueTarget - resRoomRev - resFbRev));
+      }
+    } else {
+      resRoomRev = netDeptRevenueTarget;
+    }
+
+    const bucket = getOrCreateBucket(monthStr);
+    bucket.roomRev += resRoomRev;
+    bucket.fbRev += resFbRev;
+    bucket.otherRev += resOtherRev;
+    bucket.taxRev += resTaxes;
+    bucket.totalExpected += resTotalExpected;
+    bucket.paidCollected += resPaidCollected;
+    bucket.outstanding += resOutstanding;
+  }
+
+  // 2. Include any standalone/unlinked valid ledger entries (e.g. corporate direct charges or settlements without reservation match)
+  const unlinkedByMonth = new Map<
+    string,
+    {
+      roomRev: number;
+      fbRev: number;
+      otherRev: number;
+      taxRev: number;
+      discountsOrReversals: number;
+      paidCredits: number;
+      refundDebits: number;
+    }
+  >();
+
+  for (const e of unlinkedEntries) {
+    if (isRateAdjustmentEntry(e)) continue;
+    const cat = getSafeStr(e.category).toLowerCase().trim();
+    const desc = getSafeStr(e.description).toLowerCase();
+    if (cat === 'transfer' || (cat === 'city_ledger' && desc.includes('transfer'))) {
+      continue;
+    }
+
+    const monthStr = safeFormatDate(e.timestamp, 'yyyy-MM', '');
+    if (!monthStr || monthStr === 'N/A') continue;
+
+    let ub = unlinkedByMonth.get(monthStr);
+    if (!ub) {
+      ub = {
+        roomRev: 0,
+        fbRev: 0,
+        otherRev: 0,
+        taxRev: 0,
+        discountsOrReversals: 0,
+        paidCredits: 0,
+        refundDebits: 0,
+      };
+      unlinkedByMonth.set(monthStr, ub);
+    }
+
+    const amt = Number(e.amount) || 0;
+    if (e.type === 'debit') {
+      if (cat === 'refund') {
+        if (!isLinkedRoomCreditAllocationEntry(e)) {
+          ub.refundDebits += amt;
+        }
+      } else if (cat === 'tax') {
+        ub.taxRev += amt;
+      } else if (isRoomLedgerBucket(e)) {
+        ub.roomRev += amt;
+      } else if (isFnbLedgerBucket(e)) {
+        ub.fbRev += amt;
+      } else {
+        ub.otherRev += amt;
+      }
+    } else if (e.type === 'credit') {
+      if (isActualPaymentEntryReadOnly(e)) {
+        ub.paidCredits += amt;
+      } else if (
+        cat === 'discount' ||
+        cat === 'reversal' ||
+        desc.includes('discount') ||
+        desc.includes('promo') ||
+        desc.startsWith('reversal') ||
+        desc.includes('reversal:')
+      ) {
+        ub.discountsOrReversals += amt;
+      }
+    }
+  }
+
+  for (const [monthStr, ub] of unlinkedByMonth.entries()) {
+    const grossUnlinkedNonTax = ub.roomRev + ub.fbRev + ub.otherRev;
+    const totalUnlinkedExpected = Math.max(
+      0,
+      round2Monthly(grossUnlinkedNonTax + ub.taxRev - ub.discountsOrReversals)
+    );
+    const netUnlinkedPaid = Math.max(0, round2Monthly(ub.paidCredits - ub.refundDebits));
+    const netDeptTarget = Math.max(0, round2Monthly(totalUnlinkedExpected - ub.taxRev));
+
+    let uRoom = 0;
+    let uFb = 0;
+    let uOther = 0;
+    if (grossUnlinkedNonTax > 0.01 && netDeptTarget > 0.01) {
+      const scale = netDeptTarget / grossUnlinkedNonTax;
+      uRoom = round2Monthly(ub.roomRev * scale);
+      uFb = round2Monthly(ub.fbRev * scale);
+      uOther = Math.max(0, round2Monthly(netDeptTarget - uRoom - uFb));
+    }
+
+    const bucket = getOrCreateBucket(monthStr);
+    bucket.roomRev += uRoom;
+    bucket.fbRev += uFb;
+    bucket.otherRev += uOther;
+    bucket.taxRev += round2Monthly(ub.taxRev);
+    bucket.totalExpected += totalUnlinkedExpected;
+    bucket.paidCollected += netUnlinkedPaid;
+    bucket.outstanding += Math.max(0, round2Monthly(totalUnlinkedExpected - netUnlinkedPaid));
+  }
+
+  return Array.from(months.entries())
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .map(([month, data]) => ({
+      Month: month,
+      'Expected Room Rev': round2Monthly(data.roomRev),
+      'Expected F & B': round2Monthly(data.fbRev),
+      'Expected Other': round2Monthly(data.otherRev),
+      Taxes: round2Monthly(data.taxRev),
+      'Total Expected': round2Monthly(data.totalExpected),
+      'Actual Paid Collected': round2Monthly(data.paidCollected),
+      'Outstanding Balance': round2Monthly(data.outstanding),
+    }));
+}
+
 
 
