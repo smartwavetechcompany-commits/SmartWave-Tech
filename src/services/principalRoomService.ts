@@ -11,9 +11,10 @@ import {
 import { db } from '../firebase';
 import { Reservation, LedgerEntry, Room, Hotel } from '../types';
 import { createAuditLog } from '../utils/database';
-import { postToLedger, settleLedger, syncKitchenOrdersForReservation, reconcileAndRepairReservationFinancials } from './ledgerService';
+import { postToLedger, settleLedger, syncKitchenOrdersForReservation, reconcileAndRepairReservationFinancials, processAutomatedBillingForReservation } from './ledgerService';
 import { validateLedgerTransaction } from './financialService';
 import { calculateBilling, getReservationLiveBalance } from '../utils/billingEngine';
+import { getUnpostedDueStayCharges } from '../utils/receiptStayReconciliation';
 import { parseTimestampToDate } from '../utils/dateUtils';
 import { format, differenceInDays, startOfDay } from 'date-fns';
 import { toast } from 'sonner';
@@ -804,15 +805,73 @@ export const principalRoomService = {
     targetChildId?: string,
     userContext?: { uid: string; email?: string; role?: string; displayName?: string }
   ): Promise<{ success: boolean; message: string; checkedOutRooms: string[] }> {
-    const batch = writeBatch(db);
-    const checkedOutRooms: string[] = [];
-
     const now = new Date();
     const nowIso = now.toISOString();
     const checkoutDateStr = format(now, 'yyyy-MM-dd');
     const checkoutTimeStr = format(now, 'HH:mm');
     const checkoutStaffEmail = userContext?.email || 'System';
     const checkoutStaffName = userContext?.displayName || userContext?.email || 'Front Desk Staff';
+
+    let targetsToCheckout: Reservation[] = [];
+    let linkedTargetRes: Reservation | null = null;
+
+    if (mode === 'entire_group') {
+      targetsToCheckout = [...allReservationsInGroup];
+    } else if (mode === 'master_only') {
+      targetsToCheckout = [masterReservation];
+    } else if (mode === 'linked_only' && targetChildId) {
+      const targetRes = allReservationsInGroup.find(r => r.id === targetChildId);
+      if (!targetRes) {
+        throw new Error('Target linked room not found in group');
+      }
+      linkedTargetRes = targetRes;
+      targetsToCheckout = [targetRes];
+    }
+
+    // Pre-checkout authoritative billing & unposted-charge verification BEFORE committing checkout
+    const hotelSnap = await getDoc(doc(db, 'hotels', hotelId));
+    const resolvedHotel = (hotelSnap.exists() ? { id: hotelSnap.id, ...hotelSnap.data() } : { id: hotelId }) as Hotel;
+    const freshTargets: Reservation[] = [];
+
+    for (const target of targetsToCheckout) {
+      await reconcileAndRepairReservationFinancials(hotelId, target.id);
+      const preResSnap = await getDoc(doc(db, 'hotels', hotelId, 'reservations', target.id));
+      const resForBilling = preResSnap.exists()
+        ? ({ ...preResSnap.data(), id: preResSnap.id } as Reservation)
+        : target;
+      await processAutomatedBillingForReservation(
+        resolvedHotel,
+        resForBilling,
+        userContext?.uid || 'system',
+        now
+      );
+
+      const [freshResSnap, freshLedgerSnap] = await Promise.all([
+        getDoc(doc(db, 'hotels', hotelId, 'reservations', target.id)),
+        getDocs(query(collection(db, 'hotels', hotelId, 'ledger'), where('reservationId', '==', target.id))),
+      ]);
+      const freshRes = (freshResSnap.exists()
+        ? { ...freshResSnap.data(), id: freshResSnap.id }
+        : resForBilling) as Reservation;
+      const freshLedger = freshLedgerSnap.docs.map(d => ({ id: d.id, ...d.data() } as LedgerEntry));
+
+      const unpostedCheck = getUnpostedDueStayCharges({
+        reservation: freshRes,
+        hotel: resolvedHotel,
+        ledgerEntries: freshLedger,
+        now,
+        isPreCheckout: true,
+      });
+      if (unpostedCheck.hasUnpostedCharges) {
+        throw new Error(
+          `Checkout blocked for Room ${freshRes.roomNumber}: ${unpostedCheck.totalUnpostedAmount.toLocaleString()} in accrued room/overstay charges could not be posted to the ledger.`
+        );
+      }
+      freshTargets.push(freshRes);
+    }
+
+    const batch = writeBatch(db);
+    const checkedOutRooms: string[] = [];
 
     const applyCheckoutWrites = (res: Reservation) => {
       const isEarlyCheckout = Boolean(res.checkOut && checkoutDateStr < res.checkOut);
@@ -830,7 +889,9 @@ export const principalRoomService = {
         actualCheckOut: nowIso,
         checkedOutBy: checkoutStaffEmail,
         checkedOutByName: checkoutStaffName,
-        ...(isEarlyCheckout && earlyCheckoutNights !== undefined ? { nights: earlyCheckoutNights, overstayNights: 0 } : {}),
+        ...(isEarlyCheckout && earlyCheckoutNights !== undefined
+          ? { nights: earlyCheckoutNights, overstayNights: 0 }
+          : { nights: res.nights || 1, overstayNights: res.overstayNights ?? 0 }),
         updatedAt: nowIso
       });
 
@@ -875,29 +936,15 @@ export const principalRoomService = {
 
     const checkedOutReservationIds: string[] = [];
 
-    if (mode === 'entire_group') {
-      // Checkout master and all linked rooms
-      for (const res of allReservationsInGroup) {
-        applyCheckoutWrites(res);
-        checkedOutReservationIds.push(res.id);
-      }
-    } else if (mode === 'master_only') {
-      // Checkout master reservation only, but keep linked rooms active
-      applyCheckoutWrites(masterReservation);
-      checkedOutReservationIds.push(masterReservation.id);
-    } else if (mode === 'linked_only' && targetChildId) {
-      // Checkout a single linked room
-      const targetRes = allReservationsInGroup.find(r => r.id === targetChildId);
-      if (!targetRes) {
-        throw new Error('Target linked room not found in group');
-      }
+    for (const freshRes of freshTargets) {
+      applyCheckoutWrites(freshRes);
+      checkedOutReservationIds.push(freshRes.id);
+    }
 
-      applyCheckoutWrites(targetRes);
-      checkedOutReservationIds.push(targetRes.id);
-
+    if (mode === 'linked_only' && linkedTargetRes) {
       // Remove from master linked list
-      const updatedLinkedIds = (masterReservation.linkedReservationIds || []).filter(id => id !== targetRes.id);
-      const updatedLinkedRooms = (masterReservation.linkedRoomNumbers || []).filter(rm => rm !== targetRes.roomNumber);
+      const updatedLinkedIds = (masterReservation.linkedReservationIds || []).filter(id => id !== linkedTargetRes!.id);
+      const updatedLinkedRooms = (masterReservation.linkedRoomNumbers || []).filter(rm => rm !== linkedTargetRes!.roomNumber);
 
       const masterDocRef = doc(db, 'hotels', hotelId, 'reservations', masterReservation.id);
       batch.update(masterDocRef, {
@@ -909,7 +956,7 @@ export const principalRoomService = {
 
     await batch.commit();
 
-    // Authoritatively reconcile financials so ledgerBalance, totalAmount, and nights match post-checkout
+    // Sync final post-checkout reservation metrics safely
     await Promise.all(
       checkedOutReservationIds.map(resId =>
         reconcileAndRepairReservationFinancials(hotelId, resId).catch(() => {})

@@ -1,4 +1,4 @@
-import { addDays, format } from 'date-fns';
+import { addDays, differenceInDays, format, startOfDay } from 'date-fns';
 import type { Hotel, LedgerEntry, Reservation, Tax } from '../types';
 import {
   calculateBookedRoomTotal,
@@ -290,8 +290,9 @@ export function computeReceiptUnpostedBookedNights(params: {
   reconciledEntries: LedgerEntry[];
   postedBookedRoomDebits?: LedgerEntry[];
   folioType?: 'guest' | 'company' | 'all';
+  currentTime?: Date;
 }): ReceiptUnpostedBookedStayResult {
-  const { reservation, hotel, reconciledEntries, folioType = 'all' } = params;
+  const { reservation, hotel, reconciledEntries, folioType = 'all', currentTime } = params;
 
   if (
     !reservation ||
@@ -317,7 +318,7 @@ export function computeReceiptUnpostedBookedNights(params: {
     reservation.checkOut,
     reservation.overstayNights,
     reservation.status,
-    { hotel, res: reservation }
+    { hotel, res: reservation, ...(currentTime ? { currentTime } : {}) }
   );
   const bookedNightsCount = Math.max(1, duration.bookedNights || reservation.nights || 1);
 
@@ -974,6 +975,7 @@ export function computeReceiptFinancialSummary(params: {
   reconciledEntries: LedgerEntry[];
   processedEntries: LedgerEntry[];
   activeCorpReservations?: Reservation[];
+  currentTime?: Date;
 }): ReceiptFinancialSummaryResult {
   const {
     hotel,
@@ -985,6 +987,7 @@ export function computeReceiptFinancialSummary(params: {
     reconciledEntries,
     processedEntries,
     activeCorpReservations = [],
+    currentTime,
   } = params;
 
   const isNoShowOrCancelledRes =
@@ -1068,7 +1071,7 @@ export function computeReceiptFinancialSummary(params: {
         reservation.checkOut,
         reservation.overstayNights,
         reservation.status,
-        { hotel, res: reservation }
+        { hotel, res: reservation, ...(currentTime ? { currentTime } : {}) }
       )
     : null;
 
@@ -1087,6 +1090,7 @@ export function computeReceiptFinancialSummary(params: {
       reconciledEntries,
       postedBookedRoomDebits,
       folioType,
+      currentTime,
     });
     unpostedRoomBase = unpostedBookedStay.unpostedBookedRoomBase;
 
@@ -1855,10 +1859,12 @@ export function computeReservationTaxAwareDisplay(
   options?: {
     folioType?: 'guest' | 'company' | 'all';
     taxVisibilityField?: 'showOnReceipt' | 'showOnFolio';
+    currentTime?: Date;
   }
 ): ReservationTaxAwareDisplay {
   const folioType = options?.folioType || 'all';
   const showField = options?.taxVisibilityField || 'showOnFolio';
+  const currentTime = options?.currentTime;
 
   const activeLedger = (ledgerEntries || []).filter(isValidPostedLedgerEntry);
   const resLedger = activeLedger.filter(
@@ -1915,6 +1921,7 @@ export function computeReservationTaxAwareDisplay(
     filteredEntries,
     reconciledEntries,
     processedEntries,
+    currentTime,
   });
 
   const inclusiveTaxTotal = Number(
@@ -1954,6 +1961,122 @@ export function computeReservationTaxAwareDisplay(
     netPaid: summary.netPaid,
     balance: summary.balance,
     displayMode,
+  };
+}
+
+export interface UnpostedDueStayChargesResult {
+  hasUnpostedCharges: boolean;
+  unpostedRoomBase: number;
+  unpostedLiveOverstayAmount: number;
+  unpostedExclusiveTax: number;
+  totalUnpostedAmount: number;
+  unpostedBookedNightsCount: number;
+  unpostedOverstayNightsCount: number;
+}
+
+/**
+ * Pure, read-only guard helper used before checkout finalization and cash/bank refunds
+ * to verify no accrued booked-night or overstay charges remain unposted to the ledger.
+ */
+export function getUnpostedDueStayCharges(params: {
+  reservation: Reservation;
+  hotel: Hotel | null | undefined;
+  ledgerEntries: LedgerEntry[];
+  now?: Date;
+  isPreCheckout?: boolean;
+}): UnpostedDueStayChargesResult {
+  const { reservation, hotel, ledgerEntries, now = new Date(), isPreCheckout = false } = params;
+  const zero: UnpostedDueStayChargesResult = {
+    hasUnpostedCharges: false,
+    unpostedRoomBase: 0,
+    unpostedLiveOverstayAmount: 0,
+    unpostedExclusiveTax: 0,
+    totalUnpostedAmount: 0,
+    unpostedBookedNightsCount: 0,
+    unpostedOverstayNightsCount: 0,
+  };
+
+  if (!reservation || !hotel) return zero;
+  if (reservation.status === 'no_show' || reservation.status === 'cancelled') return zero;
+
+  let effectiveReservation = reservation;
+  if (isPreCheckout) {
+    const checkoutDateStr = format(now, 'yyyy-MM-dd');
+    const isEarlyCheckout = Boolean(reservation.checkOut && checkoutDateStr < reservation.checkOut);
+    if (isEarlyCheckout) {
+      const earlyCheckoutNights = Math.max(
+        1,
+        differenceInDays(startOfDay(now), startOfDay(parseTimestampToDate(reservation.checkIn)))
+      );
+      effectiveReservation = {
+        ...reservation,
+        checkOut: checkoutDateStr,
+        nights: earlyCheckoutNights,
+        overstayNights: 0,
+      };
+    }
+  }
+
+  const display = computeReservationTaxAwareDisplay(effectiveReservation, hotel, ledgerEntries, {
+    folioType: 'all',
+    taxVisibilityField: 'showOnFolio',
+    currentTime: now,
+  });
+  const s = display.summary;
+  const allowOverstay = hotel.autoChargeOverstays !== false && effectiveReservation.autoNightDeduction !== false;
+  const unpostedRoomBase = Number((s.unpostedRoomBase || 0).toFixed(2));
+  const { exclusiveRoomTaxRatePct } = getActiveRoomExclusiveTaxes(hotel);
+
+  let unpostedOverstayNightsCount = allowOverstay ? s.unpostedOverstayNights || 0 : 0;
+  let unpostedLiveOverstayAmount = allowOverstay ? Number((s.unpostedLiveOverstayAmount || 0).toFixed(2)) : 0;
+  let unpostedExclusiveTax = 0;
+
+  if (effectiveReservation.status === 'checked_out') {
+    if (
+      allowOverstay &&
+      s.liveStayDuration &&
+      s.liveStayDuration.overstayNights > s.postedOverstayCount
+    ) {
+      const missingOverstayNights = s.liveStayDuration.overstayNights - s.postedOverstayCount;
+      const overstayRate = BillingEngine.getOverstayNightlyRate(effectiveReservation, hotel, ledgerEntries);
+      if (overstayRate > 0.01) {
+        unpostedOverstayNightsCount = missingOverstayNights;
+        unpostedLiveOverstayAmount = Number((missingOverstayNights * overstayRate).toFixed(2));
+      }
+    }
+    const baseSum = unpostedRoomBase + unpostedLiveOverstayAmount;
+    if (baseSum > 0.01) {
+      unpostedExclusiveTax =
+        s.unpostedRoomExclusiveTax > 0.01
+          ? Number(s.unpostedRoomExclusiveTax.toFixed(2))
+          : exclusiveRoomTaxRatePct > 0
+            ? Number(((baseSum * exclusiveRoomTaxRatePct) / 100).toFixed(2))
+            : 0;
+    }
+  } else {
+    if (allowOverstay) {
+      unpostedExclusiveTax = Number((s.unpostedRoomExclusiveTax || 0).toFixed(2));
+    } else if (unpostedRoomBase > 0.01) {
+      unpostedExclusiveTax =
+        exclusiveRoomTaxRatePct > 0
+          ? Number(((unpostedRoomBase * exclusiveRoomTaxRatePct) / 100).toFixed(2))
+          : 0;
+    }
+  }
+
+  const totalUnpostedAmount = Number(
+    (unpostedRoomBase + unpostedLiveOverstayAmount + unpostedExclusiveTax).toFixed(2)
+  );
+  const unpostedBookedNightsCount = s.unpostedBookedStay?.unpostedNights?.length || 0;
+
+  return {
+    hasUnpostedCharges: totalUnpostedAmount > 0.01,
+    unpostedRoomBase,
+    unpostedLiveOverstayAmount,
+    unpostedExclusiveTax,
+    totalUnpostedAmount,
+    unpostedBookedNightsCount,
+    unpostedOverstayNightsCount,
   };
 }
 

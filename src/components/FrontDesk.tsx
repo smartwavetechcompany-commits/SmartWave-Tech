@@ -84,7 +84,7 @@ import { format, addDays, differenceInDays, parseISO, isBefore, isAfter, startOf
 import { toast } from 'sonner';
 import { useSearchParams } from 'react-router-dom';
 import { calculateBilling, getReservationLiveBalance, parseLocalDateTime, BillingService } from '../utils/billingEngine';
-import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
+import { computeReservationTaxAwareDisplay, getUnpostedDueStayCharges } from '../utils/receiptStayReconciliation';
 import { calculateStayDuration, formatStayDuration, StayDurationDisplay, getGracePeriodInfo, safeFormatDate, parseTimestampToDate } from '../utils/dateUtils';
 import { calculateGuestAccount, calculateReservationAccount, cleanLedgerDescription } from '../utils/financialUtils';
 import {
@@ -2701,10 +2701,10 @@ export function FrontDesk() {
           ))).docs.map(doc => ({ id: doc.id, ...doc.data() } as Reservation));
       
       for (const res of checkedInReservations) {
-        if (!res?.id || !res.guestId || !res.autoNightDeduction) continue;
+        if (!res?.id || !res.guestId || res.autoNightDeduction === false) continue;
 
         try {
-          const result = await processAutomatedBillingForReservation(hotel, res, profile.uid, new Date());
+          const result = await processAutomatedBillingForReservation(hotelWithCatalog || hotel, res, profile.uid, new Date());
           if (result.chargedCount > 0) {
             auditCount += result.chargedCount;
             totalCharged += result.totalAmount;
@@ -2763,7 +2763,7 @@ export function FrontDesk() {
     try {
       overstayRunningRef.current = true;
       const activeCheckedInRes = reservations.filter(res => {
-        return Boolean(res?.id && res.status === 'checked_in' && res.autoNightDeduction && res.guestId);
+        return Boolean(res?.id && res.status === 'checked_in' && res.autoNightDeduction !== false && res.guestId);
       });
 
       if (activeCheckedInRes.length === 0) return;
@@ -2773,7 +2773,7 @@ export function FrontDesk() {
 
       for (const res of activeCheckedInRes) {
         try {
-          const result = await processAutomatedBillingForReservation(hotel, res, profile.uid, new Date());
+          const result = await processAutomatedBillingForReservation(hotelWithCatalog || hotel, res, profile.uid, new Date());
           if (result.chargedCount > 0) {
             chargedCount += result.chargedCount;
             totalAmountCharged += result.totalAmount;
@@ -3108,15 +3108,35 @@ export function FrontDesk() {
         // 1. Authoritative financial reconciliation & stay billing before checkout
         const now = new Date();
         await reconcileAndRepairReservationFinancials(hotel.id, res.id);
-        await processAutomatedBillingForReservation(hotelWithCatalog || hotel, res, profile.uid, now);
+        const postReconcileResSnap = await getDoc(resRef);
+        const resForBilling = postReconcileResSnap.exists()
+          ? ({ ...postReconcileResSnap.data(), id: postReconcileResSnap.id } as Reservation)
+          : res;
+        await processAutomatedBillingForReservation(hotelWithCatalog || hotel, resForBilling, profile.uid, now);
 
         // 2. Read true authoritative reconciled balance & ledger directly from database
         const [freshResSnap, freshLedgerSnap] = await Promise.all([
           getDoc(resRef),
           getDocs(query(collection(db, 'hotels', hotel.id, 'ledger'), where('reservationId', '==', res.id))),
         ]);
-        const freshResData = { ...(freshResSnap.data() || res), id: freshResSnap.id } as Reservation;
+        const freshResData = { ...(freshResSnap.data() || resForBilling), id: freshResSnap.id } as Reservation;
         const freshLedger = freshLedgerSnap.docs.map(d => ({ id: d.id, ...d.data() } as LedgerEntry));
+
+        // Guard: Never allow checkout to silently discard accrued room or overstay charges that failed to post
+        const unpostedCheck = getUnpostedDueStayCharges({
+          reservation: freshResData,
+          hotel: hotelWithCatalog || hotel,
+          ledgerEntries: freshLedger,
+          now,
+          isPreCheckout: true,
+        });
+        if (unpostedCheck.hasUnpostedCharges) {
+          toast.error(
+            `Checkout blocked: ${formatCurrency(unpostedCheck.totalUnpostedAmount, currency, exchangeRate)} in accrued room/overstay charges have not posted to the ledger yet. Please reconcile or post due charges first.`
+          );
+          setLoading(false);
+          return;
+        }
         
         // Calculate current ledger balance
         const outstandingBalance = freshResData.ledgerBalance || 0;
@@ -3171,7 +3191,12 @@ export function FrontDesk() {
           checkOutTime: checkoutTimeStr,
           checkOutDateTime: now.toISOString(),
           actualCheckOut: now.toISOString(),
-          ...(isEarlyCheckout && earlyCheckoutNights !== undefined ? { nights: earlyCheckoutNights, overstayNights: 0 } : {}),
+          ...(isEarlyCheckout && earlyCheckoutNights !== undefined
+            ? { nights: earlyCheckoutNights, overstayNights: 0 }
+            : {
+                nights: freshResData.nights || res.nights,
+                overstayNights: freshResData.overstayNights ?? res.overstayNights ?? 0,
+              }),
           checkedOutBy: profile.email || 'System',
           checkedOutByName: checkoutStaffName,
           paymentStatus: freshResData.paymentStatus || (outstandingBalance <= 0.01 ? 'paid' : (freshResData.paidAmount || 0) > 0 ? 'partial' : 'unpaid'),
@@ -3217,12 +3242,12 @@ export function FrontDesk() {
           const duration = calculateStayDuration(
             res.checkIn,
             checkoutDateStr,
-            isEarlyCheckout ? 0 : (res.overstayNights || 0),
+            isEarlyCheckout ? 0 : (freshResData.overstayNights ?? res.overstayNights ?? 0),
             'checked_out',
             {
               res: isEarlyCheckout && earlyCheckoutNights !== undefined
-                ? { ...res, checkOut: checkoutDateStr, nights: earlyCheckoutNights, overstayNights: 0 }
-                : res,
+                ? { ...freshResData, checkOut: checkoutDateStr, nights: earlyCheckoutNights, overstayNights: 0 }
+                : freshResData,
               hotel
             }
           );

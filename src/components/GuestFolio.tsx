@@ -27,6 +27,7 @@ import { useSettings } from '../hooks/useSettings';
 import { ReceiptGenerator, processLedgerTaxes } from './ReceiptGenerator';
 import {
   computeReservationTaxAwareDisplay,
+  getUnpostedDueStayCharges,
   resolveFnbDebitTaxSplit,
 } from '../utils/receiptStayReconciliation';
 import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
@@ -1477,19 +1478,39 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     }
   };
 
+  const unpostedDueCheck = useMemo(
+    () =>
+      getUnpostedDueStayCharges({
+        reservation: currentReservation,
+        hotel: hotelWithCatalog,
+        ledgerEntries,
+      }),
+    [currentReservation, hotelWithCatalog, ledgerEntries]
+  );
+  const unpostedDueChargesAmount = unpostedDueCheck.totalUnpostedAmount;
+  const hasUnpostedDueCharges = unpostedDueChargesAmount > 0.01;
+
   const folioAvailableCredit = balance < -0.01 ? Number(Math.abs(balance).toFixed(2)) : 0;
   const groupAvailableCredit = (isMasterWithLinks && groupFinancialSummary)
     ? (groupFinancialSummary.groupNetBalance < -0.01
         ? Number(Math.abs(groupFinancialSummary.groupNetBalance).toFixed(2))
         : 0)
     : folioAvailableCredit;
-  const maxRefundableCredit = isMasterWithLinks
-    ? Math.min(folioAvailableCredit, groupAvailableCredit)
-    : folioAvailableCredit;
+  const maxRefundableCredit = hasUnpostedDueCharges
+    ? 0
+    : isMasterWithLinks
+      ? Math.min(folioAvailableCredit, groupAvailableCredit)
+      : folioAvailableCredit;
   const refundPermissionCheck = canProcessRefund(hotel, profile, Math.max(1, maxRefundableCredit), customRoles);
 
   const openRefundModal = () => {
     if (!hotel?.id || !profile) return;
+    if (hasUnpostedDueCharges) {
+      toast.error(
+        `Unposted charges ${formatCurrency(unpostedDueChargesAmount, currency, exchangeRate)} must be resolved first before issuing a refund.`
+      );
+      return;
+    }
     if (maxRefundableCredit <= 0.01) {
       if (isMasterWithLinks && folioAvailableCredit > 0.01 && groupAvailableCredit <= 0.01) {
         toast.error('Master credit must first cover linked room debt before issuing a cash/bank refund.');
@@ -1518,6 +1539,12 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
   const handleReviewRefund = (e: React.FormEvent) => {
     e.preventDefault();
     if (!hotel?.id || !profile) return;
+    if (hasUnpostedDueCharges) {
+      toast.error(
+        `Unposted charges ${formatCurrency(unpostedDueChargesAmount, currency, exchangeRate)} must be resolved first.`
+      );
+      return;
+    }
 
     const policy = canProcessRefund(hotel, profile, refundDraft.amount, customRoles);
     if (!policy.allowed) {
@@ -1551,6 +1578,12 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
 
   const handleConfirmRefund = async () => {
     if (!hotel?.id || !profile || isSaving) return;
+    if (hasUnpostedDueCharges) {
+      toast.error(
+        `Unposted charges ${formatCurrency(unpostedDueChargesAmount, currency, exchangeRate)} must be resolved first.`
+      );
+      return;
+    }
 
     const policy = canProcessRefund(hotel, profile, refundDraft.amount, customRoles);
     if (!policy.allowed) {
@@ -2936,6 +2969,24 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                             </div>
                           )}
 
+                          {folioAvailableCredit > 0.01 && hasUnpostedDueCharges && (
+                            <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                              <div className="text-[11px] text-amber-200 leading-relaxed">
+                                <span className="font-bold text-amber-300 uppercase tracking-wider block text-[10px]">Refund Blocked</span>
+                                Unposted charges <strong className="font-mono">{formatCurrency(unpostedDueChargesAmount, currency, exchangeRate)}</strong> must be resolved first.
+                              </div>
+                              <button
+                                type="button"
+                                disabled
+                                title={`Unposted charges ${formatCurrency(unpostedDueChargesAmount, currency, exchangeRate)} must be resolved first`}
+                                className="px-3.5 py-2 bg-zinc-700 text-zinc-400 rounded-lg text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shrink-0 opacity-60 cursor-not-allowed"
+                              >
+                                <Banknote size={14} />
+                                <span>Refunded</span>
+                              </button>
+                            </div>
+                          )}
+
                           {maxRefundableCredit > 0.01 && (
                             <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                               <div className="text-[11px] text-rose-800 dark:text-rose-200 leading-relaxed">
@@ -4004,8 +4055,14 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                   <button
                     type="button"
                     onClick={openRefundModal}
-                    disabled={maxRefundableCredit <= 0.01 || !refundPermissionCheck.allowed}
-                    title={!refundPermissionCheck.allowed ? refundPermissionCheck.message : 'Record & confirm guest refund'}
+                    disabled={hasUnpostedDueCharges || maxRefundableCredit <= 0.01 || !refundPermissionCheck.allowed}
+                    title={
+                      hasUnpostedDueCharges
+                        ? `Unposted charges ${formatCurrency(unpostedDueChargesAmount, currency, exchangeRate)} must be resolved first`
+                        : !refundPermissionCheck.allowed
+                          ? refundPermissionCheck.message
+                          : 'Record & confirm guest refund'
+                    }
                     className="flex items-center gap-2 px-3 py-1.5 bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[10px] font-bold uppercase tracking-wider rounded-lg hover:bg-rose-500 hover:text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <Banknote size={12} />

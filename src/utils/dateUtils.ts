@@ -325,15 +325,36 @@ export function calculateStayDuration(
   let bookingNights = calendarNights;
 
   if (overstayNights > 0) {
-    if (calendarNights > overstayNights) {
-      if (options.res?.nights && typeof options.res.nights === 'number' && options.res.nights > 0 && options.res.nights < calendarNights) {
+    if (status !== 'checked_out') {
+      // While the guest is not checked out (e.g. 'checked_in'), `checkoutDate` is still the
+      // scheduled booked departure date, so `calendarNights` covers ONLY contracted booked nights
+      // and NEVER includes `overstayNights`. Never subtract `overstayNights` from `calendarNights`.
+      if (options.res?.nights && typeof options.res.nights === 'number' && options.res.nights >= calendarNights) {
         bookingNights = options.res.nights;
       } else {
-        bookingNights = Math.max(1, calendarNights - overstayNights);
+        bookingNights = calendarNights;
       }
     } else {
-      if (options.res?.nights && typeof options.res.nights === 'number' && options.res.nights > 0) {
-        bookingNights = options.res.nights;
+      // Checked-out stay with overstayNights > 0:
+      // 1) Next-day+ overstay checkout: checkoutDate moved to actual departure date (calendarNights = bookedNights + overstayNights).
+      // 2) Same-day late checkout past grace: checkoutDate stayed on booked departure date (res.nights === calendarNights).
+      // 3) Previously corrupted res.nights (e.g. shrunk to 1 on a 3-night stay with 1 overstay): recover calendarNights - overstayNights.
+      const resNights = options.res?.nights;
+      const hasPositiveResNights = typeof resNights === 'number' && resNights > 0;
+      const snapshotNights = options.res?.rateSnapshot?.nightlyRates?.length;
+      const snapshotShowsFewerBookedNights =
+        typeof snapshotNights === 'number' && snapshotNights > 0 && hasPositiveResNights && snapshotNights < resNights;
+
+      if (
+        hasPositiveResNights &&
+        (resNights + overstayNights === calendarNights ||
+          (resNights === calendarNights && !snapshotShowsFewerBookedNights))
+      ) {
+        bookingNights = resNights;
+      } else if (calendarNights > overstayNights) {
+        bookingNights = Math.max(1, calendarNights - overstayNights);
+      } else if (hasPositiveResNights) {
+        bookingNights = resNights;
       } else {
         bookingNights = calendarNights;
       }

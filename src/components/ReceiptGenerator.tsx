@@ -427,8 +427,9 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
                 {safeFormatDate(reservation.checkIn, 'MMM dd', 'N/A')} - {safeFormatDate(reservation.checkOut, 'MMM dd, yyyy', 'N/A')}
                 {!isNoShowOrCancelledRes && liveStayDuration && (
                   <span className="ml-1 font-semibold text-zinc-700">
-                    ({liveStayDuration.bookedNights} {liveStayDuration.bookedNights === 1 ? 'Night' : 'Nights'}
-                    {liveStayDuration.overstayNights > 0 ? ` + ${liveStayDuration.overstayNights} Overstay` : ''})
+                    {liveStayDuration.overstayNights > 0
+                      ? `(${liveStayDuration.actualStayedNights} ${liveStayDuration.actualStayedNights === 1 ? 'night' : 'nights'}: ${liveStayDuration.bookedNights} booked + ${liveStayDuration.overstayNights} overstay)`
+                      : `(${liveStayDuration.bookedNights} ${liveStayDuration.bookedNights === 1 ? 'Night' : 'Nights'})`}
                   </span>
                 )}
               </p>
