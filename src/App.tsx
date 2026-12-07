@@ -54,6 +54,7 @@ import { LandingLoadingScreen } from './components/LandingLoadingScreen';
 import { EmailTemplatesPage } from './modules/emailCustomization/ui/EmailTemplatesPage';
 import { emailCustomizationApi } from './modules/emailCustomization/ui/apiClient';
 import { recordAuthDiagnostic } from './utils/authDiagnosticLog';
+import { repairMissingCheckedOutOverstayPokk4e } from './services/ledgerService';
 
 function DashboardRoute() {
   const { profile } = useAuth();
@@ -182,6 +183,16 @@ function AppContent() {
       window.clearInterval(intervalTimer);
     };
   }, [canTriggerDailyOpsHeartbeat, dailyOpsActiveHotelId]);
+
+  React.useEffect(() => {
+    if (!user || !profile || !hotel?.id || profile.status !== 'active') return;
+    const isAdminOrSuper =
+      profile.role === 'superAdmin' ||
+      profile.role === 'hotelAdmin' ||
+      profile.staffRole === 'admin';
+    if (!isAdminOrSuper) return;
+    void repairMissingCheckedOutOverstayPokk4e(hotel, profile).catch(() => {});
+  }, [user?.uid, profile?.uid, profile?.role, profile?.staffRole, profile?.status, hotel?.id]);
 
   // Temporary auth diagnostic: detect unexpected UI gate transitions away from active workspace
   const prevAppGateRef = React.useRef<string>('init');

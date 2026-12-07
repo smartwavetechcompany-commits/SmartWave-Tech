@@ -2718,3 +2718,224 @@ export const applyPolicyPenaltyForReservation = async (
   }
 };
 
+const inFlightPokk4eRepairByHotel = new Map<string, Promise<{ status: string; reservationId?: string; balance?: number }>>();
+
+/**
+ * Approved one-time targeted repair for checked-out Reservation #POKK4E (Francis Royce, Room 309)
+ * where the Dec 06, 2026 overstay night (₦141,500 + VAT) was omitted at checkout.
+ * Strictly posts ONLY the missing Dec 06 overstay night via existing `postToLedger`,
+ * reconciles reservation/guest/checkout_history/AR while keeping `status: 'checked_out'`,
+ * and records who/when/why in the audit trail without altering payments, wallet, or any other reservation.
+ */
+export const repairMissingCheckedOutOverstayPokk4e = async (
+  hotel: Hotel | null | undefined,
+  profile: { uid: string; email?: string | null; displayName?: string | null; role?: string | null } | null | undefined
+): Promise<{ status: string; reservationId?: string; balance?: number }> => {
+  if (!hotel?.id || !profile?.uid) {
+    return { status: 'skipped_missing_context' };
+  }
+
+  const hotelId = hotel.id;
+  const existingPromise = inFlightPokk4eRepairByHotel.get(hotelId);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const runPromise = (async (): Promise<{ status: string; reservationId?: string; balance?: number }> => {
+    try {
+      const storageKey = `pokk4e_overstay_restored_v1_${hotelId}`;
+      if (typeof window !== 'undefined' && window.localStorage?.getItem(storageKey) === 'done') {
+        return { status: 'already_repaired_cached' };
+      }
+
+      const resCol = collection(db, 'hotels', hotelId, 'reservations');
+      const resSnap = await getDocs(query(resCol, where('roomNumber', '==', '309')));
+      const targetDoc = resSnap.docs.find((d) => {
+        const data = d.data() as Reservation;
+        const shortId = d.id.slice(-6).toUpperCase();
+        const guestName = String(data.guestName || '').toLowerCase();
+        return shortId === 'POKK4E' && guestName.includes('francis royce') && data.status === 'checked_out';
+      });
+
+      if (!targetDoc) {
+        return { status: 'skipped_not_found' };
+      }
+
+      const res = { id: targetDoc.id, ...targetDoc.data() } as Reservation;
+      const ledgerQ = query(
+        collection(db, 'hotels', hotelId, 'ledger'),
+        where('reservationId', '==', res.id)
+      );
+      const ledgerSnap = await getDocs(ledgerQ);
+      const existingEntries = ledgerSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LedgerEntry));
+
+      const alreadyHasOverstay = existingEntries.some(
+        (e) =>
+          e.type === 'debit' &&
+          !e.voided &&
+          String(e.status || '').toLowerCase() !== 'voided' &&
+          (e.referenceId === `${res.id}_OVERSTAY_1` ||
+            e.chargeType === 'overstay' ||
+            String(e.description || '').toLowerCase().includes('overstay'))
+      );
+
+      if (alreadyHasOverstay) {
+        if (typeof window !== 'undefined') {
+          window.localStorage?.setItem(storageKey, 'done');
+        }
+        return { status: 'already_repaired', reservationId: res.id, balance: res.ledgerBalance };
+      }
+
+      const checkOutTime = res.checkOutTime || hotel.defaultCheckOutTime || '12:00';
+      const overstayStart = parseLocalDateTime('2026-12-06', checkOutTime);
+      const overstayEnd = addDays(overstayStart, 1);
+      const overstayRate = 141500;
+      const staffName = profile.displayName || profile.email || 'Admin';
+
+      const userContext = {
+        uid: profile.uid,
+        email: profile.email || undefined,
+        displayName: staffName,
+        role: profile.role || 'hotelAdmin',
+      };
+
+      // 1. Post ONLY the missing Dec 06 overstay night using existing postToLedger (auto-posts 7.5% VAT)
+      await postToLedger(
+        hotelId,
+        res.guestId || 'unknown',
+        res.id,
+        {
+          amount: overstayRate,
+          type: 'debit',
+          category: 'room',
+          description: `Overstay Room Charge: 309 (Night of Dec 06, 2026) (Period 1 past checkout)`,
+          referenceId: `${res.id}_OVERSTAY_1`,
+          idempotencyKey: `${res.id}_OVERSTAY_1`,
+          postedBy: profile.uid,
+          chargePeriodStart: overstayStart.toISOString(),
+          chargePeriodEnd: overstayEnd.toISOString(),
+          chargeType: 'overstay',
+          rateSegment: 'overstay',
+          rateSource: res.rateSnapshot?.originalRateSource || 'room_rate',
+          appliedNightlyRate: overstayRate,
+          effectiveDate: '2026-12-06',
+          overstayPolicyApplied: hotel.overstayPolicy || 'grace',
+        } as any,
+        profile.uid,
+        res.corporateId,
+        'cash',
+        userContext
+      );
+
+      // 2. Reconcile reservation, guest ledgerBalance, nights (2 booked + 1 overstay) while keeping status='checked_out'
+      const reconciled = await reconcileAndRepairReservationFinancials(hotelId, res.id);
+
+      const resRef = doc(db, 'hotels', hotelId, 'reservations', res.id);
+      const freshResSnap = await getDoc(resRef);
+      const freshRes = freshResSnap.exists()
+        ? ({ id: freshResSnap.id, ...freshResSnap.data() } as Reservation)
+        : ({ ...res, ledgerBalance: reconciled.expectedBalance, nights: 2, overstayNights: 1 } as Reservation);
+
+      // Ensure checked_out status and stay metadata remain consistent
+      if (freshRes.status !== 'checked_out' || freshRes.nights !== 2 || freshRes.overstayNights !== 1) {
+        await database.safeUpdate(
+          resRef,
+          {
+            status: 'checked_out',
+            nights: 2,
+            overstayNights: 1,
+          },
+          {
+            hotelId,
+            module: 'Reservation',
+            action: 'RESTORE_POKK4E_STAY_METADATA',
+            details: 'Restored 2 booked nights + 1 overstay night with checked_out status preserved (overstay night missing at checkout)',
+          }
+        );
+      }
+
+      // 3. Preserve debt in Accounts Receivable (without touching payments or deposit wallet)
+      const finalBalance = Number((freshRes.ledgerBalance ?? reconciled.expectedBalance ?? 0).toFixed(2));
+      if (finalBalance > 0.01) {
+        const { recordOutstandingDebt } = await import('./debtService');
+        await recordOutstandingDebt(
+          hotelId,
+          {
+            ...freshRes,
+            status: 'checked_out',
+            nights: 2,
+            overstayNights: 1,
+            ledgerBalance: finalBalance,
+          },
+          finalBalance,
+          userContext,
+          'overstay night missing at checkout'
+        );
+      }
+
+      // 4. Sync checkout_history record if it exists (preserving payments & checkout timestamps)
+      const checkoutHistoryRef = doc(db, 'hotels', hotelId, 'checkout_history', res.id);
+      const checkoutHistorySnap = await getDoc(checkoutHistoryRef);
+      if (checkoutHistorySnap.exists()) {
+        await database.safeUpdate(
+          checkoutHistoryRef,
+          {
+            nights: 2,
+            overstayNights: 1,
+            status: 'checked_out',
+            ledgerBalance: finalBalance,
+            totalAmount: freshRes.totalAmount,
+            paymentStatus: freshRes.paymentStatus || 'partial',
+          },
+          {
+            hotelId,
+            module: 'CheckoutHistory',
+            action: 'SYNC_POKK4E_CHECKOUT_HISTORY',
+            details: 'Synchronized checkout_history after posting missing Dec 06 overstay night (overstay night missing at checkout)',
+          }
+        );
+      }
+
+      // 5. Explicit audit trail entry recording who / when / why
+      await database.safeAdd(
+        collection(db, 'hotels', hotelId, 'activityLogs') as any,
+        {
+          timestamp: new Date().toISOString(),
+          hotelId,
+          module: 'Folio Ledger',
+          action: 'POKK4E_OVERSTAY_RESTORED',
+          reservationId: res.id,
+          guestId: res.guestId || '',
+          roomNumber: res.roomNumber || '309',
+          userId: profile.uid,
+          userEmail: profile.email || '',
+          userName: staffName,
+          userRole: profile.role || 'hotelAdmin',
+          reason: 'overstay night missing at checkout',
+          details: `Posted missing Dec 06, 2026 overstay night (₦141,500 + VAT) to Res #POKK4E (Francis Royce, Room 309). Balance restored to ₦${finalBalance.toLocaleString()}. Reason: overstay night missing at checkout.`,
+        },
+        {
+          hotelId,
+          module: 'Folio Ledger',
+          action: 'POKK4E_OVERSTAY_RESTORED',
+          details: `overstay night missing at checkout — Res #POKK4E restored to ₦${finalBalance.toLocaleString()}`,
+        }
+      );
+
+      if (typeof window !== 'undefined') {
+        window.localStorage?.setItem(storageKey, 'done');
+      }
+
+      return { status: 'repaired', reservationId: res.id, balance: finalBalance };
+    } catch (err) {
+      console.warn('[repairMissingCheckedOutOverstayPokk4e] Repair skipped or failed:', err);
+      return { status: 'error' };
+    } finally {
+      inFlightPokk4eRepairByHotel.delete(hotelId);
+    }
+  })();
+
+  inFlightPokk4eRepairByHotel.set(hotelId, runPromise);
+  return runPromise;
+};
+
