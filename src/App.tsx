@@ -185,14 +185,23 @@ function AppContent() {
   }, [canTriggerDailyOpsHeartbeat, dailyOpsActiveHotelId]);
 
   React.useEffect(() => {
-    if (!user || !profile || !hotel?.id || profile.status !== 'active') return;
-    const isAdminOrSuper =
-      profile.role === 'superAdmin' ||
+    if (
+      !user ||
+      !profile ||
+      profile.status !== 'active' ||
+      profile.forcePasswordChange ||
+      !hotel?.id
+    ) {
+      return;
+    }
+    const isAdmin =
       profile.role === 'hotelAdmin' ||
+      profile.role === 'superAdmin' ||
       profile.staffRole === 'admin';
-    if (!isAdminOrSuper) return;
-    void repairMissingCheckedOutOverstayPokk4e(hotel, profile).catch(() => {});
-  }, [user?.uid, profile?.uid, profile?.role, profile?.staffRole, profile?.status, hotel?.id]);
+    if (!isAdmin) return;
+
+    void repairMissingCheckedOutOverstayPokk4e(hotel, profile);
+  }, [user, profile, hotel]);
 
   // Temporary auth diagnostic: detect unexpected UI gate transitions away from active workspace
   const prevAppGateRef = React.useRef<string>('init');

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { calculateStayDuration } from '../utils/dateUtils';
 import {
+  computeReceiptFinancialSummary,
   computeReservationTaxAwareDisplay,
   getUnpostedDueStayCharges,
+  processLedgerTaxes,
 } from '../utils/receiptStayReconciliation';
+import { computeFolioSummary, computeReconciledLedgerTotals } from '../modules/shared/folioSummary';
 import { calculateReservationAccount } from '../utils/financialUtils';
 import { BillingEngine } from '../utils/billingEngine';
 import type { Hotel, LedgerEntry, Reservation, Tax } from '../types';
@@ -428,6 +431,119 @@ runTest('7. BillingEngine.calculateStay matches 3 nights (2 booked + 1 overstay)
       ? `(${stay.actualStayedNights} ${stay.actualStayedNights === 1 ? 'night' : 'nights'}: ${stay.bookedNights} booked + ${stay.overstayNights} overstay)`
       : `(${stay.bookedNights} Nights)`;
   assert.equal(label, '(3 nights: 2 booked + 1 overstay)');
+});
+
+runTest('8. #POKK4E after approved Steps 1 & 2 (Dec 06 overstay + VAT, plus missing booked room VAT): Folio, Booking Row, Guest Profile & Receipt all show identical balance (N152,112.50) and VAT (N33,393.75)', () => {
+  const checkedOutPokk4e = buildPokk4eInHouse({
+    checkOut: '2026-12-07',
+    nights: 2,
+    overstayNights: 1,
+    status: 'checked_out',
+    totalAmount: 478643.75,
+    ledgerBalance: 152112.5,
+  });
+
+  const repairedLedger: LedgerEntry[] = [
+    ...pokk4ePostedLedgerBeforeOverstay,
+    // Existing auto-VAT from Dec 06 F&B additional beans (untouched since Optional Step 3 not approved)
+    {
+      id: 'le-fb-2-vat',
+      hotelId: 'hotel-tide',
+      reservationId: 'POKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'tax',
+      amount: 806.25,
+      description: 'VAT (7.5%) for F & B Order Additional Items (Room 309): 1x beans',
+      timestamp: '2026-12-06T10:37:00.000Z',
+    },
+    // Step 1A: Dec 06 overstay night
+    {
+      id: 'le-overstay-1',
+      hotelId: 'hotel-tide',
+      reservationId: 'POKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'room',
+      chargeType: 'overstay',
+      amount: 141500,
+      description: 'Overstay Room Charge: 309 (Night of Dec 06, 2026) (Period 1 past checkout)',
+      referenceId: 'POKK4E_RES_OVERSTAY_1',
+      timestamp: '2026-12-07T09:35:00.000Z',
+    },
+    // Step 1B: Auto-VAT from postToLedger for Dec 06 overstay night
+    {
+      id: 'le-overstay-1-vat',
+      hotelId: 'hotel-tide',
+      reservationId: 'POKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'tax',
+      amount: 10612.5,
+      description: 'VAT (7.5%) for Overstay Room Charge: 309 (Night of Dec 06, 2026) (Period 1 past checkout)',
+      timestamp: '2026-12-07T09:35:00.000Z',
+    },
+    // Step 2: Missing VAT for untaxed Night 1 (Dec 04)
+    {
+      id: 'le-night-1-vat',
+      hotelId: 'hotel-tide',
+      reservationId: 'POKK4E_RES',
+      guestId: 'guest-francis',
+      type: 'debit',
+      category: 'tax',
+      amount: 10612.5,
+      description: 'VAT (7.5%) for Room Charge: Room 309 (Night of Dec 04, 2026)',
+      referenceId: 'POKK4E_RES_MISSING_ROOM_VAT_1',
+      timestamp: '2026-12-07T09:35:01.000Z',
+    },
+  ];
+
+  // Raw ledger reconciliation (used by reconcileAndRepairReservationFinancials -> booking row / guest ledgerBalance / AR)
+  const rawSummary = computeFolioSummary(repairedLedger, {
+    currentRoomNumber: '309',
+    reservationStatus: 'checked_out',
+  });
+  const reconciledTotals = computeReconciledLedgerTotals(repairedLedger, {
+    currentRoomNumber: '309',
+    reservationStatus: 'checked_out',
+  });
+  assert.equal(rawSummary.balanceDue, 152112.5);
+  assert.equal(reconciledTotals.expectedBalance, 152112.5);
+  assert.equal(reconciledTotals.totalPayments, 326531.25);
+
+  // Guest Folio / Booking Row / Guest Profile view
+  const folioAndProfileDisplay = computeReservationTaxAwareDisplay(checkedOutPokk4e, tideHotel, repairedLedger, {
+    folioType: 'all',
+    taxVisibilityField: 'showOnFolio',
+  });
+  assert.equal(folioAndProfileDisplay.subtotal, 445250);
+  assert.equal(folioAndProfileDisplay.exclusiveTaxTotal, 33393.75);
+  assert.equal(folioAndProfileDisplay.netStayCharges, 478643.75);
+  assert.equal(folioAndProfileDisplay.netPaid, 326531.25);
+  assert.equal(folioAndProfileDisplay.balance, 152112.5);
+
+  // Official Receipt view
+  const processedForReceipt = processLedgerTaxes(repairedLedger, tideHotel.taxes || [], 'showOnReceipt');
+  const receiptSummary = computeReceiptFinancialSummary({
+    hotel: tideHotel,
+    reservation: checkedOutPokk4e,
+    type: 'comprehensive',
+    folioType: 'all',
+    activeLedger: repairedLedger,
+    filteredEntries: repairedLedger,
+    reconciledEntries: repairedLedger,
+    processedEntries: processedForReceipt,
+  });
+  assert.equal(receiptSummary.subtotal, 445250);
+  assert.equal(receiptSummary.exclusiveTaxTotal, 33393.75);
+  assert.equal(receiptSummary.grandTotal, 478643.75);
+  assert.equal(receiptSummary.netPaid, 326531.25);
+  assert.equal(receiptSummary.balance, 152112.5);
+
+  // All 4 screens match identically
+  assert.equal(folioAndProfileDisplay.balance, receiptSummary.balance);
+  assert.equal(folioAndProfileDisplay.exclusiveTaxTotal, receiptSummary.exclusiveTaxTotal);
+  assert.equal(reconciledTotals.expectedBalance, receiptSummary.balance);
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);

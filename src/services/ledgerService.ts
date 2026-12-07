@@ -2722,10 +2722,11 @@ const inFlightPokk4eRepairByHotel = new Map<string, Promise<{ status: string; re
 
 /**
  * Approved one-time targeted repair for checked-out Reservation #POKK4E (Francis Royce, Room 309)
- * where the Dec 06, 2026 overstay night (₦141,500 + VAT) was omitted at checkout.
- * Strictly posts ONLY the missing Dec 06 overstay night via existing `postToLedger`,
- * reconciles reservation/guest/checkout_history/AR while keeping `status: 'checked_out'`,
- * and records who/when/why in the audit trail without altering payments, wallet, or any other reservation.
+ * executing approved Steps 1 & 2 only:
+ * 1. Post missing Dec 06, 2026 overstay night (₦141,500 + ₦10,612.50 auto-VAT via existing postToLedger).
+ * 2. Post missing ₦10,612.50 VAT for whichever booked room night (Dec 04 or Dec 05) lacks a VAT ledger entry.
+ * Does NOT reverse the ₦806.25 F&B VAT (Optional Step 3 not approved), does NOT refund ₦10,613,
+ * does NOT alter payments or guest deposit wallet, and keeps status='checked_out'.
  */
 export const repairMissingCheckedOutOverstayPokk4e = async (
   hotel: Hotel | null | undefined,
@@ -2743,7 +2744,7 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
 
   const runPromise = (async (): Promise<{ status: string; reservationId?: string; balance?: number }> => {
     try {
-      const storageKey = `pokk4e_overstay_restored_v1_${hotelId}`;
+      const storageKey = `pokk4e_overstay_and_room_vat_restored_v2_${hotelId}`;
       if (typeof window !== 'undefined' && window.localStorage?.getItem(storageKey) === 'done') {
         return { status: 'already_repaired_cached' };
       }
@@ -2766,32 +2767,19 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
         collection(db, 'hotels', hotelId, 'ledger'),
         where('reservationId', '==', res.id)
       );
-      const ledgerSnap = await getDocs(ledgerQ);
-      const existingEntries = ledgerSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LedgerEntry));
+      const isValidActiveEntry = (e: LedgerEntry) =>
+        !e.voided && String(e.status || '').toLowerCase() !== 'voided';
 
-      const alreadyHasOverstay = existingEntries.some(
-        (e) =>
-          e.type === 'debit' &&
-          !e.voided &&
-          String(e.status || '').toLowerCase() !== 'voided' &&
-          (e.referenceId === `${res.id}_OVERSTAY_1` ||
-            e.chargeType === 'overstay' ||
-            String(e.description || '').toLowerCase().includes('overstay'))
-      );
+      const [initialLedgerSnap, liveHotelSnap] = await Promise.all([
+        getDocs(ledgerQ),
+        getDoc(doc(db, 'hotels', hotelId)),
+      ]);
+      const existingEntries = initialLedgerSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() } as LedgerEntry))
+        .filter(isValidActiveEntry);
+      const liveHotelData = liveHotelSnap.exists() ? ({ id: liveHotelSnap.id, ...liveHotelSnap.data() } as Hotel) : hotel;
 
-      if (alreadyHasOverstay) {
-        if (typeof window !== 'undefined') {
-          window.localStorage?.setItem(storageKey, 'done');
-        }
-        return { status: 'already_repaired', reservationId: res.id, balance: res.ledgerBalance };
-      }
-
-      const checkOutTime = res.checkOutTime || hotel.defaultCheckOutTime || '12:00';
-      const overstayStart = parseLocalDateTime('2026-12-06', checkOutTime);
-      const overstayEnd = addDays(overstayStart, 1);
-      const overstayRate = 141500;
       const staffName = profile.displayName || profile.email || 'Admin';
-
       const userContext = {
         uid: profile.uid,
         email: profile.email || undefined,
@@ -2799,35 +2787,152 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
         role: profile.role || 'hotelAdmin',
       };
 
-      // 1. Post ONLY the missing Dec 06 overstay night using existing postToLedger (auto-posts 7.5% VAT)
-      await postToLedger(
-        hotelId,
-        res.guestId || 'unknown',
-        res.id,
-        {
-          amount: overstayRate,
-          type: 'debit',
-          category: 'room',
-          description: `Overstay Room Charge: 309 (Night of Dec 06, 2026) (Period 1 past checkout)`,
-          referenceId: `${res.id}_OVERSTAY_1`,
-          idempotencyKey: `${res.id}_OVERSTAY_1`,
-          postedBy: profile.uid,
-          chargePeriodStart: overstayStart.toISOString(),
-          chargePeriodEnd: overstayEnd.toISOString(),
-          chargeType: 'overstay',
-          rateSegment: 'overstay',
-          rateSource: res.rateSnapshot?.originalRateSource || 'room_rate',
-          appliedNightlyRate: overstayRate,
-          effectiveDate: '2026-12-06',
-          overstayPolicyApplied: hotel.overstayPolicy || 'grace',
-        } as any,
-        profile.uid,
-        res.corporateId,
-        'cash',
-        userContext
+      const checkOutTime = res.checkOutTime || liveHotelData.defaultCheckOutTime || '12:00';
+      const overstayStart = parseLocalDateTime('2026-12-06', checkOutTime);
+      const overstayEnd = addDays(overstayStart, 1);
+      const overstayRate = 141500;
+
+      const alreadyHasOverstay = existingEntries.some(
+        (e) =>
+          e.type === 'debit' &&
+          (e.referenceId === `${res.id}_OVERSTAY_1` ||
+            e.chargeType === 'overstay' ||
+            String(e.description || '').toLowerCase().includes('overstay'))
       );
 
-      // 2. Reconcile reservation, guest ledgerBalance, nights (2 booked + 1 overstay) while keeping status='checked_out'
+      let postedOverstay = false;
+      if (!alreadyHasOverstay) {
+        // Step 1: Post missing Dec 06 overstay night using existing postToLedger (auto-posts 7.5% VAT)
+        await postToLedger(
+          hotelId,
+          res.guestId || 'unknown',
+          res.id,
+          {
+            amount: overstayRate,
+            type: 'debit',
+            category: 'room',
+            description: `Overstay Room Charge: 309 (Night of Dec 06, 2026) (Period 1 past checkout)`,
+            referenceId: `${res.id}_OVERSTAY_1`,
+            idempotencyKey: `${res.id}_OVERSTAY_1`,
+            postedBy: profile.uid,
+            chargePeriodStart: overstayStart.toISOString(),
+            chargePeriodEnd: overstayEnd.toISOString(),
+            chargeType: 'overstay',
+            rateSegment: 'overstay',
+            rateSource: res.rateSnapshot?.originalRateSource || 'room_rate',
+            appliedNightlyRate: overstayRate,
+            effectiveDate: '2026-12-06',
+            overstayPolicyApplied: liveHotelData.overstayPolicy || 'grace',
+          } as any,
+          profile.uid,
+          res.corporateId,
+          'cash',
+          userContext
+        );
+        postedOverstay = true;
+      }
+
+      // Step 2: Re-read ledger and post missing VAT for whichever booked room night lacks a VAT debit
+      const postStep1Snap = postedOverstay ? await getDocs(ledgerQ) : initialLedgerSnap;
+      const postStep1Entries = postStep1Snap.docs
+        .map((d) => ({ id: d.id, ...d.data() } as LedgerEntry))
+        .filter(isValidActiveEntry);
+
+      const bookedRoomDebits = postStep1Entries.filter((e) => {
+        if (e.type !== 'debit' || isRateAdjustmentEntry(e)) return false;
+        const cat = String(e.category || '').toLowerCase().trim();
+        const ct = String(e.chargeType || '').toLowerCase().trim();
+        const desc = String(e.description || '').toLowerCase();
+        if (ct === 'overstay' || desc.includes('overstay')) return false;
+        return cat === 'room' || ct === 'room_rate' || ct === 'stay_extension' || ct === 'extension';
+      });
+
+      const activeRoomExclTaxes = (liveHotelData.taxes || []).filter((t) => {
+        const st = String(t.status || '').toLowerCase().trim();
+        const cat = String(t.category || '').toLowerCase().trim();
+        return (
+          st === 'active' &&
+          !t.isInclusive &&
+          (Number(t.percentage) || 0) > 0 &&
+          cat !== 'f & b' &&
+          cat !== 'restaurant' &&
+          cat !== 'food'
+        );
+      });
+      const vatRule =
+        activeRoomExclTaxes.find((t) => String(t.name || '').toLowerCase().includes('vat')) ||
+        activeRoomExclTaxes[0] || { name: 'VAT', percentage: 7.5 };
+      const vatName = vatRule.name || 'VAT';
+      const vatPct = Number(vatRule.percentage) || 7.5;
+
+      const existingNonOverstayRoomVatTotal = postStep1Entries
+        .filter((e) => {
+          if (e.type !== 'debit' || String(e.category || '').toLowerCase() !== 'tax') return false;
+          const d = String(e.description || '').toLowerCase();
+          return (
+            !d.includes('overstay') &&
+            !d.includes('f & b') &&
+            !d.includes('f&b') &&
+            !d.includes('beans') &&
+            !d.includes('restaurant')
+          );
+        })
+        .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+
+      let postedMissingRoomVat = false;
+      const untaxedDescriptions: string[] = [];
+
+      if (existingNonOverstayRoomVatTotal < 21225 - 0.5) {
+        for (let idx = 0; idx < bookedRoomDebits.length; idx++) {
+          const nightDebit = bookedRoomDebits[idx];
+          const nightDesc = String(nightDebit.description || '').trim();
+          const nightDescLower = nightDesc.toLowerCase();
+          if (!nightDescLower) continue;
+
+          const hasMatchingTaxDebit = postStep1Entries.some((t) => {
+            if (t.type !== 'debit' || String(t.category || '').toLowerCase() !== 'tax') return false;
+            const tDesc = String(t.description || '').toLowerCase();
+            return tDesc.includes(nightDescLower) || t.referenceId === `${res.id}_MISSING_ROOM_VAT_${idx + 1}`;
+          });
+
+          if (!hasMatchingTaxDebit) {
+            const vatAmount = Number(((Number(nightDebit.amount) || 141500) * (vatPct / 100)).toFixed(2));
+            if (vatAmount > 0.01) {
+              await postToLedger(
+                hotelId,
+                res.guestId || 'unknown',
+                res.id,
+                {
+                  amount: vatAmount,
+                  type: 'debit',
+                  category: 'tax',
+                  description: `${vatName} (${vatPct}%) for ${nightDesc}`,
+                  referenceId: `${res.id}_MISSING_ROOM_VAT_${idx + 1}`,
+                  idempotencyKey: `${res.id}_MISSING_ROOM_VAT_${idx + 1}`,
+                  postedBy: profile.uid,
+                  postedByName: staffName,
+                  skipAutomaticTax: true,
+                } as any,
+                profile.uid,
+                res.corporateId,
+                'cash',
+                userContext
+              );
+              postedMissingRoomVat = true;
+              untaxedDescriptions.push(nightDesc);
+            }
+          }
+        }
+      }
+
+      if (!postedOverstay && !postedMissingRoomVat) {
+        if (typeof window !== 'undefined') {
+          window.localStorage?.setItem(storageKey, 'done');
+        }
+        return { status: 'already_repaired', reservationId: res.id, balance: res.ledgerBalance };
+      }
+
+      // Reconcile reservation, guest ledgerBalance, nights (2 booked + 1 overstay) while keeping status='checked_out'
       const reconciled = await reconcileAndRepairReservationFinancials(hotelId, res.id);
 
       const resRef = doc(db, 'hotels', hotelId, 'reservations', res.id);
@@ -2836,7 +2941,6 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
         ? ({ id: freshResSnap.id, ...freshResSnap.data() } as Reservation)
         : ({ ...res, ledgerBalance: reconciled.expectedBalance, nights: 2, overstayNights: 1 } as Reservation);
 
-      // Ensure checked_out status and stay metadata remain consistent
       if (freshRes.status !== 'checked_out' || freshRes.nights !== 2 || freshRes.overstayNights !== 1) {
         await database.safeUpdate(
           resRef,
@@ -2854,7 +2958,7 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
         );
       }
 
-      // 3. Preserve debt in Accounts Receivable (without touching payments or deposit wallet)
+      // Preserve debt in Accounts Receivable (without touching payments or deposit wallet)
       const finalBalance = Number((freshRes.ledgerBalance ?? reconciled.expectedBalance ?? 0).toFixed(2));
       if (finalBalance > 0.01) {
         const { recordOutstandingDebt } = await import('./debtService');
@@ -2873,7 +2977,7 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
         );
       }
 
-      // 4. Sync checkout_history record if it exists (preserving payments & checkout timestamps)
+      // Sync checkout_history record if it exists (preserving payments & checkout timestamps)
       const checkoutHistoryRef = doc(db, 'hotels', hotelId, 'checkout_history', res.id);
       const checkoutHistorySnap = await getDoc(checkoutHistoryRef);
       if (checkoutHistorySnap.exists()) {
@@ -2891,19 +2995,19 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
             hotelId,
             module: 'CheckoutHistory',
             action: 'SYNC_POKK4E_CHECKOUT_HISTORY',
-            details: 'Synchronized checkout_history after posting missing Dec 06 overstay night (overstay night missing at checkout)',
+            details: 'Synchronized checkout_history after posting missing overstay night and missing room VAT (overstay night missing at checkout)',
           }
         );
       }
 
-      // 5. Explicit audit trail entry recording who / when / why
+      // Explicit audit trail entry recording who / when / why
       await database.safeAdd(
         collection(db, 'hotels', hotelId, 'activityLogs') as any,
         {
           timestamp: new Date().toISOString(),
           hotelId,
           module: 'Folio Ledger',
-          action: 'POKK4E_OVERSTAY_RESTORED',
+          action: 'POKK4E_OVERSTAY_AND_ROOM_VAT_RESTORED',
           reservationId: res.id,
           guestId: res.guestId || '',
           roomNumber: res.roomNumber || '309',
@@ -2912,12 +3016,12 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
           userName: staffName,
           userRole: profile.role || 'hotelAdmin',
           reason: 'overstay night missing at checkout',
-          details: `Posted missing Dec 06, 2026 overstay night (₦141,500 + VAT) to Res #POKK4E (Francis Royce, Room 309). Balance restored to ₦${finalBalance.toLocaleString()}. Reason: overstay night missing at checkout.`,
+          details: `Approved repair applied to Res #POKK4E (Francis Royce, Room 309): ${postedOverstay ? 'posted Dec 06 overstay night (₦141,500 + ₦10,612.50 VAT)' : 'overstay already posted'}; ${postedMissingRoomVat ? `posted missing ${vatPct}% VAT (₦10,612.50) for ${untaxedDescriptions.join(', ')}` : 'room VAT already complete'}. Final balance: ₦${finalBalance.toLocaleString()}. Reason: overstay night missing at checkout.`,
         },
         {
           hotelId,
           module: 'Folio Ledger',
-          action: 'POKK4E_OVERSTAY_RESTORED',
+          action: 'POKK4E_OVERSTAY_AND_ROOM_VAT_RESTORED',
           details: `overstay night missing at checkout — Res #POKK4E restored to ₦${finalBalance.toLocaleString()}`,
         }
       );
