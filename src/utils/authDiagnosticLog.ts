@@ -14,6 +14,7 @@ export type AuthDiagReason =
   | 'session-revoked-by-another-login'
   | 'session-document-missing'
   | 'heartbeat-failed'
+  | 'interval-session-check-failed'
   | 'manual-sign-out'
   | 'cross-tab-signout'
   | 'version/service-worker reload'
@@ -25,12 +26,23 @@ export type AuthDiagReason =
   | 'login-success'
   | 'login-error';
 
+export interface AuthDiagBufferSnapshot {
+  autoLogoutBufferValue: number | string | null;
+  autoLogoutBufferUnit: 'minutes' | 'unknown';
+  effectiveIdleTimeoutMinutes: number | null;
+  restrictMultipleLogins: boolean | null;
+}
+
 export interface AuthDiagEntry {
   reason: AuthDiagReason | string;
   timestamp: string;
   secondsSinceLastActivity: number | null;
   secondsSinceLogin: number | null;
   tokenExpiryTime: string | null;
+  autoLogoutBufferValue: number | string | null;
+  autoLogoutBufferUnit: 'minutes' | 'unknown';
+  effectiveIdleTimeoutMinutes: number | null;
+  restrictMultipleLogins: boolean | null;
   visibility: DocumentVisibilityState | 'unknown';
   online: boolean | null;
   tabId: string;
@@ -45,6 +57,13 @@ const MAX_AUTH_DIAG_ENTRIES = 50;
 
 let inMemoryLastActivityMs: number = Date.now();
 let activityListenersInstalled = false;
+let configProvider: (() => Partial<AuthDiagBufferSnapshot>) | null = null;
+
+export function registerAuthDiagConfigProvider(
+  provider: (() => Partial<AuthDiagBufferSnapshot>) | null
+): void {
+  configProvider = provider;
+}
 
 export function getDiagTabId(): string {
   if (typeof sessionStorage === 'undefined') return 'tab_ssr';
@@ -131,6 +150,10 @@ export function recordAuthDiagnostic(
     uid?: string | null;
     user?: User | null;
     detail?: string;
+    autoLogoutBufferValue?: number | string | null;
+    autoLogoutBufferUnit?: 'minutes' | 'unknown';
+    effectiveIdleTimeoutMinutes?: number | null;
+    restrictMultipleLogins?: boolean | null;
   }
 ): AuthDiagEntry {
   const nowMs = Date.now();
@@ -144,12 +167,28 @@ export function recordAuthDiagnostic(
   const secondsSinceLogin =
     loginAtMs && loginAtMs > 0 ? Number(((nowMs - loginAtMs) / 1000).toFixed(1)) : null;
 
+  const liveSnapshot = configProvider ? configProvider() : {};
+
   const entry: AuthDiagEntry = {
     reason,
     timestamp: new Date(nowMs).toISOString(),
     secondsSinceLastActivity,
     secondsSinceLogin,
     tokenExpiryTime: extractSafeTokenExpiryIso(options?.user),
+    autoLogoutBufferValue:
+      options?.autoLogoutBufferValue !== undefined
+        ? options.autoLogoutBufferValue
+        : (liveSnapshot.autoLogoutBufferValue ?? null),
+    autoLogoutBufferUnit:
+      options?.autoLogoutBufferUnit ?? liveSnapshot.autoLogoutBufferUnit ?? 'minutes',
+    effectiveIdleTimeoutMinutes:
+      options?.effectiveIdleTimeoutMinutes !== undefined
+        ? options.effectiveIdleTimeoutMinutes
+        : (liveSnapshot.effectiveIdleTimeoutMinutes ?? null),
+    restrictMultipleLogins:
+      options?.restrictMultipleLogins !== undefined
+        ? options.restrictMultipleLogins
+        : (liveSnapshot.restrictMultipleLogins ?? null),
     visibility: typeof document !== 'undefined' ? document.visibilityState : 'unknown',
     online: typeof navigator !== 'undefined' ? navigator.onLine : null,
     tabId: getDiagTabId(),

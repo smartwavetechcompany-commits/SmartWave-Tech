@@ -1,5 +1,6 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { ShieldAlert, RefreshCw, XCircle } from 'lucide-react';
+import { recordAuthDiagnostic } from '../utils/authDiagnosticLog';
 
 interface Props {
   children: ReactNode;
@@ -26,6 +27,9 @@ export class LedgerAuditErrorBoundary extends Component<Props, State> {
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    recordAuthDiagnostic('error-boundary reset', {
+      detail: `LedgerAuditErrorBoundary caught: ${error?.name || 'Error'}: ${(error?.message || '').slice(0, 120)}`,
+    });
     console.error('Ledger Audit Crash', {
       folioId: this.props.folioId || 'unknown',
       guestId: this.props.guestId || 'unknown',
@@ -37,6 +41,9 @@ export class LedgerAuditErrorBoundary extends Component<Props, State> {
   }
 
   private handleReset = () => {
+    recordAuthDiagnostic('error-boundary reset', {
+      detail: 'LedgerAuditErrorBoundary handleReset',
+    });
     this.setState({ hasError: false, error: null });
     if (this.props.onClose) {
       this.props.onClose();

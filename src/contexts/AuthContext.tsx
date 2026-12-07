@@ -27,6 +27,7 @@ import {
   getAuthDiagLoginAt,
   broadcastSignoutToOtherTabs,
   checkRecentCrossTabSignout,
+  registerAuthDiagConfigProvider,
 } from '../utils/authDiagnosticLog';
 
 const SUPER_ADMIN_EMAILS = ['admin@tyyltech.com', 'smartwavetechcompany@gmail.com'];
@@ -837,6 +838,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const configuredTimeoutMinutes = parseSessionTimeoutMinutes(
     hotel?.settings?.security?.sessionTimeoutMinutes
   );
+
+  // Keep temporary diagnostic logger supplied with live Auto-Logout Buffer value/unit
+  const diagConfigSnapshotRef = useRef({
+    autoLogoutBufferValue: hotel?.settings?.security?.sessionTimeoutMinutes ?? null as number | string | null,
+    autoLogoutBufferUnit: 'minutes' as const,
+    effectiveIdleTimeoutMinutes: configuredTimeoutMinutes,
+    restrictMultipleLogins: hotel?.settings?.security?.restrictMultipleLogins ?? null as boolean | null,
+  });
+  const liveSecForDiag = hotel?.settings?.security || settingsManager.getSecuritySettings();
+  diagConfigSnapshotRef.current = {
+    autoLogoutBufferValue: liveSecForDiag?.sessionTimeoutMinutes ?? null,
+    autoLogoutBufferUnit: 'minutes',
+    effectiveIdleTimeoutMinutes: configuredTimeoutMinutes,
+    restrictMultipleLogins:
+      typeof liveSecForDiag?.restrictMultipleLogins === 'boolean'
+        ? liveSecForDiag.restrictMultipleLogins
+        : null,
+  };
+  useEffect(() => {
+    registerAuthDiagConfigProvider(() => diagConfigSnapshotRef.current);
+    return () => {
+      registerAuthDiagConfigProvider(null);
+    };
+  }, []);
 
   useEffect(() => {
     const userId = user?.uid;

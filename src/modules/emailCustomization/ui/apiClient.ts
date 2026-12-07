@@ -1,4 +1,5 @@
 import { auth } from "../../../firebase";
+import { recordAuthDiagnostic } from "../../../utils/authDiagnosticLog";
 import type {
   CustomizableEmailEventType,
   EmailBlock,
@@ -117,6 +118,13 @@ async function apiFetch<T>(
 
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
+    if (resp.status === 401 || resp.status === 403) {
+      recordAuthDiagnostic("permission-denied/401/403 handler", {
+        uid: user?.uid || null,
+        user,
+        detail: `${path} HTTP ${resp.status}`,
+      });
+    }
     throw new EmailCustomizationApiError(
       data?.error || `Request failed (${resp.status})`,
       resp.status,
