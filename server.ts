@@ -21,6 +21,8 @@ import {
   isAccountSuspendedOrPending,
   callerHasStaffManagement,
   callerIsHotelStaff,
+  callerCan,
+  callerHasAnyPermission,
 } from "./src/utils/serverSecurity.ts";
 import { formatPMSCurrency } from "./src/modules/shared/folioSummary.ts";
 import {
@@ -386,7 +388,23 @@ async function startServer() {
       }
     }
 
-    return { uid, email, profile, idToken: token };
+    let customRoles: any[] = [];
+    if (db && profile?.customRoleId) {
+      const callerHotelId = String(profile.hotelId || profile.hotel_id || "").trim();
+      if (callerHotelId && isSafeIdentifier(callerHotelId) && isSafeIdentifier(String(profile.customRoleId))) {
+        try {
+          const { doc, getDoc } = await import("firebase/firestore");
+          const crSnap = await getDoc(doc(db, "hotels", callerHotelId, "customRoles", String(profile.customRoleId)));
+          if (crSnap.exists()) {
+            customRoles = [{ id: crSnap.id, ...crSnap.data() }];
+          }
+        } catch (crErr) {
+          console.warn("[AUTH VERIFY] Custom role lookup notice:", crErr);
+        }
+      }
+    }
+
+    return { uid, email, profile, customRoles, idToken: token };
   }
 
   // Helper: Require authenticated, active caller on protected endpoints
@@ -403,16 +421,15 @@ async function startServer() {
       res.status(403).json({ error: "Your account is suspended, locked, or pending activation." });
       return null;
     }
-    // Keep the hotel's volatile Daily Operations Report scheduler session warm whenever a verified hotel admin interacts with the server
+    // Keep the hotel's volatile Daily Operations Report scheduler session warm whenever an authorized hotel admin interacts with the server
     try {
       const role = String(caller.profile?.role || "").trim();
-      const staffRole = String(caller.profile?.staffRole || "").trim();
       const callerHotelId = String(caller.profile?.hotelId || caller.profile?.hotel_id || "").trim();
       if (
         callerHotelId &&
         callerHotelId !== "system" &&
         isSafeIdentifier(callerHotelId) &&
-        (role === "hotelAdmin" || role === "superAdmin" || staffRole === "admin")
+        (role === "hotelAdmin" || role === "superAdmin" || callerCan(caller, "manage_email_templates", callerHotelId))
       ) {
         registerHotelDailyOpsSessionToken(callerHotelId, caller.idToken);
       }
@@ -443,6 +460,38 @@ async function startServer() {
 
     if (!callerIsHotelStaff(caller, hotelId)) {
       return res.status(403).json({ error: "Forbidden: You are not authorized to post ledger entries for this hotel." });
+    }
+
+    const hasDebitItem = items.some((it: any) => String(it?.type || "debit").toLowerCase().trim() !== "credit");
+    const hasCreditItem = items.some((it: any) => String(it?.type || "debit").toLowerCase().trim() === "credit");
+    if (
+      hasDebitItem &&
+      !callerHasAnyPermission(
+        caller,
+        ["post_charges", "create_ledger_entries", "create_fb_orders", "edit_reservations", "check_out_guests"],
+        hotelId
+      )
+    ) {
+      return res.status(403).json({ error: "Forbidden: Missing permission to post charges to the ledger." });
+    }
+    if (
+      hasCreditItem &&
+      !callerHasAnyPermission(
+        caller,
+        [
+          "receive_payments",
+          "receive_payment",
+          "process_payments",
+          "post_charges",
+          "approve_ledger_transactions",
+          "reverse_transactions",
+          "reverse_ledger_transactions",
+          "create_ledger_entries",
+        ],
+        hotelId
+      )
+    ) {
+      return res.status(403).json({ error: "Forbidden: Missing permission to record folio credits or payments." });
     }
 
     if (!db) {
@@ -540,7 +589,7 @@ async function startServer() {
       const finalEntriesToPost: any[] = [];
 
       for (const item of items) {
-        const { price = 0, quantity = 1, type = 'debit', category = 'other', description = '', discount = 0, discountType = 'fixed' } = item;
+        const { price = 0, quantity = 1, type = 'debit', category = 'other', description = '', discount = 0, discountType = 'fixed', skipAutomaticTax = false } = item;
 
         const numPrice = Number(price);
         const numQty = Number(quantity);
@@ -560,11 +609,14 @@ async function startServer() {
         }
 
         const baseAmount = numPrice * numQty;
-        const amountAfterDiscount = discountType === 'fixed'
-          ? Math.max(0, baseAmount - numDiscount)
-          : Math.max(0, baseAmount * (1 - numDiscount / 100));
+        const amountAfterDiscountKobo = Math.round(
+          (discountType === 'fixed'
+            ? Math.max(0, baseAmount - numDiscount)
+            : Math.max(0, baseAmount * (1 - numDiscount / 100))) * 100
+        );
+        const amountAfterDiscount = amountAfterDiscountKobo / 100;
 
-        const mainEntry = {
+        const mainEntry: Record<string, any> = {
           amount: amountAfterDiscount,
           type,
           category,
@@ -576,6 +628,7 @@ async function startServer() {
           price: numPrice,
           discount: numDiscount,
           discountType,
+          skipAutomaticTax: Boolean(skipAutomaticTax),
           timestamp,
           hotelId,
           guestId,
@@ -588,7 +641,15 @@ async function startServer() {
         finalEntriesToPost.push(mainEntry);
 
         // Taxes calculations (server-side source of truth)
-        if (type === 'debit' && category !== 'tax' && category !== 'payment') {
+        if (
+          type === 'debit' &&
+          !skipAutomaticTax &&
+          category !== 'tax' &&
+          category !== 'payment' &&
+          category !== 'refund' &&
+          category !== 'transfer' &&
+          category !== 'city_ledger'
+        ) {
           const activeTaxes = (hotelData.taxes || []).filter((t: any) => {
             const status = (t.status || '').toLowerCase().trim();
             const taxCat = (t.category || '').toLowerCase().trim();
@@ -606,13 +667,20 @@ async function startServer() {
             return false;
           });
 
-          let totalInclusiveTax = 0;
+          let totalInclusiveTaxKobo = 0;
+          let totalExclusiveTaxKobo = 0;
+          let totalTaxRatePct = 0;
+          let hasIncl = false;
+          let hasExcl = false;
           const inclusiveTaxEntries: any[] = [];
 
           for (const tax of activeTaxes) {
-            const taxAmount = tax.isInclusive 
-              ? amountAfterDiscount - (amountAfterDiscount / (1 + (tax.percentage / 100)))
-              : amountAfterDiscount * (tax.percentage / 100);
+            const pct = Number(tax.percentage) || 0;
+            totalTaxRatePct += pct;
+            const taxAmountKobo = tax.isInclusive
+              ? amountAfterDiscountKobo - Math.round(amountAfterDiscountKobo / (1 + pct / 100))
+              : Math.round((amountAfterDiscountKobo * pct) / 100);
+            const taxAmount = taxAmountKobo / 100;
 
             const taxEntry = {
               timestamp,
@@ -624,6 +692,11 @@ async function startServer() {
               amount: taxAmount,
               description: `${tax.name} (${tax.percentage}%) ${tax.isInclusive ? '[Inclusive]' : ''} for ${mainEntry.description}`,
               category: 'tax',
+              net_amount: (tax.isInclusive ? amountAfterDiscountKobo - taxAmountKobo : amountAfterDiscountKobo) / 100,
+              tax_amount: taxAmount,
+              gross_amount: (tax.isInclusive ? amountAfterDiscountKobo : amountAfterDiscountKobo + taxAmountKobo) / 100,
+              tax_mode: tax.isInclusive ? 'inclusive' : 'exclusive',
+              tax_rate: pct,
               postedBy: effectivePostedBy,
               ...(effectivePostedByName ? { postedByName: effectivePostedByName } : {}),
               idempotencyKey,
@@ -631,15 +704,23 @@ async function startServer() {
             };
 
             if (tax.isInclusive) {
-              totalInclusiveTax += taxAmount;
+              hasIncl = true;
+              totalInclusiveTaxKobo += taxAmountKobo;
               inclusiveTaxEntries.push(taxEntry);
             } else {
+              hasExcl = true;
+              totalExclusiveTaxKobo += taxAmountKobo;
               finalEntriesToPost.push(taxEntry);
             }
           }
 
           // Adjust main entry amount by subtracting inclusive tax
-          mainEntry.amount = amountAfterDiscount - totalInclusiveTax;
+          mainEntry.amount = (amountAfterDiscountKobo - totalInclusiveTaxKobo) / 100;
+          mainEntry.net_amount = mainEntry.amount;
+          mainEntry.tax_amount = (totalInclusiveTaxKobo + totalExclusiveTaxKobo) / 100;
+          mainEntry.gross_amount = (amountAfterDiscountKobo + totalExclusiveTaxKobo) / 100;
+          mainEntry.tax_mode = hasIncl && hasExcl ? 'mixed' : hasIncl ? 'inclusive' : hasExcl ? 'exclusive' : 'none';
+          mainEntry.tax_rate = Number(totalTaxRatePct.toFixed(4));
           finalEntriesToPost.push(...inclusiveTaxEntries);
         }
       }
@@ -1710,6 +1791,15 @@ async function startServer() {
 
     if (!callerIsHotelStaff(caller, hotelId)) {
       return res.status(403).json({ error: "Forbidden: You are not authorized to modify reservations for this hotel." });
+    }
+    if (
+      !callerHasAnyPermission(
+        caller,
+        ["extend_stay", "edit_reservations", "check_out_guests", "override_checkout", "access_front_desk"],
+        hotelId
+      )
+    ) {
+      return res.status(403).json({ error: "Forbidden: Missing permission to extend checkout grace period." });
     }
 
     const effectiveStaffUid = caller.uid || staffUid;
@@ -4259,8 +4349,11 @@ async function startServer() {
       if (!isSuperAdminCaller(caller) && !callerIsHotelStaff(caller, hotelId)) {
         return res.status(403).json({ error: "Forbidden: You are not authorized to send emails for this hotel." });
       }
-    } else if (!isSuperAdminCaller(caller) && !caller.profile?.hotelId) {
-      return res.status(403).json({ error: "Forbidden: Active hotel account required to dispatch emails." });
+    } else if (!isSuperAdminCaller(caller)) {
+      const callerHotelId = String(caller.profile?.hotelId || caller.profile?.hotel_id || "").trim();
+      if (!callerHotelId || !callerIsHotelStaff(caller, callerHotelId)) {
+        return res.status(403).json({ error: "Forbidden: Active hotel staff account required to dispatch emails." });
+      }
     }
 
     const targetRecipient = to ?? recipient;
@@ -5831,7 +5924,10 @@ async function startServer() {
               ? [
                   {
                     label: "Current Balance",
-                    value: formatMoneyForEmail(corporateDoc.currentBalance, hotelBrand.currency),
+                    value:
+                      Number(corporateDoc.currentBalance) < -0.005
+                        ? `${formatMoneyForEmail(Math.abs(Number(corporateDoc.currentBalance)), hotelBrand.currency)} (Credit)`
+                        : formatMoneyForEmail(corporateDoc.currentBalance, hotelBrand.currency),
                   },
                 ]
               : []),
@@ -6210,6 +6306,8 @@ async function startServer() {
               totalAmount: resolvedFin.totalAmount,
               amountPaid: resolvedFin.amountPaid,
               balanceDue: resolvedFin.balanceDue,
+              creditBalance: resolvedFin.creditBalance,
+              isCorporateContext: typedEvent.startsWith("corporate."),
               paymentStatus: resolvedFin.paymentStatus,
               paymentMethod: cleanMetaStr("paymentMethod")?.toUpperCase(),
               transactionReference:

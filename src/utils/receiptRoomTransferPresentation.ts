@@ -216,7 +216,8 @@ export function isRoomTransferLedgerEntry(entry: Record<string, any> | null | un
     cat === 'city_ledger' ||
     cat === 'refund' ||
     cat === 'discount' ||
-    cat === 'reversal'
+    cat === 'reversal' ||
+    cat === 'tax'
   ) {
     return false;
   }

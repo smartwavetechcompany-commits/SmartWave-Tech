@@ -300,11 +300,12 @@ export class BillingEngine {
         e => e.type === 'debit' && !isRateAdjustmentEntry(e) && (e.category === 'room' || e.chargeType === 'room_rate' || e.chargeType === 'overstay')
       );
       const taxDebits = resLedger.filter(e => e.type === 'debit' && e.category === 'tax');
+      const taxCredits = resLedger.filter(e => e.type === 'credit' && e.category === 'tax');
       ancillaryCharges = resLedger.filter(
         e => e.type === 'debit' && !isRateAdjustmentEntry(e) && e.category !== 'room' && e.category !== 'tax' && e.category !== 'refund' && e.chargeType !== 'room_rate' && e.chargeType !== 'overstay'
       );
       const refundDebits = resLedger.filter(e => e.type === 'debit' && e.category === 'refund');
-      const creditEntries = resLedger.filter(e => e.type === 'credit');
+      const creditEntries = resLedger.filter(e => e.type === 'credit' && e.category !== 'tax');
 
       const folioSummaryForRes = computeFolioSummary(resLedger, {
         currentRoomNumber: res.roomNumber,
@@ -313,19 +314,20 @@ export class BillingEngine {
       const reversedTransferUpgrade = Number(
         Math.min(folioSummaryForRes.rateAdjustmentIncreases, folioSummaryForRes.rateAdjustmentReductions).toFixed(2)
       );
+      const taxCreditsSum = taxCredits.reduce((sum, e) => sum + e.amount, 0);
 
       ancillaryTotal = ancillaryCharges.reduce((sum, e) => sum + e.amount, 0);
       totalPayments = Math.max(0, creditEntries.reduce((sum, e) => sum + e.amount, 0) - reversedTransferUpgrade);
       totalRefunds = refundDebits.reduce((sum, e) => sum + e.amount, 0);
 
-      // Ledger debits total (excluding reversed intermediate transfer upgrades)
+      // Ledger debits total (excluding reversed intermediate transfer upgrades & tax credit adjustments)
       totalCharges = Math.max(
         0,
-        resLedger.filter(e => e.type === 'debit' && e.category !== 'refund').reduce((sum, e) => sum + e.amount, 0) - reversedTransferUpgrade
+        resLedger.filter(e => e.type === 'debit' && e.category !== 'refund').reduce((sum, e) => sum + e.amount, 0) - reversedTransferUpgrade - taxCreditsSum
       );
 
       const postedRoomChargesSum = roomDebits.reduce((sum, e) => sum + e.amount, 0);
-      const postedTaxChargesSum = taxDebits.reduce((sum, e) => sum + e.amount, 0);
+      const postedTaxChargesSum = Math.max(0, taxDebits.reduce((sum, e) => sum + e.amount, 0) - taxCreditsSum);
 
       // Check if there are active stay or overstay nights that have accrued but are not yet posted to the ledger
       let unpostedStayCharges = 0;
@@ -347,8 +349,8 @@ export class BillingEngine {
       if (hasInclusiveTaxDebits) {
         // Room debits were posted as pre-tax base, and taxes as separate entries
         baseRoomGross = bookedRoomTotal;
-        inclusiveTaxTotal = taxDebits.filter(t => t.description?.toLowerCase().includes('[inclusive]')).reduce((sum, t) => sum + t.amount, 0);
-        exclusiveTaxTotal = taxDebits.filter(t => !t.description?.toLowerCase().includes('[inclusive]')).reduce((sum, t) => sum + t.amount, 0);
+        inclusiveTaxTotal = Math.max(0, taxDebits.filter(t => t.description?.toLowerCase().includes('[inclusive]')).reduce((sum, t) => sum + t.amount, 0) - taxCredits.filter(t => t.description?.toLowerCase().includes('[inclusive]')).reduce((sum, t) => sum + t.amount, 0));
+        exclusiveTaxTotal = Math.max(0, taxDebits.filter(t => !t.description?.toLowerCase().includes('[inclusive]')).reduce((sum, t) => sum + t.amount, 0) - taxCredits.filter(t => !t.description?.toLowerCase().includes('[inclusive]')).reduce((sum, t) => sum + t.amount, 0));
       } else if (activeTaxes.some(t => t.isInclusive)) {
         // Room debits represent gross inclusive stay; extract base and tax
         const totalRoomStay = postedRoomChargesSum + unpostedStayCharges;
@@ -494,8 +496,8 @@ export class BillingEngine {
               return false;
             }
           }
-          // Exclude general folio discounts / service adjustment credits to prevent double counting
-          if (e.category === 'discount' || e.category === 'service') {
+          // Exclude general folio discounts / service adjustment / tax adjustment credits to prevent double counting
+          if (e.category === 'discount' || e.category === 'service' || e.category === 'tax') {
             return false;
           }
           return true;

@@ -171,6 +171,7 @@ export const ALLOWED_TEMPLATE_VARIABLES = [
   "refund_amount",
   "balance_due",
   "remaining_balance",
+  "credit_balance",
   "payment_status",
   "payment_method",
   "transaction_reference",
@@ -271,6 +272,7 @@ export const VARIABLE_DESCRIPTIONS: Record<
   refund_amount: { label: "Refund Amount", group: "Billing", sample: "NGN 25,000.00" },
   balance_due: { label: "Remaining Balance Due", group: "Billing", sample: "NGN 0.00" },
   remaining_balance: { label: "Actual Remaining Balance", group: "Billing", sample: "NGN 0.00" },
+  credit_balance: { label: "Credit / Prepayment Balance", group: "Billing", sample: "NGN 1,000,000.00" },
   payment_status: { label: "Payment Status", group: "Billing", sample: "Fully Settled" },
   payment_method: { label: "Payment Method", group: "Billing", sample: "TRANSFER" },
   transaction_reference: { label: "Transaction / Deposit Reference", group: "Billing", sample: "TXN-89421" },
@@ -1178,6 +1180,8 @@ export interface EmailRenderContext {
   depositBalance?: number;
   refundAmount?: number;
   balanceDue?: number;
+  creditBalance?: number;
+  isCorporateContext?: boolean;
   paymentStatus?: string;
   paymentMethod?: string;
   transactionReference?: string;

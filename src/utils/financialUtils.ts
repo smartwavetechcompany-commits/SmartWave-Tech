@@ -187,6 +187,7 @@ export function calculateReservationAccount(
     const refundDebits: LedgerEntry[] = [];
     const roomDebits: LedgerEntry[] = [];
     const taxDebits: LedgerEntry[] = [];
+    const taxCredits: LedgerEntry[] = [];
     const ancillaryDebits: LedgerEntry[] = [];
 
     resLedger.forEach(e => {
@@ -238,19 +239,23 @@ export function calculateReservationAccount(
         const isDiscount = cat === 'discount' || desc.includes('discount') || desc.includes('promo');
         const isReversal = cat === 'reversal' || desc.startsWith('reversal') || desc.includes('reversal:');
 
-        totalCredits += e.amount;
-
-        if (isRateAdjustmentEntry(e) || isReversal) {
-          // Rate adjustment / charge reversal reduces balance via totalCredits
-          // but is NOT cash/payment and NOT a money transfer.
-        } else if (cat === 'payment' && !isDiscount) {
-          totalPayments += e.amount;
-        } else if (isDiscount) {
-          totalDiscounts += e.amount;
-        } else if (cat === 'transfer' || cat === 'city_ledger') {
-          totalTransfers += e.amount;
+        if (cat === 'tax') {
+          taxCredits.push(e);
         } else {
-          totalPayments += e.amount;
+          totalCredits += e.amount;
+
+          if (isRateAdjustmentEntry(e) || isReversal) {
+            // Rate adjustment / charge reversal reduces balance via totalCredits
+            // but is NOT cash/payment and NOT a money transfer.
+          } else if (cat === 'payment' && !isDiscount) {
+            totalPayments += e.amount;
+          } else if (isDiscount) {
+            totalDiscounts += e.amount;
+          } else if (cat === 'transfer' || cat === 'city_ledger') {
+            totalTransfers += e.amount;
+          } else {
+            totalPayments += e.amount;
+          }
         }
       }
     });
@@ -263,11 +268,11 @@ export function calculateReservationAccount(
     const activeInclusiveTaxes = activeTaxes.filter(t => t.isInclusive);
     const hasActiveExclusiveTaxes = activeTaxes.some(t => !t.isInclusive);
 
-    // Filter ancillary debits: exclude any errant tax add-on entries (e.g. ₦4,056)
+    // Filter ancillary debits: exclude any errant tax add-on entries
     // Retain legitimate food/ancillary charges
     const cleanAncillaryDebits = ancillaryDebits.filter(e => {
       const desc = (e.description || '').toLowerCase();
-      const isErrant = desc.includes('errant') || desc.includes('tax add-on') || desc.includes('elimination') || Math.abs(e.amount - 4056) < 2;
+      const isErrant = desc.includes('errant') || desc.includes('tax add-on') || desc.includes('elimination');
       return !isErrant;
     });
 
@@ -278,7 +283,7 @@ export function calculateReservationAccount(
 
     taxDebits.forEach(t => {
       const desc = (t.description || '').toLowerCase();
-      const isErrant = desc.includes('errant') || desc.includes('tax add-on') || desc.includes('elimination') || Math.abs(t.amount - 4056) < 2;
+      const isErrant = desc.includes('errant') || desc.includes('tax add-on') || desc.includes('elimination');
       if (isErrant) {
         // Suppress errant tax add-on under tax-inclusive configuration
         return;
@@ -293,10 +298,23 @@ export function calculateReservationAccount(
       }
     });
 
+    taxCredits.forEach(t => {
+      const desc = (t.description || '').toLowerCase();
+      const isInclusive = !hasActiveExclusiveTaxes || desc.includes('[inclusive]') ||
+        activeInclusiveTaxes.some(tax => desc.includes((tax.name || '').toLowerCase()));
+      if (isInclusive) {
+        inclusiveTaxDebitsSum -= t.amount;
+      } else {
+        exclusiveTaxDebitsSum -= t.amount;
+      }
+    });
+
     // In tax-inclusive setups, accommodation and overstay rates are gross and tax-inclusive.
     // Never add exclusive tax debits or adjustments to the guest debt.
     if (!hasActiveExclusiveTaxes) {
       exclusiveTaxDebitsSum = 0;
+    } else {
+      exclusiveTaxDebitsSum = Math.max(0, Number(exclusiveTaxDebitsSum.toFixed(2)));
     }
 
     // Authoritative calculation of room revenue and overstay:
@@ -320,9 +338,10 @@ export function calculateReservationAccount(
       totalCredits = Math.max(0, Number((totalCredits - reversedTransferUpgrade).toFixed(2)));
     }
 
-    // Synchronize with authoritative ledger debits sum (excluding reversed intermediate transfer upgrades)
+    // Synchronize with authoritative ledger debits sum (excluding reversed intermediate transfer upgrades & tax credit adjustments)
     const rawLedgerDebitsSum = resLedger.filter(e => e.type === 'debit' && e.category !== 'refund').reduce((sum, e) => sum + e.amount, 0);
-    const ledgerDebitsSum = Math.max(0, Number((rawLedgerDebitsSum - reversedTransferUpgrade).toFixed(2)));
+    const totalTaxCreditsSum = taxCredits.reduce((sum, e) => sum + e.amount, 0);
+    const ledgerDebitsSum = Math.max(0, Number((rawLedgerDebitsSum - reversedTransferUpgrade - totalTaxCreditsSum).toFixed(2)));
     let unpostedStayCharges = 0;
     if (res.status === 'checked_in' && res.autoNightDeduction !== false) {
       const totalRoomStayRequired = baseRoom + overstayAmount;

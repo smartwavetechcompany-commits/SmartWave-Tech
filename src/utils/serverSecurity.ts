@@ -4,6 +4,8 @@
  * error/secret redaction, and RBAC/multi-tenant authorization.
  */
 
+import { hasPermission, hasAnyPermission, type Permission } from './permissions.ts';
+
 export const SUPER_ADMIN_EMAILS = ['admin@tyyltech.com', 'smartwavetechcompany@gmail.com'];
 
 const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -312,6 +314,7 @@ export interface VerifiedCaller {
   uid: string;
   email: string | null;
   profile: Record<string, any> | null;
+  customRoles?: any[];
 }
 
 export function isSuperAdminCaller(caller: { email?: string | null; profile?: Record<string, any> | null } | null): boolean {
@@ -352,55 +355,82 @@ export function callerIsHotelStaff(
 ): boolean {
   if (!caller) return false;
   if (isSuperAdminCaller(caller)) return true;
-  return callerBelongsToHotel(caller, hotelId);
+  if (!callerBelongsToHotel(caller, hotelId)) return false;
+  const roleLower = String(caller.profile?.role || '').trim().toLowerCase();
+  if (roleLower === 'guest' || roleLower === 'corporate') return false;
+  return true;
 }
 
-function hasExplicitPermission(perms: any, required: string[]): boolean {
-  if (!perms) return false;
-  if (Array.isArray(perms)) {
-    if (perms.includes('all')) return true;
-    return required.some(r => perms.includes(r));
-  }
-  if (typeof perms === 'object') {
-    for (const r of required) {
-      if (perms[r] === true) return true;
-    }
-    const staffMod = perms.staff;
-    if (staffMod && typeof staffMod === 'object') {
-      if (staffMod.manage || staffMod.manageStaff || staffMod.create || staffMod.edit || staffMod.delete || staffMod.assignRoles || staffMod.resetPasswords) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
+const STAFF_MANAGEMENT_PERMISSIONS: Permission[] = [
+  'manage_staff',
+  'manage_users_admin',
+  'create_users',
+  'edit_users',
+  'delete_users',
+  'assign_roles',
+  'reset_passwords',
+  'manage_roles',
+  'manage_roles_admin',
+  'manage_permissions_admin',
+];
 
-export function callerHasStaffManagement(
-  caller: { email?: string | null; profile?: Record<string, any> | null } | null,
-  hotelId: string
+export function callerCan(
+  caller: { email?: string | null; profile?: Record<string, any> | null; customRoles?: any[] } | null,
+  permission: Permission,
+  hotelId?: string,
+  customRoles?: any[]
 ): boolean {
   if (!caller) return false;
   if (isSuperAdminCaller(caller)) return true;
-  if (!callerBelongsToHotel(caller, hotelId)) return false;
+  if (hotelId && !callerIsHotelStaff(caller, hotelId)) return false;
+  if (!caller.profile || isAccountSuspendedOrPending(caller.profile)) return false;
+  const roleLower = String(caller.profile.role || '').trim().toLowerCase();
+  if (roleLower === 'guest' || roleLower === 'corporate') return false;
+
+  const resolvedRoles = Array.isArray(customRoles)
+    ? customRoles
+    : Array.isArray(caller.customRoles)
+      ? caller.customRoles
+      : [];
+
+  return hasPermission(caller.profile, permission, resolvedRoles);
+}
+
+export function callerHasAnyPermission(
+  caller: { email?: string | null; profile?: Record<string, any> | null; customRoles?: any[] } | null,
+  permissions: Permission[],
+  hotelId?: string,
+  customRoles?: any[]
+): boolean {
+  if (!caller) return false;
+  if (isSuperAdminCaller(caller)) return true;
+  if (hotelId && !callerIsHotelStaff(caller, hotelId)) return false;
+  if (!caller.profile || isAccountSuspendedOrPending(caller.profile)) return false;
+  const roleLower = String(caller.profile.role || '').trim().toLowerCase();
+  if (roleLower === 'guest' || roleLower === 'corporate') return false;
+
+  const resolvedRoles = Array.isArray(customRoles)
+    ? customRoles
+    : Array.isArray(caller.customRoles)
+      ? caller.customRoles
+      : [];
+
+  return hasAnyPermission(caller.profile, permissions, resolvedRoles);
+}
+
+export function callerHasStaffManagement(
+  caller: { email?: string | null; profile?: Record<string, any> | null; customRoles?: any[] } | null,
+  hotelId: string,
+  customRoles?: any[]
+): boolean {
+  if (!caller) return false;
+  if (isSuperAdminCaller(caller)) return true;
+  if (!callerIsHotelStaff(caller, hotelId)) return false;
 
   const p = caller.profile!;
-  if (p.role === 'hotelAdmin' || p.role === 'admin' || p.staffRole === 'admin' || p.role === 'manager') {
-    return true;
-  }
-  if (Array.isArray(p.roles) && (p.roles.includes('hotelAdmin') || p.roles.includes('admin') || p.roles.includes('manager'))) {
+  if (p.role === 'hotelAdmin' || p.role === 'admin') {
     return true;
   }
 
-  return hasExplicitPermission(p.permissions, [
-    'manage_staff',
-    'manage_users_admin',
-    'create_users',
-    'edit_users',
-    'delete_users',
-    'assign_roles',
-    'reset_passwords',
-    'manage_roles',
-    'manage_roles_admin',
-    'manage_permissions_admin',
-  ]);
+  return callerHasAnyPermission(caller, STAFF_MANAGEMENT_PERMISSIONS, hotelId, customRoles);
 }

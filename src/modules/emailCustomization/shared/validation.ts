@@ -2098,6 +2098,14 @@ export function buildTemplateVariablesMap(
   const depositBalance = fmtMoney(ctx.depositBalance, true);
   const refundAmount = fmtMoney(ctx.refundAmount);
   const balanceDue = fmtMoney(ctx.balanceDue, true);
+  const creditBalanceVal = fmtMoney(ctx.creditBalance);
+  const corporateRemainingBalanceDisplay =
+    ctx.isCorporateContext &&
+    Number(ctx.balanceDue || 0) <= 0.005 &&
+    Number(ctx.creditBalance || 0) > 0.005 &&
+    creditBalanceVal
+      ? `${creditBalanceVal} (Credit)`
+      : balanceDue;
 
   // Loyalty: ONLY populate if actual loyalty data exists; NEVER invent or compute points
   const hasEarned =
@@ -2158,7 +2166,8 @@ export function buildTemplateVariablesMap(
     deposit_balance: depositBalance,
     refund_amount: refundAmount,
     balance_due: balanceDue,
-    remaining_balance: balanceDue,
+    remaining_balance: corporateRemainingBalanceDisplay,
+    credit_balance: creditBalanceVal,
     payment_status: String(ctx.paymentStatus || "").trim(),
     payment_method: String(ctx.paymentMethod || "").trim(),
     transaction_reference: String(ctx.transactionReference || "").trim(),

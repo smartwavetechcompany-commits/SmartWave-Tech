@@ -1152,6 +1152,22 @@ export function computeEmailFinancialBreakdown(
           taxNameLower.length > 0 &&
           String(e.description || "").toLowerCase().includes(taxNameLower)
       );
+      const matchingExclusiveTaxCredits = reconciledEntries.filter(
+        (e) =>
+          e.type === "credit" &&
+          String(e.category || "").toLowerCase() === "tax" &&
+          !String(e.description || "").toLowerCase().includes("inclusive") &&
+          taxNameLower.length > 0 &&
+          String(e.description || "").toLowerCase().includes(taxNameLower)
+      );
+      const rateAdjustmentExclusiveTaxPosted = round2(
+        matchingExclusiveTaxDebits
+          .filter((e) => String(e.description || "").toLowerCase().includes("room transfer"))
+          .reduce((acc, e) => acc + (toFiniteNumber(e.amount) ?? 0), 0) -
+          matchingExclusiveTaxCredits
+            .filter((e) => String(e.description || "").toLowerCase().includes("room transfer"))
+            .reduce((acc, e) => acc + (toFiniteNumber(e.amount) ?? 0), 0)
+      );
 
       const hasRateChangeInLedger =
         allowLiveTaxModeSync &&
@@ -1159,12 +1175,24 @@ export function computeEmailFinancialBreakdown(
           (e) => !String(e.description || "").includes(`(${pct}%)`)
         );
 
-      const postedMatchingSum = matchingExclusiveTaxDebits.reduce(
-        (acc, e) => acc + (toFiniteNumber(e.amount) ?? 0),
-        0
+      const postedMatchingSum = Math.max(
+        0,
+        round2(
+          matchingExclusiveTaxDebits.reduce(
+            (acc, e) => acc + (toFiniteNumber(e.amount) ?? 0),
+            0
+          ) -
+            matchingExclusiveTaxCredits.reduce(
+              (acc, e) => acc + (toFiniteNumber(e.amount) ?? 0),
+              0
+            )
+        )
       );
       const nonPreTaxedTargetExcl = round2(applicableSubtotal * (pct / 100));
-      const targetExcl = round2(nonPreTaxedTargetExcl + embeddedFnbTaxForThisTax);
+      const targetExcl = Math.max(
+        0,
+        round2(nonPreTaxedTargetExcl + embeddedFnbTaxForThisTax + rateAdjustmentExclusiveTaxPosted)
+      );
       const alreadyInGrossForTax = round2(postedMatchingSum + embeddedFnbTaxForThisTax);
 
       if (allowLiveTaxModeSync && matchingExclusiveTaxDebits.length === 0) {
@@ -1488,9 +1516,13 @@ export function resolveNotificationEventFinancials(params: {
         ? financialBreakdown.remainingBalance
         : undefined;
   const creditBalance: number | undefined =
-    financialBreakdown.creditBalance && financialBreakdown.creditBalance > 0
-      ? financialBreakdown.creditBalance
-      : undefined;
+    isCorporateEvent && corpBalance !== undefined
+      ? corpBalance < -0.005
+        ? round2(Math.abs(corpBalance))
+        : undefined
+      : financialBreakdown.creditBalance && financialBreakdown.creditBalance > 0
+        ? financialBreakdown.creditBalance
+        : undefined;
   let paymentStatus: string | undefined = financialBreakdown.hasFinancialData
     ? financialBreakdown.paymentStatus
     : undefined;

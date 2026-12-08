@@ -3594,8 +3594,11 @@ export function Finance() {
                       }));
                   const totalTaxesApplied = diagDisplay
                     ? diagDisplay.taxTotal
-                    : taxDetailsList.reduce((acc, t) => acc + (t.amount || 0), 0) +
-                      validDiagEntries.filter(e => e.type === 'debit' && e.category === 'tax').reduce((acc, e) => acc + e.amount, 0);
+                    : Number((
+                        taxDetailsList.reduce((acc, t) => acc + (t.amount || 0), 0) +
+                        validDiagEntries.filter(e => e.type === 'debit' && e.category === 'tax').reduce((acc, e) => acc + e.amount, 0) -
+                        validDiagEntries.filter(e => e.type === 'credit' && e.category === 'tax').reduce((acc, e) => acc + e.amount, 0)
+                      ).toFixed(2));
 
                   // 4. DISCOUNTS AND ADJUSTED CREDITS
                   const discountCredits = validDiagEntries.filter(e => e.type === 'credit' && e.category === 'discount');

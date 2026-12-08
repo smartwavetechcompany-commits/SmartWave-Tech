@@ -179,11 +179,16 @@ export const postToLedger = async (
     }
   }
 
-  // 0e. Prevent duplicate payments or City Ledger transfers when an idempotencyKey is provided
-  if (entry.idempotencyKey && (entry.category === 'payment' || entry.category === 'city_ledger' || entry.category === 'corporate')) {
+  // 0e. Prevent duplicate entries of any category when an idempotencyKey is provided (offline/retry safety)
+  if (entry.idempotencyKey) {
     const matchingExisting = querySnap.docs.find((d: any) => {
       const e = d.data() as LedgerEntry;
-      return e.idempotencyKey === entry.idempotencyKey && e.type === entry.type && (e.corporateId || '') === (corporateId || '');
+      return (
+        e.idempotencyKey === entry.idempotencyKey &&
+        e.type === entry.type &&
+        String(e.category || '').toLowerCase() === String(entry.category || '').toLowerCase() &&
+        (e.corporateId || '') === (corporateId || '')
+      );
     });
     if (matchingExisting) {
       console.warn(`Duplicate ${entry.category} entry skipped for idempotencyKey ${entry.idempotencyKey}`);
@@ -305,9 +310,15 @@ export const postToLedger = async (
       return false;
     });
     
-    const baseAmount = entry.amount;
+    const toKobo = (n: number) => Math.round((Number(n) || 0) * 100);
+    const fromKobo = (k: number) => Math.round(k) / 100;
+    const baseAmountKobo = toKobo(entry.amount);
     const initialDescription = entry.description;
-    let totalInclusiveTax = 0;
+    let totalInclusiveTaxKobo = 0;
+    let totalExclusiveTaxKobo = 0;
+    let totalTaxRatePct = 0;
+    let hasInclusiveTax = false;
+    let hasExclusiveTax = false;
     const inclusiveTaxEntries: Omit<LedgerEntry, 'id'>[] = [];
 
     for (const tax of activeTaxes) {
@@ -329,12 +340,16 @@ export const postToLedger = async (
         continue;
       }
 
-      const taxAmount = tax.isInclusive 
-        ? baseAmount - (baseAmount / (1 + (tax.percentage / 100)))
-        : baseAmount * (tax.percentage / 100);
+      const pct = Number(tax.percentage) || 0;
+      totalTaxRatePct += pct;
+      const taxAmountKobo = tax.isInclusive
+        ? baseAmountKobo - Math.round(baseAmountKobo / (1 + pct / 100))
+        : Math.round((baseAmountKobo * pct) / 100);
+      const taxAmount = fromKobo(taxAmountKobo);
       
       if (tax.isInclusive) {
-        totalInclusiveTax += taxAmount;
+        hasInclusiveTax = true;
+        totalInclusiveTaxKobo += taxAmountKobo;
         const taxEntry: Omit<LedgerEntry, 'id'> = {
           timestamp,
           hotelId,
@@ -345,11 +360,18 @@ export const postToLedger = async (
           amount: taxAmount,
           description: `${tax.name} (${tax.percentage}%) [Inclusive] for ${initialDescription}`,
           category: 'tax',
+          net_amount: fromKobo(baseAmountKobo - taxAmountKobo),
+          tax_amount: taxAmount,
+          gross_amount: fromKobo(baseAmountKobo),
+          tax_mode: 'inclusive',
+          tax_rate: pct,
           postedBy,
           ...(resolvedPostedByName ? { postedByName: resolvedPostedByName } : {})
-        };
+        } as any;
         inclusiveTaxEntries.push(taxEntry);
       } else {
+        hasExclusiveTax = true;
+        totalExclusiveTaxKobo += taxAmountKobo;
         const taxEntry: Omit<LedgerEntry, 'id'> = {
           timestamp,
           hotelId,
@@ -360,15 +382,32 @@ export const postToLedger = async (
           amount: taxAmount,
           description: `${tax.name} (${tax.percentage}%) for ${initialDescription}`,
           category: 'tax',
+          net_amount: fromKobo(baseAmountKobo),
+          tax_amount: taxAmount,
+          gross_amount: fromKobo(baseAmountKobo + taxAmountKobo),
+          tax_mode: 'exclusive',
+          tax_rate: pct,
           postedBy,
           ...(resolvedPostedByName ? { postedByName: resolvedPostedByName } : {})
-        };
+        } as any;
         entries.push(taxEntry);
       }
     }
 
     // Adjust the primary entry amount for inclusive taxes
-    entries[0].amount = baseAmount - totalInclusiveTax;
+    entries[0].amount = fromKobo(baseAmountKobo - totalInclusiveTaxKobo);
+    (entries[0] as any).net_amount = entries[0].amount;
+    (entries[0] as any).tax_amount = fromKobo(totalInclusiveTaxKobo + totalExclusiveTaxKobo);
+    (entries[0] as any).gross_amount = fromKobo(baseAmountKobo + totalExclusiveTaxKobo);
+    (entries[0] as any).tax_mode =
+      hasInclusiveTax && hasExclusiveTax
+        ? 'mixed'
+        : hasInclusiveTax
+          ? 'inclusive'
+          : hasExclusiveTax
+            ? 'exclusive'
+            : 'none';
+    (entries[0] as any).tax_rate = Number(totalTaxRatePct.toFixed(4));
     // Also add the inclusive tax entries to the main entries list
     entries.push(...inclusiveTaxEntries);
   }

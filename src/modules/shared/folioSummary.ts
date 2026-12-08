@@ -119,6 +119,15 @@ function round2(n: number): number {
   return Math.abs(rounded) < 0.005 ? 0 : rounded;
 }
 
+function toKobo(n: number): number {
+  const val = Number(n);
+  return Number.isFinite(val) ? Math.round(val * 100) : 0;
+}
+
+function fromKobo(k: number): number {
+  return round2(k / 100);
+}
+
 function toSafeStr(val: unknown, fallback = ""): string {
   if (typeof val === "string") return val;
   if (val && typeof val === "object") {
@@ -234,7 +243,8 @@ export function isRateAdjustmentEntry(tx: Record<string, any> | null | undefined
     cat === "city_ledger" ||
     cat === "refund" ||
     cat === "discount" ||
-    cat === "reversal"
+    cat === "reversal" ||
+    cat === "tax"
   ) {
     return false;
   }
@@ -434,28 +444,29 @@ export function computeFolioSummary(
     ? ledgerEntries.filter(isValidPostedLedgerEntry)
     : [];
 
-  let roomCharges = 0;
-  let ancillaryCharges = 0;
-  let taxes = 0;
-  let exclusiveTaxes = 0;
-  let inclusiveTaxes = 0;
-  let rateAdjustmentReductions = 0;
-  let rateAdjustmentIncreases = 0;
-  let discounts = 0;
-  let cityLedgerTransfers = 0;
-  let reversals = 0;
-  let paymentsReceived = 0;
-  let refunds = 0;
-  let linkedRoomAllocations = 0;
-  let rawLedgerDebits = 0;
-  let rawLedgerCredits = 0;
+  let roomChargesKobo = 0;
+  let ancillaryChargesKobo = 0;
+  let taxesKobo = 0;
+  let exclusiveTaxesKobo = 0;
+  let inclusiveTaxesKobo = 0;
+  let rateAdjustmentReductionsKobo = 0;
+  let rateAdjustmentIncreasesKobo = 0;
+  let discountsKobo = 0;
+  let cityLedgerTransfersKobo = 0;
+  let reversalsKobo = 0;
+  let paymentsReceivedKobo = 0;
+  let refundsKobo = 0;
+  let linkedRoomAllocationsKobo = 0;
+  let rawLedgerDebitsKobo = 0;
+  let rawLedgerCreditsKobo = 0;
 
   const lineItems: FolioSummaryLineItem[] = [];
 
   for (let i = 0; i < validEntries.length; i++) {
     const e = validEntries[i];
-    const amt = Number(e.amount);
-    if (!Number.isFinite(amt) || amt <= 0.005) continue;
+    const amtKobo = toKobo(Number(e.amount));
+    if (amtKobo <= 0) continue;
+    const amt = fromKobo(amtKobo);
 
     const type = String(e.type || "").toLowerCase();
     const cat = toSafeStr(e.category).toLowerCase().trim();
@@ -467,7 +478,7 @@ export function computeFolioSummary(
     if (type === "debit") {
       if (cat === "refund") {
         if (isLinkedRoomCreditAllocation(e)) {
-          linkedRoomAllocations += amt;
+          linkedRoomAllocationsKobo += amtKobo;
           lineItems.push({
             id,
             kind: "linked_allocation",
@@ -482,7 +493,7 @@ export function computeFolioSummary(
             raw: e,
           });
         } else {
-          refunds += amt;
+          refundsKobo += amtKobo;
           lineItems.push({
             id,
             kind: "refund",
@@ -506,11 +517,11 @@ export function computeFolioSummary(
         continue;
       }
 
-      rawLedgerDebits += amt;
+      rawLedgerDebitsKobo += amtKobo;
 
       // Positive room-transfer upgrade adjustment (debit)
       if (isRateAdjustmentEntry(e)) {
-        rateAdjustmentIncreases += amt;
+        rateAdjustmentIncreasesKobo += amtKobo;
         lineItems.push({
           id,
           kind: "rate_adjustment",
@@ -530,9 +541,9 @@ export function computeFolioSummary(
 
       if (cat === "tax") {
         const isInclusive = descLower.includes("inclusive");
-        taxes += amt;
-        if (isInclusive) inclusiveTaxes += amt;
-        else exclusiveTaxes += amt;
+        taxesKobo += amtKobo;
+        if (isInclusive) inclusiveTaxesKobo += amtKobo;
+        else exclusiveTaxesKobo += amtKobo;
         lineItems.push({
           id,
           kind: "tax",
@@ -578,7 +589,7 @@ export function computeFolioSummary(
           chargeType === "extension");
 
       if (isRoomDebit) {
-        roomCharges += amt;
+        roomChargesKobo += amtKobo;
         const isExt = isStayExtensionDebit(e);
         lineItems.push({
           id,
@@ -594,7 +605,7 @@ export function computeFolioSummary(
           raw: e,
         });
       } else {
-        ancillaryCharges += amt;
+        ancillaryChargesKobo += amtKobo;
         lineItems.push({
           id,
           kind: "ancillary",
@@ -616,10 +627,10 @@ export function computeFolioSummary(
         });
       }
     } else if (type === "credit") {
-      rawLedgerCredits += amt;
+      rawLedgerCreditsKobo += amtKobo;
 
       if (isRateAdjustmentEntry(e)) {
-        rateAdjustmentReductions += amt;
+        rateAdjustmentReductionsKobo += amtKobo;
         lineItems.push({
           id,
           kind: "rate_adjustment",
@@ -635,7 +646,7 @@ export function computeFolioSummary(
           raw: e,
         });
       } else if (isDiscountCredit(e)) {
-        discounts += amt;
+        discountsKobo += amtKobo;
         lineItems.push({
           id,
           kind: "discount",
@@ -650,7 +661,7 @@ export function computeFolioSummary(
           raw: e,
         });
       } else if (isReversalCredit(e)) {
-        reversals += amt;
+        reversalsKobo += amtKobo;
         lineItems.push({
           id,
           kind: "reversal",
@@ -665,7 +676,7 @@ export function computeFolioSummary(
           raw: e,
         });
       } else if (isCityLedgerTransferCredit(e)) {
-        cityLedgerTransfers += amt;
+        cityLedgerTransfersKobo += amtKobo;
         lineItems.push({
           id,
           kind: "transfer",
@@ -679,9 +690,30 @@ export function computeFolioSummary(
           referenceCode: e.referenceCode,
           raw: e,
         });
+      } else if (cat === "tax") {
+        const isInclusive = descLower.includes("inclusive");
+        taxesKobo -= amtKobo;
+        if (isInclusive) inclusiveTaxesKobo -= amtKobo;
+        else exclusiveTaxesKobo -= amtKobo;
+        lineItems.push({
+          id,
+          kind: "tax",
+          type: "credit",
+          category: cat,
+          description: desc,
+          displayDescription: desc
+            .replace(/\s*[\[(]\s*(?:inclusive|exclusive|incl\.?|excl\.?)\s*[\])]/gi, "")
+            .replace(/\s{2,}/g, " ")
+            .trim(),
+          amount: amt,
+          signedAmount: -amt,
+          timestamp: e.timestamp,
+          isInclusiveTax: isInclusive,
+          raw: e,
+        });
       } else {
         // Real money / deposit / card / bank transfer-in payment received
-        paymentsReceived += amt;
+        paymentsReceivedKobo += amtKobo;
         lineItems.push({
           id,
           kind: "payment",
@@ -700,36 +732,39 @@ export function computeFolioSummary(
     }
   }
 
-  roomCharges = round2(roomCharges);
-  ancillaryCharges = round2(ancillaryCharges);
-  taxes = round2(taxes);
-  exclusiveTaxes = round2(exclusiveTaxes);
-  inclusiveTaxes = round2(inclusiveTaxes);
-  rateAdjustmentReductions = round2(rateAdjustmentReductions);
-  rateAdjustmentIncreases = round2(rateAdjustmentIncreases);
-  discounts = round2(discounts);
-  cityLedgerTransfers = round2(cityLedgerTransfers);
-  reversals = round2(reversals);
-  paymentsReceived = round2(paymentsReceived);
-  refunds = round2(refunds);
-  linkedRoomAllocations = round2(linkedRoomAllocations);
-  rawLedgerDebits = round2(rawLedgerDebits);
-  rawLedgerCredits = round2(rawLedgerCredits);
+  const roomCharges = fromKobo(roomChargesKobo);
+  const ancillaryCharges = fromKobo(ancillaryChargesKobo);
+  const taxes = fromKobo(taxesKobo);
+  const exclusiveTaxes = fromKobo(exclusiveTaxesKobo);
+  const inclusiveTaxes = fromKobo(inclusiveTaxesKobo);
+  const rateAdjustmentReductions = fromKobo(rateAdjustmentReductionsKobo);
+  const rateAdjustmentIncreases = fromKobo(rateAdjustmentIncreasesKobo);
+  const discounts = fromKobo(discountsKobo);
+  const cityLedgerTransfers = fromKobo(cityLedgerTransfersKobo);
+  const reversals = fromKobo(reversalsKobo);
+  const paymentsReceived = fromKobo(paymentsReceivedKobo);
+  const refunds = fromKobo(refundsKobo);
+  const linkedRoomAllocations = fromKobo(linkedRoomAllocationsKobo);
+  const rawLedgerDebits = fromKobo(rawLedgerDebitsKobo);
+  const rawLedgerCredits = fromKobo(rawLedgerCreditsKobo);
 
-  const grossTotal = round2(roomCharges + ancillaryCharges + taxes);
-  const rateAdjustments = round2(rateAdjustmentIncreases - rateAdjustmentReductions);
-  const netCharges = round2(grossTotal + rateAdjustments - discounts);
-  const netPaymentsReceived = round2(Math.max(0, paymentsReceived - refunds));
+  const grossTotalKobo = roomChargesKobo + ancillaryChargesKobo + taxesKobo;
+  const rateAdjustmentsKobo = rateAdjustmentIncreasesKobo - rateAdjustmentReductionsKobo;
+  const netChargesKobo = grossTotalKobo + rateAdjustmentsKobo - discountsKobo;
+  const grossTotal = fromKobo(grossTotalKobo);
+  const rateAdjustments = fromKobo(rateAdjustmentsKobo);
+  const netCharges = fromKobo(netChargesKobo);
+  const netPaymentsReceived = fromKobo(Math.max(0, paymentsReceivedKobo - refundsKobo));
 
   // Exact ledger running balance:
   // (grossTotal + rateAdjustmentIncreases + refunds + linkedRoomAllocations)
   //   - (paymentsReceived + rateAdjustmentReductions + discounts + cityLedgerTransfers + reversals)
   // = netCharges - paymentsReceived + refunds + linkedRoomAllocations - cityLedgerTransfers - reversals
-  const balanceDue = round2(
-    rawLedgerDebits + refunds + linkedRoomAllocations - rawLedgerCredits
-  );
-  const amountOwed = round2(Math.max(0, balanceDue));
-  const creditBalance = round2(Math.max(0, -balanceDue));
+  const balanceDueKobo =
+    rawLedgerDebitsKobo + refundsKobo + linkedRoomAllocationsKobo - rawLedgerCreditsKobo;
+  const balanceDue = fromKobo(balanceDueKobo);
+  const amountOwed = fromKobo(Math.max(0, balanceDueKobo));
+  const creditBalance = fromKobo(Math.max(0, -balanceDueKobo));
 
   return {
     roomCharges,

@@ -568,7 +568,10 @@ export function Reports() {
           
           const roomRev = dayEntries.filter(e => e.category === 'room' && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
           const fbRev = dayEntries.filter(e => ['restaurant', 'f & b', 'food', 'bar', 'beverage'].includes((e.category || '').toLowerCase()) && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
-          const taxRev = dayEntries.filter(e => (e.category || '').toLowerCase() === 'tax' && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
+          const taxRev = Number((
+            dayEntries.filter(e => (e.category || '').toLowerCase() === 'tax' && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0) -
+            dayEntries.filter(e => (e.category || '').toLowerCase() === 'tax' && e.type === 'credit').reduce((acc, e) => acc + e.amount, 0)
+          ).toFixed(2));
           const otherRev = dayEntries.filter(e => {
             const cat = (e.category || '').toLowerCase();
             return !['room', 'restaurant', 'f & b', 'food', 'bar', 'beverage', 'tax', 'payment', 'refund'].includes(cat) && e.type === 'debit';
@@ -876,7 +879,7 @@ export function Reports() {
       }
       case 'taxation': {
         return ledgerEntries
-          .filter(e => (e.category || '').toLowerCase() === 'tax' && e.type === 'debit')
+          .filter(e => (e.category || '').toLowerCase() === 'tax' && (e.type === 'debit' || e.type === 'credit'))
           .map(e => {
             const res = reservations.find(r => r.id === e.reservationId);
             const staffMember = staff.find(s => s.id === e.postedBy || s.uid === e.postedBy);
@@ -884,7 +887,7 @@ export function Reports() {
               Date: safeFormatDate(e.timestamp, 'yyyy-MM-dd HH:mm'),
               'Tax Type': e.description.includes('(') ? e.description.split('(')[0].trim() : 'Tax/VAT',
               Description: e.description,
-              Amount: e.amount,
+              Amount: e.type === 'credit' ? -e.amount : e.amount,
               'Reservation #': (res?.id || e.reservationId || '').slice(-6).toUpperCase(),
               'Guest Name': res?.guestName || 'N/A',
               'Recorded By': staffMember?.name || staffMember?.displayName || e.postedBy || 'System'

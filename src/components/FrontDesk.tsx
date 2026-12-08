@@ -3626,27 +3626,52 @@ export function FrontDesk() {
       const newRoomType = roomTypes.find(t => t.id === newRoomTypeId);
       
       let priceDifference = 0;
-      if (oldRoomType && newRoomType && oldRoomType.id !== newRoomType.id) {
-        // Calculate remaining nights
-        const checkOutDate = new Date(res.checkOut);
-        const today = new Date();
-        const remainingNights = Math.max(1, Math.ceil((checkOutDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24)));
+      if ((oldRoomType && newRoomType && oldRoomType.id !== newRoomType.id) || (!oldRoomType && !newRoomType && oldRoom && oldRoom.price !== newRoom.price)) {
+        // Calculate remaining nights using calendar day difference clamped to booked stay duration
+        const totalBookedNights = Math.max(
+          1,
+          calculateStayDuration(res.checkIn, res.checkOut).bookedNights || res.nights || 1
+        );
+        const checkOutDay = startOfDay(parseTimestampToDate(res.checkOut));
+        const todayDay = startOfDay(new Date());
+        const rawRemaining = differenceInDays(checkOutDay, todayDay);
+        const remainingNights = Math.min(totalBookedNights, Math.max(1, rawRemaining));
         
-        // Use negotiated rate if applicable, otherwise base price
-        let newPrice = newRoomType.basePrice;
-        if (res.corporateId) {
+        // Use negotiated rate if applicable, otherwise base price (fallback to room price if roomType missing)
+        let newPrice = newRoomType?.basePrice ?? newRoom.price ?? 0;
+        if (res.corporateId && newRoomType) {
           const rate = activeCorporateRates.find(r => r.roomTypeId === newRoomType.id || r.roomType === newRoomType.name);
           if (rate) newPrice = rate.rate;
         }
         
-        let oldPrice = oldRoomType.basePrice;
-        if (res.corporateId) {
+        let oldPrice = oldRoomType?.basePrice ?? oldRoom?.price ?? 0;
+        if (res.corporateId && oldRoomType) {
           const rate = activeCorporateRates.find(r => r.roomTypeId === oldRoomType.id || r.roomType === oldRoomType.name);
           if (rate) oldPrice = rate.rate;
         }
 
-        priceDifference = (newPrice - oldPrice) * remainingNights;
+        priceDifference = Math.round((newPrice - oldPrice) * remainingNights * 100) / 100;
       }
+
+      const activeRoomTaxes = (hotel.taxes || []).filter(t => {
+        const status = (t.status || '').toLowerCase().trim();
+        const category = (t.category || '').toLowerCase().trim();
+        return (
+          status === 'active' &&
+          (Number(t.percentage) || 0) > 0 &&
+          category !== 'restaurant' &&
+          category !== 'f & b' &&
+          category !== 'food'
+        );
+      });
+      const exclusiveRoomTaxes = activeRoomTaxes.filter(t => !t.isInclusive);
+      const inclusiveRoomTaxes = activeRoomTaxes.filter(t => t.isInclusive);
+      const exclusiveRoomTaxPct = exclusiveRoomTaxes.reduce((sum, t) => sum + (Number(t.percentage) || 0), 0);
+      const inclusiveRoomTaxPct = inclusiveRoomTaxes.reduce((sum, t) => sum + (Number(t.percentage) || 0), 0);
+      const exclusiveTaxDelta =
+        priceDifference !== 0 && exclusiveRoomTaxPct > 0
+          ? Math.round(Math.round(priceDifference * 100) * (exclusiveRoomTaxPct / 100)) / 100
+          : 0;
 
       // 1. Mark old room as dirty
       await database.safeUpdate(doc(db, 'hotels', hotel.id, 'rooms', res.roomId), { 
@@ -3671,7 +3696,7 @@ export function FrontDesk() {
       });
 
       // 3. Update reservation
-      const newTotalAmount = (res.totalAmount || 0) + priceDifference;
+      const newTotalAmount = Math.round(((res.totalAmount || 0) + priceDifference + exclusiveTaxDelta) * 100) / 100;
       await database.safeUpdate(doc(db, 'hotels', hotel.id, 'reservations', res.id), {
         roomId: newRoomId,
         roomNumber: newRoom.roomNumber,
@@ -3684,20 +3709,75 @@ export function FrontDesk() {
         details: `Transferred reservation ${res.id} to room ${newRoom.roomNumber}`
       });
 
-      // 4. Post transfer note to ledger
-      await postToLedger(hotel.id, res.guestId || 'unknown', res.id, {
-        amount: Math.abs(priceDifference),
-        type: priceDifference >= 0 ? 'debit' : 'credit',
-        category: 'room',
-        description: `Room Transfer: From ${res.roomNumber} to ${newRoom.roomNumber}${priceDifference !== 0 ? ` (Price Adj: ${formatCurrency(priceDifference, currency, exchangeRate)})` : ''}`,
-        referenceId: res.id,
-        postedBy: profile.uid
-      }, profile.uid, res.corporateId, 'cash', {
+      // 4. Post transfer note to ledger (preserve gross rate adjustment on inclusive hotels; adjust exclusive taxes symmetrically)
+      const staffMeta = {
         uid: profile?.uid,
         email: profile?.email,
         role: profile?.role || 'staff',
         displayName: profile?.displayName || (profile as any)?.name || 'Staff'
-      });
+      };
+      const isInclusiveOnlyRoomTax = exclusiveRoomTaxes.length === 0 && inclusiveRoomTaxes.length > 0;
+      const transferDesc = `Room Transfer: From ${res.roomNumber} to ${newRoom.roomNumber}${priceDifference !== 0 ? ` (Price Adj: ${formatCurrency(priceDifference, currency, exchangeRate)})` : ''}`;
+      const absDiff = Math.round(Math.abs(priceDifference) * 100) / 100;
+      const incNetAmt = inclusiveRoomTaxPct > 0
+        ? Math.round((absDiff / (1 + inclusiveRoomTaxPct / 100)) * 100) / 100
+        : absDiff;
+      const incTaxAmt = Math.round((absDiff - incNetAmt) * 100) / 100;
+
+      await postToLedger(hotel.id, res.guestId || 'unknown', res.id, {
+        amount: absDiff,
+        type: priceDifference >= 0 ? 'debit' : 'credit',
+        category: 'room',
+        description: transferDesc,
+        referenceId: res.id,
+        postedBy: profile.uid,
+        ...(isInclusiveOnlyRoomTax || priceDifference < 0
+          ? {
+              skipAutomaticTax: true,
+              ...(isInclusiveOnlyRoomTax
+                ? {
+                    net_amount: incNetAmt,
+                    tax_amount: incTaxAmt,
+                    gross_amount: absDiff,
+                    tax_mode: 'inclusive' as const,
+                    tax_rate: inclusiveRoomTaxPct,
+                  }
+                : exclusiveRoomTaxPct > 0
+                  ? {
+                      net_amount: absDiff,
+                      tax_amount: Math.abs(exclusiveTaxDelta),
+                      gross_amount: Math.round((absDiff + Math.abs(exclusiveTaxDelta)) * 100) / 100,
+                      tax_mode: 'exclusive' as const,
+                      tax_rate: exclusiveRoomTaxPct,
+                    }
+                  : {}),
+            }
+          : {}),
+      }, profile.uid, res.corporateId, 'cash', staffMeta);
+
+      // For downgrades under active exclusive room taxes, post matching tax credit adjustments
+      if (priceDifference < 0 && exclusiveRoomTaxes.length > 0) {
+        for (const taxRule of exclusiveRoomTaxes) {
+          const pct = Number(taxRule.percentage) || 0;
+          const taxCreditAmt = Math.round(Math.round(absDiff * 100) * (pct / 100)) / 100;
+          if (taxCreditAmt > 0) {
+            await postToLedger(hotel.id, res.guestId || 'unknown', res.id, {
+              amount: taxCreditAmt,
+              type: 'credit',
+              category: 'tax',
+              description: `${taxRule.name} (${pct}%) Credit Adjustment for ${transferDesc}`,
+              referenceId: res.id,
+              postedBy: profile.uid,
+              skipAutomaticTax: true,
+              net_amount: absDiff,
+              tax_amount: taxCreditAmt,
+              gross_amount: Math.round((absDiff + taxCreditAmt) * 100) / 100,
+              tax_mode: 'exclusive',
+              tax_rate: pct,
+            }, profile.uid, res.corporateId, 'cash', staffMeta);
+          }
+        }
+      }
 
       await logActivity(
         hotel.id,
@@ -6350,11 +6430,21 @@ export function FrontDesk() {
                         {formatCurrency(taxDisplay.grossChargesBeforeAdjustments, currency, exchangeRate)}
                       </span>
                       <div className="text-[9px] text-zinc-500 font-bold uppercase tracking-tighter mt-1 space-y-0.5 leading-tight">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span>Rate: {formatCurrency(billing.nightlyRate, currency, exchangeRate)} / night</span>
-                          <span className="text-zinc-600">•</span>
-                          <span>Base ({billing.originalNights} {billing.originalNights === 1 ? 'night' : 'nights'}): {formatCurrency(calculateBookedRoomTotal(res, billing.originalNights, hotelWithCatalog, resLedger), currency, exchangeRate)}</span>
-                        </div>
+                        {(() => {
+                          const bookedBaseTotal = calculateBookedRoomTotal(res, billing.originalNights, hotelWithCatalog, resLedger);
+                          const effectiveBaseNightly = billing.originalNights > 0 ? bookedBaseTotal / billing.originalNights : billing.nightlyRate;
+                          const hasRateDiff = Math.abs(effectiveBaseNightly - billing.nightlyRate) > 0.01;
+                          return (
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span>Rate: {formatCurrency(billing.nightlyRate, currency, exchangeRate)} / night</span>
+                              <span className="text-zinc-600">•</span>
+                              <span>
+                                Base ({billing.originalNights} {billing.originalNights === 1 ? 'night' : 'nights'}
+                                {hasRateDiff ? ` @ ${formatCurrency(effectiveBaseNightly, currency, exchangeRate)}` : ''}): {formatCurrency(bookedBaseTotal, currency, exchangeRate)}
+                              </span>
+                            </div>
+                          );
+                        })()}
                         {taxDisplay.taxTotal > 0.01 && (
                           <div className={cn(
                             "flex items-center gap-1.5 flex-wrap font-semibold",
@@ -7582,13 +7672,22 @@ export function FrontDesk() {
                   <h4 className="text-xs font-black uppercase tracking-widest text-zinc-500">Stay Cost Breakdown</h4>
                   
                   {/* Standard Rates */}
-                  <div className="flex items-center justify-between p-3 bg-zinc-950 border border-zinc-800 rounded-lg">
-                    <div className="space-y-0.5">
-                      <p className="text-xs font-bold text-zinc-50">Standard Room Rate</p>
-                      <p className="text-[10px] text-zinc-500">{preview.originalNights} night{preview.originalNights > 1 ? 's' : ''} at {formatCurrency(preview.nightlyRate, currency, exchangeRate)}/night{checkoutPreviewRes.rateSnapshot?.extensions?.length ? ' (incl. extension snapshot)' : ''}</p>
-                    </div>
-                    <p className="text-sm font-bold text-zinc-50">{formatCurrency(calculateBookedRoomTotal(checkoutPreviewRes, preview.originalNights, hotelWithCatalog, ledgerEntries), currency, exchangeRate)}</p>
-                  </div>
+                  {(() => {
+                    const previewBookedTotal = calculateBookedRoomTotal(checkoutPreviewRes, preview.originalNights, hotelWithCatalog, ledgerEntries);
+                    const previewBaseNightly = preview.originalNights > 0 ? previewBookedTotal / preview.originalNights : preview.nightlyRate;
+                    return (
+                      <div className="flex items-center justify-between p-3 bg-zinc-950 border border-zinc-800 rounded-lg">
+                        <div className="space-y-0.5">
+                          <p className="text-xs font-bold text-zinc-50">Standard Room Rate</p>
+                          <p className="text-[10px] text-zinc-500">
+                            {preview.originalNights} night{preview.originalNights > 1 ? 's' : ''} at {formatCurrency(previewBaseNightly, currency, exchangeRate)}/night
+                            {checkoutPreviewRes.rateSnapshot?.extensions?.length ? ' (incl. extension snapshot)' : ''}
+                          </p>
+                        </div>
+                        <p className="text-sm font-bold text-zinc-50">{formatCurrency(previewBookedTotal, currency, exchangeRate)}</p>
+                      </div>
+                    );
+                  })()}
 
                   {/* F&B Room Charges */}
                   {(() => {

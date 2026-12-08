@@ -631,6 +631,8 @@ export function FandB() {
       if (isRoomOrder && res && !isTargetRoomRestaurantBlocked) {
         const ledgerDescription = `${newOrder.outletName || 'Restaurant'} — F&B Charge (Bill #${billNumber}): ${newOrder.items}`;
 
+        const primaryTaxRate = activeTaxes.reduce((sum, t) => sum + (Number(t.percentage) || 0), 0);
+        const primaryTaxMode = activeTaxes.length === 0 ? 'none' : activeTaxes.every(t => t.isInclusive) ? 'inclusive' : 'exclusive';
         const postedEntry = await postToLedger(hotel.id, effectiveGuestId, res.id, {
           amount: finalPrice, // Full order charge debit
           type: 'debit',
@@ -648,6 +650,11 @@ export function FandB() {
           taxAmount: totalExclusiveTax,
           taxBreakdown: taxDetails,
           totalOrderAmount: finalPrice,
+          net_amount: Number((newOrder.price || 0).toFixed(2)),
+          tax_amount: Number((totalExclusiveTax || 0).toFixed(2)),
+          gross_amount: Number((finalPrice || 0).toFixed(2)),
+          tax_mode: primaryTaxMode,
+          tax_rate: primaryTaxRate,
           roomChargedAmount: roomCharged,
           directPaidAmount: directPaid,
           settlementSource: 'F&B Outlet'
@@ -1278,6 +1285,9 @@ export function FandB() {
       setIsSettling(true);
       try {
         const billNo = settleOrderModal.billNumber || `FB-${settleOrderModal.id.slice(-6)}`;
+        const settleTaxAmt = Number((settleOrderModal.taxAmount || 0).toFixed(2));
+        const settlePreTax = Number((settleOrderModal.price || settleAmount).toFixed(2));
+        const settleTaxDetails = Array.isArray((settleOrderModal as any).taxDetails) ? (settleOrderModal as any).taxDetails : undefined;
         const postedEntry = await postToLedger(hotel.id, guestId || res.guestId || 'unknown', res.id, {
           amount: settleAmount,
           type: 'debit',
@@ -1289,8 +1299,13 @@ export function FandB() {
           skipAutomaticTax: true,
           outletName: settleOrderModal.outletName,
           billNumber: billNo,
-          preTaxAmount: settleOrderModal.price || settleAmount,
+          preTaxAmount: settlePreTax,
+          taxAmount: settleTaxAmt,
+          ...(settleTaxDetails ? { taxBreakdown: settleTaxDetails } : {}),
           totalOrderAmount: orderTotal,
+          net_amount: settlePreTax,
+          tax_amount: settleTaxAmt,
+          gross_amount: Number(orderTotal.toFixed(2)),
           roomChargedAmount: (settleOrderModal.roomChargedAmount || 0) + settleAmount,
           directPaidAmount: prevDirectPaid,
           settlementSource: 'F&B Outlet'
@@ -1719,18 +1734,57 @@ export function FandB() {
       // 2. If room order and reservation exists, post incremental debit to ledger
       const isRoomOrder = addItemsOrderModal.roomNumber && addItemsOrderModal.roomNumber !== 'Walk-in';
       const res = isRoomOrder 
-        ? (reservations.find(r => r.roomNumber === addItemsOrderModal.roomNumber && r.status === 'checked_in') || reservations.find(r => r.id === addItemsOrderModal.guestId))
+        ? (reservations.find(r => r.roomNumber === addItemsOrderModal.roomNumber && r.status === 'checked_in') ||
+           (addItemsOrderModal.reservationId ? reservations.find(r => r.id === addItemsOrderModal.reservationId) : undefined) ||
+           reservations.find(r => r.id === addItemsOrderModal.guestId))
         : undefined;
       const guestId = addItemsOrderModal.guestId || res?.guestId;
 
       if (isRoomOrder && res && guestId && incrementalCharge > 0) {
+        const billNo = addItemsOrderModal.billNumber || `FB-${addItemsOrderModal.id.slice(-6)}`;
+        const prevTaxAmt = Number(addItemsOrderModal.taxAmount ?? Math.max(0, previousTotal - (addItemsOrderModal.price || 0))) || 0;
+        const incrementalExclusiveTax = Math.max(0, Number((totalExclusiveTax - prevTaxAmt).toFixed(2)));
+        const incrementalPreTax = Math.max(0, Number((incrementalCharge - incrementalExclusiveTax).toFixed(2)));
+        const incrementalTaxBreakdown = activeTaxes.map(t => {
+          const prevEntry = Array.isArray((addItemsOrderModal as any).taxDetails)
+            ? (addItemsOrderModal as any).taxDetails.find((pt: any) => pt?.name === t.name)
+            : undefined;
+          const fullAmt = t.isInclusive
+            ? (newSubtotal - (newSubtotal / (1 + (t.percentage / 100))))
+            : (newSubtotal * (t.percentage / 100));
+          const prevAmt = Number(prevEntry?.amount || 0);
+          return {
+            name: t.name,
+            percentage: t.percentage,
+            amount: Math.max(0, Number((fullAmt - prevAmt).toFixed(2))),
+            isInclusive: t.isInclusive,
+          };
+        });
+        const incTaxRate = activeTaxes.reduce((sum, t) => sum + (Number(t.percentage) || 0), 0);
+        const incTaxMode = activeTaxes.length === 0 ? 'none' : activeTaxes.every(t => t.isInclusive) ? 'inclusive' : 'exclusive';
+        const roundedIncCharge = Number(incrementalCharge.toFixed(2));
+
         await postToLedger(hotel.id, guestId, res.id, {
-          amount: incrementalCharge,
+          amount: roundedIncCharge,
           type: 'debit',
           category: 'F & B',
           description: `F & B Order Additional Items (Room ${addItemsOrderModal.roomNumber}): ${addedItemsString}`,
           referenceId: `${addItemsOrderModal.id}_ADD_${Date.now()}`,
-          postedBy: profile.uid
+          idempotencyKey: `FB_ADD_${addItemsOrderModal.id}_${mergedList.length}_${Date.now()}`,
+          postedBy: profile.uid,
+          skipAutomaticTax: true,
+          outletName: addItemsOrderModal.outletName,
+          billNumber: billNo,
+          preTaxAmount: incrementalPreTax,
+          taxAmount: incrementalExclusiveTax,
+          taxBreakdown: incrementalTaxBreakdown,
+          totalOrderAmount: roundedIncCharge,
+          net_amount: incrementalPreTax,
+          tax_amount: incrementalExclusiveTax,
+          gross_amount: roundedIncCharge,
+          tax_mode: incTaxMode,
+          tax_rate: incTaxRate,
+          settlementSource: 'F&B Outlet'
         }, profile.uid, res.corporateId || undefined, 'cash', {
           uid: profile?.uid,
           email: profile?.email,

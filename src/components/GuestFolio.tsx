@@ -1655,17 +1655,19 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     return timeA - timeB; // asc
   });
 
-  // Calculate the running balance cumulative timeline
-  let runningBalAccumulator = 0;
+  // Calculate the running balance cumulative timeline using integer kobo math to avoid float drift
+  let runningBalKobo = 0;
   const runningBalancesMap = new Map<string, { balance: number; calculation: string }>();
 
   chronologicalHistory.forEach((entry) => {
-    const previousBal = runningBalAccumulator;
+    const previousBal = Number((runningBalKobo / 100).toFixed(2));
+    const entryAmtKobo = Math.round((Number(entry.amount) || 0) * 100);
     if (entry.type === 'debit') {
-      runningBalAccumulator += entry.amount;
+      runningBalKobo += entryAmtKobo;
     } else {
-      runningBalAccumulator -= entry.amount;
+      runningBalKobo -= entryAmtKobo;
     }
+    const runningBalAccumulator = Number((runningBalKobo / 100).toFixed(2));
     
     const sign = entry.type === 'debit' ? '+' : '−';
     const detail = `${formatCurrency(previousBal, currency, exchangeRate)} ${sign} ${formatCurrency(entry.amount, currency, exchangeRate)} = ${formatCurrency(runningBalAccumulator, currency, exchangeRate)}`;
@@ -2930,13 +2932,13 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                     <div className="p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-xl flex items-center justify-center gap-2 text-emerald-400">
                       <CheckCircle2 size={18} />
                       <span className="text-xs font-black uppercase tracking-widest">
-                        {isNoShowOrCancelled && totalDebits <= 0.01 && Math.abs(balance) <= 0.01
+                        {isNoShowOrCancelled && totalDebits <= 0.01 && Math.abs(displayBalance) <= 0.01
                           ? '✅ No Penalty Applied — ₦0 Liability'
                           : '✅ Account Settled'}
                       </span>
                     </div>
 
-                    {balance < -0.01 && (() => {
+                    {displayBalance < -0.01 && (() => {
                       const owingLinked = (isMasterWithLinks && groupFinancialSummary)
                         ? linkedGroupReservations.filter(r => (groupFinancialSummary.chargesByRoom[r.roomNumber]?.balance || 0) > 0.01)
                         : [];
@@ -2950,7 +2952,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                           {owingLinked.length > 0 && (
                             <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl space-y-2">
                               <p className="text-[11px] text-amber-300 leading-relaxed">
-                                Master Room {currentReservation.roomNumber} has <strong className="font-mono">{formatCurrency(Math.abs(balance), currency, exchangeRate)}</strong> credit available while linked room(s) ({owingLinked.map(r => `Room ${r.roomNumber}`).join(', ')}) owe <strong className="font-mono">{formatCurrency(owingLinkedTotal, currency, exchangeRate)}</strong>.
+                                Master Room {currentReservation.roomNumber} has <strong className="font-mono">{formatCurrency(Math.abs(displayBalance), currency, exchangeRate)}</strong> credit available while linked room(s) ({owingLinked.map(r => `Room ${r.roomNumber}`).join(', ')}) owe <strong className="font-mono">{formatCurrency(owingLinkedTotal, currency, exchangeRate)}</strong>.
                               </p>
                               <button
                                 type="button"
@@ -2965,7 +2967,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
 
                           {isMasterWithLinks && owingLinked.length === 0 && (
                             <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-xl text-[11px] text-blue-300 leading-relaxed">
-                              <strong>Overpayment Credit ({formatCurrency(Math.abs(balance), currency, exchangeRate)}):</strong> Master Room {currentReservation.roomNumber} and all linked room(s) ({linkedGroupReservations.map(r => `Room ${r.roomNumber}`).join(', ')}) are already fully settled (₦0 owed). This excess remains from unused prepaid nights / over-remittance.
+                              <strong>Overpayment Credit ({formatCurrency(Math.abs(displayBalance), currency, exchangeRate)}):</strong> Master Room {currentReservation.roomNumber} and all linked room(s) ({linkedGroupReservations.map(r => `Room ${r.roomNumber}`).join(', ')}) are already fully settled (₦0 owed). This excess remains from unused prepaid nights / over-remittance.
                             </div>
                           )}
 

@@ -1008,7 +1008,9 @@ export function computeReceiptFinancialSummary(params: {
     return true;
   });
   const credits = processedEntries.filter((e) => e.type === 'credit');
-  const nonAdjustmentCredits = credits.filter((e) => !isRateAdjustmentEntry(e));
+  const nonAdjustmentCredits = credits.filter(
+    (e) => !isRateAdjustmentEntry(e) && getSafeStr(e.category).toLowerCase() !== 'tax'
+  );
   const rateAdjustmentItems = folioSummary.lineItems.filter(
     (item) => item.kind === 'rate_adjustment'
   );
@@ -1042,18 +1044,45 @@ export function computeReceiptFinancialSummary(params: {
   const refundDebits = allRefundCategoryDebits.filter((e) => !isLinkedRoomCreditAllocationEntry(e));
   const totalRefunds = refundDebits.reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
 
-  const totalTaxDebits = processedEntries
-    .filter((e) => getSafeStr(e.category).toLowerCase() === 'tax' && e.type === 'debit')
+  const totalTaxCredits = processedEntries
+    .filter((e) => getSafeStr(e.category).toLowerCase() === 'tax' && e.type === 'credit')
     .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
 
-  const totalExclusiveTaxDebits = processedEntries
+  const totalExclusiveTaxCredits = processedEntries
     .filter(
       (e) =>
         getSafeStr(e.category).toLowerCase() === 'tax' &&
-        e.type === 'debit' &&
+        e.type === 'credit' &&
         !getSafeStr(e.description).toLowerCase().includes('inclusive')
     )
     .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+
+  const totalTaxDebits = Math.max(
+    0,
+    Number(
+      (
+        processedEntries
+          .filter((e) => getSafeStr(e.category).toLowerCase() === 'tax' && e.type === 'debit')
+          .reduce((acc, e) => acc + (Number(e.amount) || 0), 0) - totalTaxCredits
+      ).toFixed(2)
+    )
+  );
+
+  const totalExclusiveTaxDebits = Math.max(
+    0,
+    Number(
+      (
+        processedEntries
+          .filter(
+            (e) =>
+              getSafeStr(e.category).toLowerCase() === 'tax' &&
+              e.type === 'debit' &&
+              !getSafeStr(e.description).toLowerCase().includes('inclusive')
+          )
+          .reduce((acc, e) => acc + (Number(e.amount) || 0), 0) - totalExclusiveTaxCredits
+      ).toFixed(2)
+    )
+  );
 
   const postedBookedRoomDebits = debits.filter((e) =>
     isBookedRoomChargeLedgerEntry(e, reservation?.id)
@@ -1398,11 +1427,34 @@ export function computeReceiptFinancialSummary(params: {
           taxNameLower.length > 0 &&
           getSafeStr(e.description).toLowerCase().includes(taxNameLower)
       );
+      const matchingAllTaxCredits = processedEntries.filter(
+        (e) =>
+          getSafeStr(e.category).toLowerCase() === 'tax' &&
+          e.type === 'credit' &&
+          taxNameLower.length > 0 &&
+          getSafeStr(e.description).toLowerCase().includes(taxNameLower)
+      );
       const matchingExclusiveTaxDebits = matchingAllTaxDebits.filter(
+        (e) => !getSafeStr(e.description).toLowerCase().includes('inclusive')
+      );
+      const matchingExclusiveTaxCredits = matchingAllTaxCredits.filter(
         (e) => !getSafeStr(e.description).toLowerCase().includes('inclusive')
       );
       const matchingInclusiveTaxDebits = matchingAllTaxDebits.filter((e) =>
         getSafeStr(e.description).toLowerCase().includes('inclusive')
+      );
+      const matchingInclusiveTaxCredits = matchingAllTaxCredits.filter((e) =>
+        getSafeStr(e.description).toLowerCase().includes('inclusive')
+      );
+      const rateAdjustmentExclusiveTaxPosted = Number(
+        (
+          matchingExclusiveTaxDebits
+            .filter((e) => getSafeStr(e.description).toLowerCase().includes('room transfer'))
+            .reduce((acc, e) => acc + (Number(e.amount) || 0), 0) -
+          matchingExclusiveTaxCredits
+            .filter((e) => getSafeStr(e.description).toLowerCase().includes('room transfer'))
+            .reduce((acc, e) => acc + (Number(e.amount) || 0), 0)
+        ).toFixed(2)
       );
 
       if (allowLiveTaxModeSync && tax.isInclusive) {
@@ -1463,12 +1515,27 @@ export function computeReceiptFinancialSummary(params: {
           missingPostedExclusiveTax += postedPart;
         }
       } else {
-        amount = (tax.isInclusive && matchingInclusiveTaxDebits.length > 0
-          ? matchingInclusiveTaxDebits
-          : !tax.isInclusive && matchingExclusiveTaxDebits.length > 0
-            ? matchingExclusiveTaxDebits
-            : matchingAllTaxDebits
-        ).reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+        const taxDebitsList =
+          tax.isInclusive && matchingInclusiveTaxDebits.length > 0
+            ? matchingInclusiveTaxDebits
+            : !tax.isInclusive && matchingExclusiveTaxDebits.length > 0
+              ? matchingExclusiveTaxDebits
+              : matchingAllTaxDebits;
+        const taxCreditsList =
+          tax.isInclusive && matchingInclusiveTaxCredits.length > 0
+            ? matchingInclusiveTaxCredits
+            : !tax.isInclusive && matchingExclusiveTaxCredits.length > 0
+              ? matchingExclusiveTaxCredits
+              : matchingAllTaxCredits;
+        amount = Math.max(
+          0,
+          Number(
+            (
+              taxDebitsList.reduce((acc, e) => acc + (Number(e.amount) || 0), 0) -
+              taxCreditsList.reduce((acc, e) => acc + (Number(e.amount) || 0), 0)
+            ).toFixed(2)
+          )
+        );
 
         if (embeddedFnbTaxForThisTax > 0) {
           amount += embeddedFnbTaxForThisTax;
@@ -1513,7 +1580,10 @@ export function computeReceiptFinancialSummary(params: {
           );
         if (allowLiveTaxModeSync && !tax.isInclusive && pct > 0) {
           const nonPreTaxedTargetExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
-          const targetExcl = Number((nonPreTaxedTargetExcl + embeddedFnbTaxForThisTax).toFixed(2));
+          const targetExcl = Math.max(
+            0,
+            Number((nonPreTaxedTargetExcl + embeddedFnbTaxForThisTax + rateAdjustmentExclusiveTaxPosted).toFixed(2))
+          );
           if (reducesTaxableBase || hasRateChangeInLedger) {
             taxSyncAdjustment += Number((targetExcl - amount).toFixed(2));
             amount = targetExcl;

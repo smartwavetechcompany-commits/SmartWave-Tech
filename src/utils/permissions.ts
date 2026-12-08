@@ -1,5 +1,3 @@
-import { UserRole } from '../types';
-
 export type Permission = 
   // --- DASHBOARD ---
   | 'view_dashboard'
@@ -1017,18 +1015,14 @@ export const hasFinancialVisibility = (
   customRoles: any[] = []
 ): boolean => {
   if (!profile) return false;
+  if (profile.status === 'suspended' || profile.status === 'inactive') return false;
   
   // Super Admin and Hotel Admin / Admin have full administrative financial visibility
-  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.role === 'admin' || profile.staffRole === 'admin') {
+  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.role === 'admin') {
     return true;
   }
   
-  // Dedicated Accountant role
-  if (profile.staffRole === 'accountant') {
-    return true;
-  }
-  
-  // Specific financial permissions check
+  // Specific financial permissions check (respects active customRoleId and explicit profile.permissions)
   const financePermissions: Permission[] = [
     'view_financial_records',
     'view_ledger',
@@ -1043,6 +1037,14 @@ export const hasFinancialVisibility = (
   
   // Module-level assignment check for finance
   if (isPMSModuleAssigned(profile, 'finance', customRoles)) {
+    return true;
+  }
+
+  // Legacy fallback ONLY when user has neither customRoleId nor explicit permissions
+  const hasExplicitConfig =
+    Boolean(profile.customRoleId) ||
+    (profile.permissions !== undefined && profile.permissions !== null);
+  if (!hasExplicitConfig && (profile.staffRole === 'admin' || profile.staffRole === 'accountant')) {
     return true;
   }
   
