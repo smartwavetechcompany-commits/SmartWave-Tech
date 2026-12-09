@@ -2276,8 +2276,8 @@ export function computeMonthlySalesReportRows(params: {
     const offsetTransfer = Math.min(transferDebitsAmt, disp.totalTransfers);
 
     const unmatchedExclusiveLedgerTax =
-      disp.otherTaxAmount > 0.01 && disp.taxTotal < disp.totalExclusiveTaxDebits - 0.01
-        ? Math.max(0, disp.totalExclusiveTaxDebits - disp.taxTotal)
+      disp.otherTaxAmount > 0.01 && disp.taxTotal < s.totalExclusiveTaxDebits - 0.01
+        ? Math.max(0, s.totalExclusiveTaxDebits - disp.taxTotal)
         : 0;
     const resTaxes = round2Monthly(disp.taxTotal + unmatchedExclusiveLedgerTax);
     const resTotalExpected = Math.max(

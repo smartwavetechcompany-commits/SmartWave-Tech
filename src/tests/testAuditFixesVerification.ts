@@ -183,7 +183,7 @@ test('FIX-1: #YKCONZL4 room upgrade (209->204), 2x Rice (no double tax), and pay
   const reconciled = computeReconciledLedgerTotals(ledger, { currentRoomNumber: '204', reservationStatus: 'checked_in' });
   const receipt = computeReservationTaxAwareDisplay(res, tideHotelExclusive, ledger, { currentTime: clock });
   const account = calculateReservationAccount(res, tideHotelExclusive, ledger, { currentTime: clock });
-  const billing = calculateBilling(res, tideHotelExclusive, ledger);
+  const billing = calculateBilling(res, tideHotelExclusive, ledger, { currentTime: clock });
   const email = computeEmailFinancialBreakdown({
     hotel: tideHotelExclusive,
     reservation: res,
@@ -191,10 +191,12 @@ test('FIX-1: #YKCONZL4 room upgrade (209->204), 2x Rice (no double tax), and pay
     currentTime: clock,
   });
 
-  // 141,500 + 11,850 (room) + 20,000 (2x rice net) = 173,350 subtotal
+  // 141,500 (room) + 20,000 (2x rice net) = 161,500 pre-adjustment subtotal; +11,850 transfer upgrade => 173,350 net room+F&B
   // 10,612.50 + 888.75 + 1,500 (2x 750) = 13,001.25 VAT
   // Grand total = 186,351.25; Paid = 152,113; Balance = 34,238.25
-  assert.equal(receipt.subtotal, 173350);
+  assert.equal(receipt.subtotal, 161500);
+  assert.equal(receipt.totalRateAdjustments, 11850);
+  assert.equal(Number((receipt.subtotal + receipt.totalRateAdjustments).toFixed(2)), 173350);
   assert.equal(receipt.exclusiveTaxTotal, 13001.25);
   assert.equal(receipt.netStayCharges, 186351.25);
   assert.equal(receipt.balance, 34238.25);

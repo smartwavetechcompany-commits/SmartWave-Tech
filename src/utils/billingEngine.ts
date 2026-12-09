@@ -761,14 +761,15 @@ export const BillingService = {
 export function calculateBilling(
   res: Reservation,
   hotel: Hotel | null,
-  ledgerEntries?: LedgerEntry[]
+  ledgerEntries?: LedgerEntry[],
+  options?: { currentTime?: Date }
 ): BillingState {
-  const account = calculateReservationAccount(res, hotel, ledgerEntries);
+  const account = calculateReservationAccount(res, hotel, ledgerEntries, options);
   const isTransferred = hasReservationRoomTransfer(res, hotel, ledgerEntries);
   const overstayRate = BillingEngine.getOverstayNightlyRate(res, hotel, ledgerEntries);
   const fallbackRate = res.rateSnapshot?.originalNightlyRate || res.originalNightlyRate || res.nightlyRate || (account.totalNights > 0 ? account.totalRoomCharges / account.totalNights : 0);
   const nightlyRate = isTransferred && overstayRate > 0 ? overstayRate : fallbackRate;
-  const duration = calculateStayDuration(res.checkIn, res.checkOut, res.overstayNights, res.status, { hotel, res });
+  const duration = calculateStayDuration(res.checkIn, res.checkOut, res.overstayNights, res.status, { hotel, res, currentTime: options?.currentTime });
   const originalNights = duration.bookedNights > 0 ? duration.bookedNights : (res.nights || 1);
   return {
     nightsCount: account.totalNights,

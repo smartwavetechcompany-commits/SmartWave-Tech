@@ -8023,7 +8023,7 @@ export function FrontDesk() {
                           "inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider mt-1 border",
                           bal > 0.01 ? "bg-red-500/10 text-red-400 border-red-500/20" : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
                         )}>
-                          {bal > 0.01 ? (billing.totalPayments > 0 ? 'Partially Paid' : 'Outstanding Debt') : 'Settled / Zero Balance'}
+                          {bal > 0.01 ? (taxDisplay.totalPayments > 0 ? 'Partially Paid' : 'Outstanding Debt') : 'Settled / Zero Balance'}
                         </span>
                       </div>
                     </div>

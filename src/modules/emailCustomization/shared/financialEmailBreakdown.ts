@@ -1160,13 +1160,15 @@ export function computeEmailFinancialBreakdown(
           taxNameLower.length > 0 &&
           String(e.description || "").toLowerCase().includes(taxNameLower)
       );
-      const rateAdjustmentExclusiveTaxPosted = round2(
-        matchingExclusiveTaxDebits
-          .filter((e) => String(e.description || "").toLowerCase().includes("room transfer"))
-          .reduce((acc, e) => acc + (toFiniteNumber(e.amount) ?? 0), 0) -
+      const rateAdjustmentExclusiveTaxPosted = Number(
+        (
+          matchingExclusiveTaxDebits
+            .filter((e) => String(e.description || "").toLowerCase().includes("room transfer"))
+            .reduce((acc, e) => acc + (toFiniteNumber(e.amount) ?? 0), 0) -
           matchingExclusiveTaxCredits
             .filter((e) => String(e.description || "").toLowerCase().includes("room transfer"))
             .reduce((acc, e) => acc + (toFiniteNumber(e.amount) ?? 0), 0)
+        ).toFixed(2)
       );
 
       const hasRateChangeInLedger =
