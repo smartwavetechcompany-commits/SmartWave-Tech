@@ -81,7 +81,7 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
     }
 
     // 2. Hotel Admins automatically see every module within their hotel
-    if (profile.role === 'hotelAdmin' || (profile.role as string) === 'admin' || profile.staffRole === 'admin') {
+    if (profile.role === 'hotelAdmin' || (profile.role as string) === 'hotel_admin') {
       return item.capability !== 'access_super_admin';
     }
 

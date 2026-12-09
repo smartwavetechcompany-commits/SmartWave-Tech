@@ -470,7 +470,11 @@ export const BASE_ROLE_PERMISSIONS: Record<string, Permission[]> = {
   superAdmin: ALL_PERMISSIONS,
   hotelAdmin: ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected'].includes(p)),
   admin: ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected'].includes(p)),
-  manager: SYSTEM_ROLE_TEMPLATES.hotelManager.permissions,
+  manager: SYSTEM_ROLE_TEMPLATES.hotelManager.permissions.filter(p => ![
+    'manage_staff', 'manage_roles', 'manage_roles_admin', 'manage_permissions_admin',
+    'create_users', 'edit_users', 'delete_users', 'assign_roles',
+    'suspend_users', 'reactivate_users', 'reset_passwords', 'manage_users_admin'
+  ].includes(p)),
   frontDesk: SYSTEM_ROLE_TEMPLATES.frontDeskAgent.permissions,
   receptionist: SYSTEM_ROLE_TEMPLATES.frontDeskAgent.permissions,
   accountant: SYSTEM_ROLE_TEMPLATES.accountant.permissions,
@@ -696,7 +700,7 @@ export const hasPermission = (
   }
 
   // Hotel Admins automatically have full administrative access within their property except superAdmin portal
-  if (role === 'hotelAdmin' || role === 'admin') {
+  if (role === 'hotelAdmin' || role === 'hotel_admin') {
     return permission !== 'access_super_admin';
   }
 
@@ -915,39 +919,45 @@ export const isDepartmentModuleAllowed = (
   hotelOrSettings?: any
 ): boolean => {
   if (!profile) return false;
-  const staffSettings =
-    hotelOrSettings?.settings?.staff ??
-    hotelOrSettings?.staff ??
-    hotelOrSettings;
+  if (profile.status === 'suspended' || profile.status === 'inactive') return false;
+  if (profile.role === 'guest' || profile.role === 'corporate') return false;
 
-  if (!staffSettings?.restrictByDepartment) {
+  const restrictByDepartment =
+    hotelOrSettings?.settings?.security?.restrictByDepartment ??
+    hotelOrSettings?.security?.restrictByDepartment ??
+    hotelOrSettings?.settings?.staff?.restrictByDepartment ??
+    hotelOrSettings?.staff?.restrictByDepartment ??
+    hotelOrSettings?.restrictByDepartment ??
+    false;
+
+  if (!restrictByDepartment) {
     return true;
   }
 
-  // Administrators and Managers retain cross-departmental oversight
+  // Super Admins and Hotel Admins (plus unconfigured managers) retain cross-departmental oversight
   if (
     profile.role === 'superAdmin' ||
     profile.role === 'hotelAdmin' ||
-    profile.role === 'admin' ||
-    profile.staffRole === 'admin' ||
-    profile.staffRole === 'manager'
+    profile.role === 'hotel_admin' ||
+    (profile.staffRole === 'manager' && !profile.customRoleId)
   ) {
     return true;
   }
 
   const normalizedDept = String(profile.department || '').trim().toLowerCase();
-  if (!normalizedDept || normalizedDept === 'management' || normalizedDept === 'general' || normalizedDept === 'all') {
-    return true;
-  }
-
-  const allowedModules = DEPARTMENT_ALLOWED_MODULES[normalizedDept];
-  if (!allowedModules) {
+  if (normalizedDept === 'management' || normalizedDept === 'general' || normalizedDept === 'all') {
     return true;
   }
 
   // Personal account settings remain accessible if RBAC permits
   if (moduleId === 'settings') {
     return true;
+  }
+
+  // Fail closed when Department Silos are active and user's department is missing/unmapped
+  const allowedModules = DEPARTMENT_ALLOWED_MODULES[normalizedDept];
+  if (!allowedModules) {
+    return false;
   }
 
   return allowedModules.includes(moduleId);
@@ -957,7 +967,7 @@ export const isDepartmentModuleAllowed = (
  * Checks whether a given PMS module is visible to a user profile (Module Visibility).
  * Rule 1:
  * - If user has any permission within the module, the module is visible.
- * - When Department Silos (`staff.restrictByDepartment`) is active, cross-department modules are hidden.
+ * - When Department Silos (`staff.restrictByDepartment` / `security.restrictByDepartment`) is active, cross-department modules are hidden.
  * - However, individual actions inside the module must still pass their own action permission check.
  */
 export const isPMSModuleAssigned = (
@@ -967,9 +977,9 @@ export const isPMSModuleAssigned = (
   hotelOrSettings?: any
 ): boolean => {
   if (!profile) return false;
-  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.role === 'admin') return true;
-
   if (profile.status === 'suspended' || profile.status === 'inactive') return false;
+  if (profile.role === 'guest' || profile.role === 'corporate') return false;
+  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.role === 'hotel_admin') return true;
 
   if (!isDepartmentModuleAllowed(profile, moduleId, hotelOrSettings)) {
     return false;
@@ -1017,8 +1027,8 @@ export const hasFinancialVisibility = (
   if (!profile) return false;
   if (profile.status === 'suspended' || profile.status === 'inactive') return false;
   
-  // Super Admin and Hotel Admin / Admin have full administrative financial visibility
-  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.role === 'admin') {
+  // Super Admin and Hotel Admin have full administrative financial visibility
+  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.role === 'hotel_admin') {
     return true;
   }
   
@@ -1044,7 +1054,7 @@ export const hasFinancialVisibility = (
   const hasExplicitConfig =
     Boolean(profile.customRoleId) ||
     (profile.permissions !== undefined && profile.permissions !== null);
-  if (!hasExplicitConfig && (profile.staffRole === 'admin' || profile.staffRole === 'accountant')) {
+  if (!hasExplicitConfig && profile.staffRole === 'accountant') {
     return true;
   }
   

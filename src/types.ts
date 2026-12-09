@@ -68,6 +68,7 @@ export interface ActiveSession {
   loginAt: string;
   lastActivityAt: string;
   status: 'active' | 'revoked';
+  browserInstanceId?: string;
 }
 
 export interface UserProfile {

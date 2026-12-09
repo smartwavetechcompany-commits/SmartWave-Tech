@@ -1405,6 +1405,11 @@ export function computeReceiptFinancialSummary(params: {
           : taxCat === 'service'
             ? serviceOnlySubtotal
             : Math.max(0, Number((subtotal - fnbPreTaxToExclude).toFixed(2)));
+    const inclusiveRoomAdjustment = isRoomApplicableTax(tax) ? totalRateAdjustments : 0;
+    const rawInclusiveApplicableSubtotal = Math.max(
+      0,
+      Number((rawApplicableSubtotal + inclusiveRoomAdjustment).toFixed(2))
+    );
     const reducesTaxableBase =
       allowLiveTaxModeSync &&
       totalDiscounts > 0.01 &&
@@ -1413,11 +1418,22 @@ export function computeReceiptFinancialSummary(params: {
       rawApplicableSubtotal > 0 && fnbPreTaxToExclude > 0 && (taxCat === 'all' || !taxCat)
         ? Math.max(0, (rawApplicableSubtotal - totalDiscounts) / rawApplicableSubtotal)
         : discountRatio;
+    const inclusiveDiscountRatio =
+      rawInclusiveApplicableSubtotal > 0 && fnbPreTaxToExclude > 0 && (taxCat === 'all' || !taxCat)
+        ? Math.max(0, (rawInclusiveApplicableSubtotal - totalDiscounts) / rawInclusiveApplicableSubtotal)
+        : rawInclusiveApplicableSubtotal > 0
+          ? Math.max(0, (rawInclusiveApplicableSubtotal - totalDiscounts) / rawInclusiveApplicableSubtotal)
+          : 0;
     const applicableSubtotal = reducesTaxableBase
       ? taxCat === 'all' || !taxCat
         ? Math.max(0, Number((rawApplicableSubtotal - totalDiscounts).toFixed(2)))
         : Math.max(0, Number((rawApplicableSubtotal * nonPreTaxedDiscountRatio).toFixed(2)))
       : rawApplicableSubtotal;
+    const inclusiveApplicableSubtotal = reducesTaxableBase
+      ? taxCat === 'all' || !taxCat
+        ? Math.max(0, Number((rawInclusiveApplicableSubtotal - totalDiscounts).toFixed(2)))
+        : Math.max(0, Number((rawInclusiveApplicableSubtotal * inclusiveDiscountRatio).toFixed(2)))
+      : rawInclusiveApplicableSubtotal;
 
     if (totalTaxDebits > 0) {
       const matchingAllTaxDebits = processedEntries.filter(
@@ -1446,20 +1462,30 @@ export function computeReceiptFinancialSummary(params: {
       const matchingInclusiveTaxCredits = matchingAllTaxCredits.filter((e) =>
         getSafeStr(e.description).toLowerCase().includes('inclusive')
       );
+      const isAdjustmentTaxDesc = (desc: string) => {
+        const dl = desc.toLowerCase();
+        return (
+          dl.includes('room transfer') ||
+          dl.includes('transfer') ||
+          dl.includes('credit adjustment') ||
+          dl.includes('rate adjustment') ||
+          dl.includes('price adj') ||
+          dl.includes('upgrade') ||
+          dl.includes('downgrade')
+        );
+      };
       const rateAdjustmentExclusiveTaxPosted = Number(
         (
           matchingExclusiveTaxDebits
-            .filter((e) => getSafeStr(e.description).toLowerCase().includes('room transfer'))
+            .filter((e) => isAdjustmentTaxDesc(getSafeStr(e.description)))
             .reduce((acc, e) => acc + (Number(e.amount) || 0), 0) -
-          matchingExclusiveTaxCredits
-            .filter((e) => getSafeStr(e.description).toLowerCase().includes('room transfer'))
-            .reduce((acc, e) => acc + (Number(e.amount) || 0), 0)
+          matchingExclusiveTaxCredits.reduce((acc, e) => acc + (Number(e.amount) || 0), 0)
         ).toFixed(2)
       );
 
       if (allowLiveTaxModeSync && tax.isInclusive) {
-        // Active stay switched to or configured as Inclusive: compute built-in portion on applicable subtotal
-        amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
+        // Active stay switched to or configured as Inclusive: compute built-in portion on applicable subtotal (incl. rate adjustments)
+        amount = Number((inclusiveApplicableSubtotal - inclusiveApplicableSubtotal / (1 + pct / 100)).toFixed(2));
       } else if (allowLiveTaxModeSync && !tax.isInclusive && matchingExclusiveTaxDebits.length === 0) {
         // Active stay configured as Exclusive, but this tax rule has 0 posted exclusive debits
         // (e.g. only [Inclusive] debits exist after toggling Inclusive -> Exclusive, or another tax posted while this didn't)
@@ -1565,19 +1591,21 @@ export function computeReceiptFinancialSummary(params: {
 
         // If inclusive tax wasn't split into a separate ledger entry, compute from subtotal
         if (amount === 0 && tax.isInclusive) {
-          amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
+          amount = Number((inclusiveApplicableSubtotal - inclusiveApplicableSubtotal / (1 + pct / 100)).toFixed(2));
         }
 
         // For active stays with exclusive tax debits: keep display synced if discounts reduce taxable base,
         // if the configured tax percentage changed after earlier nights posted,
         // or if earlier/other applicable charges were posted without matching exclusive tax debits
+        const pctRegex = new RegExp(`(?:^|[^0-9.])${String(pct).replace('.', '\\.')}\\s*%`);
         const hasRateChangeInLedger =
           allowLiveTaxModeSync &&
           !tax.isInclusive &&
           pct > 0 &&
-          matchingExclusiveTaxDebits.some(
-            (e) => !getSafeStr(e.description).includes(`(${pct}%)`)
-          );
+          matchingExclusiveTaxDebits.some((e) => {
+            const d = getSafeStr(e.description);
+            return /\d+(?:\.\d+)?\s*%/.test(d) && !pctRegex.test(d);
+          });
         if (allowLiveTaxModeSync && !tax.isInclusive && pct > 0) {
           const nonPreTaxedTargetExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
           const targetExcl = Math.max(
@@ -1621,7 +1649,7 @@ export function computeReceiptFinancialSummary(params: {
 
       if (useLedgerAsSingleSource) {
         if (tax.isInclusive) {
-          amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
+          amount = Number((inclusiveApplicableSubtotal - inclusiveApplicableSubtotal / (1 + pct / 100)).toFixed(2));
         } else if (
           allowLiveTaxModeSync &&
           !hasMergedHiddenExclTaxInLedger &&
@@ -1694,7 +1722,7 @@ export function computeReceiptFinancialSummary(params: {
             : overstayCharge * (pct / 100);
           amount = Number((baseTaxAmount + overstayTaxAmount + embeddedFnbTaxForThisTax).toFixed(2));
         } else if (tax.isInclusive) {
-          amount = Number((applicableSubtotal - applicableSubtotal / (1 + pct / 100)).toFixed(2));
+          amount = Number((inclusiveApplicableSubtotal - inclusiveApplicableSubtotal / (1 + pct / 100)).toFixed(2));
         } else if (type === 'restaurant' || applicableSubtotal > unpostedRoomTaxBase + 0.01) {
           amount = Number((applicableSubtotal * (pct / 100) + embeddedFnbTaxForThisTax).toFixed(2));
         } else if (isRoomApplicableTax(tax)) {

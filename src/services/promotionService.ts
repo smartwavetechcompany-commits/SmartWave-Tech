@@ -15,17 +15,19 @@ import { db } from '../firebase';
 import { database } from '../utils/database';
 import { Promotion, PromotionRedemption, PromotionStatus, UserProfile } from '../types';
 import { differenceInDays, parseISO, format } from 'date-fns';
+import { hasPermission } from '../utils/permissions';
 
 /**
  * Validates whether a user has authority to manage promotions
  */
-export function canManagePromotions(profile: UserProfile | null): boolean {
+export function canManagePromotions(profile: UserProfile | null, customRoles: any[] = []): boolean {
   if (!profile) return false;
-  if (profile.role === 'superAdmin') return true;
-  if (profile.role === 'hotelAdmin') return true;
-  if (profile.staffRole === 'admin') return true;
-  if (profile.permissions?.includes('edit_hotel_settings') || profile.permissions?.includes('manage_settings')) return true;
-  return false;
+  if (profile.status === 'suspended' || profile.status === 'inactive') return false;
+  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || (profile.role as string) === 'hotel_admin') return true;
+  return (
+    hasPermission(profile, 'edit_hotel_settings', customRoles) ||
+    hasPermission(profile, 'edit_settings', customRoles)
+  );
 }
 
 /**

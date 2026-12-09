@@ -79,7 +79,7 @@ export function canManageLoyalty(
 ): boolean {
   if (!profile) return false;
   if (profile.status === 'suspended' || profile.status === 'inactive') return false;
-  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || (profile as any).role === 'admin') {
+  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || (profile as any).role === 'hotel_admin') {
     return true;
   }
   return hasPermission(profile, 'manage_loyalty', customRoles);

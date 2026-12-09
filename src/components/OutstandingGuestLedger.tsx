@@ -53,6 +53,7 @@ import { format, parseISO } from 'date-fns';
 import { printDocument } from '../utils/printUtils';
 import { Pagination } from './Pagination';
 import { useSettings } from '../hooks/useSettings';
+import { useAuth } from '../contexts/AuthContext';
 
 interface OutstandingGuestLedgerProps {
   hotel: any;
@@ -67,6 +68,7 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
   currency = 'NGN',
   exchangeRate = 1
 }) => {
+  const { customRoles } = useAuth();
   const { settings: liveSettings } = useSettings();
   const [debts, setDebts] = useState<OutstandingDebt[]>([]);
   const [loading, setLoading] = useState(true);
@@ -111,9 +113,9 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
   const [repairingId, setRepairingId] = useState<string | null>(null);
 
   // Permissions
-  const canWriteOff = profile?.role === 'superAdmin' || profile?.role === 'hotelAdmin' || hasPermission(profile, 'write_off_debt');
-  const canAdjust = profile?.role === 'superAdmin' || profile?.role === 'hotelAdmin' || hasPermission(profile, 'adjust_debt');
-  const canTransfer = profile?.role === 'superAdmin' || profile?.role === 'hotelAdmin' || hasPermission(profile, 'transfer_debt');
+  const canWriteOff = profile?.role === 'superAdmin' || profile?.role === 'hotelAdmin' || hasPermission(profile, 'write_off_debt', customRoles);
+  const canAdjust = profile?.role === 'superAdmin' || profile?.role === 'hotelAdmin' || hasPermission(profile, 'adjust_debt', customRoles);
+  const canTransfer = profile?.role === 'superAdmin' || profile?.role === 'hotelAdmin' || hasPermission(profile, 'transfer_debt', customRoles);
 
   const hotelDisplayName = hotel?.branding?.name || hotel?.name || 'Grand Hotel PMS';
   const primaryColor = hotel?.branding?.primaryColor || '#10b981';

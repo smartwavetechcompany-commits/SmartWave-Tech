@@ -1689,7 +1689,8 @@ export function FandB() {
         }
       }
 
-      const newFinalPrice = newSubtotal + totalExclusiveTax - discountAmount;
+      const existingServiceCharge = Number((addItemsOrderModal as any).serviceChargeAmount || 0);
+      const newFinalPrice = newSubtotal + totalExclusiveTax + existingServiceCharge - discountAmount;
       const previousTotal = addItemsOrderModal.totalAmount || addItemsOrderModal.price || 0;
       const incrementalCharge = newFinalPrice - previousTotal;
 

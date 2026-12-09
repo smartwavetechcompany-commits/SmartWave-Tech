@@ -284,7 +284,7 @@ export const canPerformCityLedgerAction = (
 ): boolean => {
   if (!profile) return false;
   if (profile.status === 'suspended' || profile.status === 'inactive') return false;
-  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.role === 'admin') {
+  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.role === 'hotel_admin') {
     return true;
   }
 

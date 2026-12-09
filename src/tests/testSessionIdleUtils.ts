@@ -3,11 +3,14 @@ import {
   DEFAULT_SESSION_TIMEOUT_MINUTES,
   IDLE_ACTIVITY_EVENTS,
   MAX_TIMER_SLICE_MS,
+  BROWSER_INSTANCE_STORAGE_KEY,
   evaluateIdleTimeout,
   parseSessionTimeoutMinutes,
   readStoredLastActivity,
   writeStoredLastActivity,
   clearStoredLastActivity,
+  getOrCreateBrowserInstanceId,
+  shouldRevokeExistingSessionOnLogin,
 } from '../utils/sessionIdleUtils';
 
 function runTest(name: string, fn: () => void) {
@@ -84,6 +87,38 @@ runTest('localStorage cross-tab activity sync reads, writes, and clears per UID 
   assert.equal(readStoredLastActivity('user_2'), 0);
   clearStoredLastActivity('user_1');
   assert.equal(readStoredLastActivity('user_1'), 0);
+});
+
+runTest('getOrCreateBrowserInstanceId persists per-browser ID across calls and tabs', () => {
+  const store = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v); },
+  };
+  const first = getOrCreateBrowserInstanceId(mockStorage);
+  const second = getOrCreateBrowserInstanceId(mockStorage);
+  assert.ok(first.startsWith('br_'));
+  assert.equal(first, second);
+  assert.equal(store.get(BROWSER_INSTANCE_STORAGE_KEY), first);
+});
+
+runTest('shouldRevokeExistingSessionOnLogin keeps same-browser tabs active while revoking other browsers', () => {
+  assert.equal(
+    shouldRevokeExistingSessionOnLogin({ id: 's1', browserInstanceId: 'br_1' }, 's2', 'br_1'),
+    false
+  );
+  assert.equal(
+    shouldRevokeExistingSessionOnLogin({ id: 's1', browserInstanceId: 'br_1' }, 's1', 'br_2'),
+    false
+  );
+  assert.equal(
+    shouldRevokeExistingSessionOnLogin({ id: 's1', browserInstanceId: 'br_1' }, 's2', 'br_2'),
+    true
+  );
+  assert.equal(
+    shouldRevokeExistingSessionOnLogin({ id: 's_legacy' }, 's2', 'br_1'),
+    true
+  );
 });
 
 console.log('ALL SESSION IDLE TESTS PASSED');

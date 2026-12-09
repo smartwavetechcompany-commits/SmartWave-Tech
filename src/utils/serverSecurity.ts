@@ -428,7 +428,7 @@ export function callerHasStaffManagement(
   if (!callerIsHotelStaff(caller, hotelId)) return false;
 
   const p = caller.profile!;
-  if (p.role === 'hotelAdmin' || p.role === 'admin') {
+  if (p.role === 'hotelAdmin' || p.role === 'hotel_admin') {
     return true;
   }
 

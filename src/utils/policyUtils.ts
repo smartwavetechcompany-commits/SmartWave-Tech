@@ -807,7 +807,7 @@ export const canUpdateRoomStatus = (
   if (!hotel || !profile) return { allowed: false, message: 'System error: Missing context' };
   
   // Hotel Admin & Super Admin always have full authority
-  const isAdmin = profile.role === 'hotelAdmin' || profile.role === 'superAdmin' || profile.staffRole === 'admin';
+  const isAdmin = profile.role === 'hotelAdmin' || (profile.role as string) === 'hotel_admin' || profile.role === 'superAdmin';
   if (!isAdmin) {
     // Granular Action Permission Check: Must have explicit 'change_room_status' permission
     const hasStatusChangePerm = hasPermission(profile, 'change_room_status', customRoles);
@@ -1371,8 +1371,8 @@ export const canPerformSensitiveAction = (
   const isDesignatedApprover =
     profile.role === 'superAdmin' ||
     profile.role === 'hotelAdmin' ||
-    profile.staffRole === 'admin' ||
-    profile.staffRole === 'manager' ||
+    (profile.role as string) === 'hotel_admin' ||
+    (profile.staffRole === 'manager' && !profile.customRoleId) ||
     hasPermission(profile, 'void_transaction', customRoles) ||
     hasPermission(profile, 'override_checkout', customRoles);
 

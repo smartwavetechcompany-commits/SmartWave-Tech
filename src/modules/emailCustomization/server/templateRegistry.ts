@@ -213,12 +213,9 @@ export function callerIsStrictHotelAdmin(
   }
 
   const role = String(profile.role || "").trim();
-  const staffRole = String(profile.staffRole || "").trim();
   const isAdminRole =
     role === "hotelAdmin" ||
-    role === "admin" ||
-    role === "hotel_admin" ||
-    staffRole === "admin";
+    role === "hotel_admin";
 
   if (!isAdminRole) {
     return {

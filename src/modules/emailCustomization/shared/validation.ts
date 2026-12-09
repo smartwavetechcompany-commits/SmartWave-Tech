@@ -2165,7 +2165,7 @@ export function buildTemplateVariablesMap(
     deposit_amount: depositAmount,
     deposit_balance: depositBalance,
     refund_amount: refundAmount,
-    balance_due: balanceDue,
+    balance_due: corporateRemainingBalanceDisplay,
     remaining_balance: corporateRemainingBalanceDisplay,
     credit_balance: creditBalanceVal,
     payment_status: String(ctx.paymentStatus || "").trim(),

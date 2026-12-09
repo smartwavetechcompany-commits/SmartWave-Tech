@@ -452,6 +452,25 @@ export function CorporateManagement() {
       });
 
       toast.success('Balance adjusted successfully');
+      if (adjustmentData.type === 'credit' && adjustmentData.amount > 0) {
+        try {
+          void notifyPlatformEvent({
+            hotelId: hotel.id,
+            eventType: 'corporate.payment_settled',
+            corporateId: account.id,
+            entityId: account.id,
+            idempotencyKey: `corp-manual-credit:${hotel.id}:${account.id}:${Date.now()}`,
+            metadata: {
+              corporateName: account.name,
+              amount: adjustmentData.amount,
+              paymentMethod: adjustmentData.paymentMethod,
+              reference: adjustmentData.description || undefined,
+            },
+          });
+        } catch {
+          // Non-blocking email dispatch
+        }
+      }
       setShowAdjustmentModal(null);
       setAdjustmentData({ amount: 0, type: 'debit', description: '', paymentMethod: 'cash' });
     } catch (err) {

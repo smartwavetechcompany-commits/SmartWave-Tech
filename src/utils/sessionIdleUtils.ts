@@ -114,3 +114,52 @@ export function clearStoredLastActivity(userId: string | null | undefined): void
     // Ignore storage errors
   }
 }
+
+export const BROWSER_INSTANCE_STORAGE_KEY = 'pms_browser_instance_id';
+let fallbackBrowserInstanceId: string | null = null;
+
+export function getOrCreateBrowserInstanceId(
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null
+): string {
+  const targetStorage = storage !== undefined
+    ? storage
+    : (typeof localStorage !== 'undefined' ? localStorage : null);
+
+  if (targetStorage) {
+    try {
+      const existing = targetStorage.getItem(BROWSER_INSTANCE_STORAGE_KEY);
+      if (existing && existing.trim()) {
+        return existing.trim();
+      }
+      const created = `br_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+      targetStorage.setItem(BROWSER_INSTANCE_STORAGE_KEY, created);
+      return created;
+    } catch {
+      // Fall through to in-memory fallback
+    }
+  }
+
+  if (!fallbackBrowserInstanceId) {
+    fallbackBrowserInstanceId = `br_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+  }
+  return fallbackBrowserInstanceId;
+}
+
+export function shouldRevokeExistingSessionOnLogin(
+  existingSession: { id?: string | null; browserInstanceId?: string | null },
+  currentSessionId: string,
+  currentBrowserInstanceId: string | null | undefined
+): boolean {
+  if (!existingSession?.id || existingSession.id === currentSessionId) {
+    return false;
+  }
+  if (
+    currentBrowserInstanceId &&
+    existingSession.browserInstanceId &&
+    existingSession.browserInstanceId === currentBrowserInstanceId
+  ) {
+    return false;
+  }
+  return true;
+}
+

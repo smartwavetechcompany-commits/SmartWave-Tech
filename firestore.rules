@@ -66,9 +66,8 @@ service cloud.firestore {
         data.get('status', 'active') != 'inactive' && (
         isSuperAdmin() ||
         data.role == "hotelAdmin" || 
-        data.role == "admin" || 
         data.role == "hotel_admin" ||
-        (data.roles != null && data.roles is list && data.roles.hasAny(['hotelAdmin', 'admin']))
+        (data.roles != null && data.roles is list && data.roles.hasAny(['hotelAdmin', 'hotel_admin']))
       );
     }
 
@@ -82,7 +81,6 @@ service cloud.firestore {
         data.get('status', 'active') != 'inactive' && (
         isSuperAdmin() ||
         data.role == "hotelAdmin" ||
-        data.role == "admin" ||
         data.role == "hotel_admin" ||
         (hasCustomRoleDoc
           ? (customRoleHasPermission(hotelId, roleId, 'manage_staff') ||
@@ -95,7 +93,7 @@ service cloud.firestore {
              customRoleHasPermission(hotelId, roleId, 'manage_users_admin'))
           : (
             (data.permissions != null && data.permissions is list && data.permissions.hasAny(['manage_staff', 'manage_roles', 'manage_roles_admin', 'create_users', 'edit_users', 'delete_users', 'assign_roles', 'manage_users_admin', 'all'])) ||
-            (data.permissions == null && data.roles != null && data.roles is list && data.roles.hasAny(['manager', 'admin', 'hotelAdmin']))
+            (data.permissions == null && data.roles != null && data.roles is list && data.roles.hasAny(['hotelAdmin', 'hotel_admin']))
           ))
       );
     }
@@ -202,14 +200,27 @@ service cloud.firestore {
          get(/databases/$(database)/documents/hotels/$(hotelId)).data.adminUIDs.hasAny([request.auth.uid])) ||
         (sameHotel(hotelId) && data != null && data.get('status', 'active') != "suspended" && data.get('status', 'active') != "inactive" && (
           data.role == "hotelAdmin" ||
-          data.role == "admin" ||
           data.role == "hotel_admin" ||
-          data.get('staffRole', '') == "admin" ||
           (hasCustomRoleDoc
             ? customRoleHasPermission(hotelId, roleId, 'manage_email_templates')
             : (data.get('permissions', []) is list && data.get('permissions', []).hasAny(['manage_email_templates', 'all'])))
         ))
       );
+    }
+
+    function canVoidLedgerEntry(hotelId) {
+      let data = getUserData();
+      let roleId = data != null ? data.get('customRoleId', '') : '';
+      let hasCustomRoleDoc = roleId is string && roleId != '' && exists(/databases/$(database)/documents/hotels/$(hotelId)/customRoles/$(roleId));
+      return isAuthenticated() &&
+        sameHotel(hotelId) &&
+        data != null &&
+        data.get('status', 'active') != "suspended" &&
+        data.get('status', 'active') != "inactive" && (
+          hasCustomRoleDoc
+            ? (customRoleHasPermission(hotelId, roleId, 'void_transaction') || customRoleHasPermission(hotelId, roleId, 'reverse_transactions'))
+            : (data.get('permissions', []) is list && data.get('permissions', []).hasAny(['void_transaction', 'reverse_transactions', 'all']))
+        );
     }
 
     function canViewEmailTemplates(hotelId) {
@@ -432,8 +443,15 @@ service cloud.firestore {
     //////////////////////////////
 
     match /users/{userId} {
-      // Allow reading user document (needed for login, activation, and hotel membership verification)
-      allow read: if true;
+      // Tenant-isolated & self-scoped read (fail closed for unauthenticated requests)
+      allow read: if isAuthenticated() && (
+                    isSuperAdmin() ||
+                    request.auth.uid == userId ||
+                    (resource != null && (
+                      sameHotel(resource.data.get('hotelId', resource.data.get('hotel_id', ''))) ||
+                      (resource.data.email != null && request.auth.token.email != null && resource.data.email.lower() == request.auth.token.email.lower())
+                    ))
+                  );
 
       allow create: if (isAuthenticated() && (
                       (request.auth.uid == userId && request.resource.data.role != "superAdmin") ||
@@ -442,8 +460,10 @@ service cloud.firestore {
                     ));
 
       allow update: if (
-                      // 1. Allow account activation status updates (transitioning from pending_activation to active)
+                      // 1. Authenticated account activation status updates (transitioning from pending_activation to active)
                       (
+                        isAuthenticated() &&
+                        (request.auth.uid == userId || (resource != null && resource.data.email != null && request.auth.token.email != null && resource.data.email.lower() == request.auth.token.email.lower())) &&
                         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                           'status', 'isVerified', 'emailVerified', 'temporaryPassword', 
                           'initialPassword', 'forcePasswordChange', 'passwordChangedAt', 
@@ -487,7 +507,7 @@ service cloud.firestore {
       allow create: if isAuthenticated();
       
       // Tenant Isolation: SuperAdmin, users from this hotel, or the admin UID listed on the hotel
-      allow read: if true;
+      allow read: if isSuperAdmin() || (isAuthenticated() && (sameHotel(hotelId) || isStaffOf(hotelId) || isHotelAdminUID(hotelId)));
       allow update: if isSuperAdmin() || 
                        (sameHotel(hotelId) && (isHotelAdmin() || isAdmin())) ||
                        (isStaffOf(hotelId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastAuditDate', 'updatedAt'])) ||
@@ -623,7 +643,8 @@ service cloud.firestore {
             isRoomRestaurantPostingAllowedForReservation(hotelId, request.resource.data.get('reservationId', ''))
           )
         );
-        allow update, delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId) || isStaffOf(hotelId);
+        allow update: if isSuperAdmin() || isStrictHotelAdminOf(hotelId) || canVoidLedgerEntry(hotelId);
+        allow delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId);
       }
 
       // Outstanding Debt Ledger (AR) and guest balances (strict tenant isolation)
@@ -749,15 +770,15 @@ service cloud.firestore {
     }
 
     match /activityLogs/{logId} {
-      allow read, list: if isSuperAdmin() || isAuthenticated();
-      allow create: if true;
+      allow read, list: if isSuperAdmin() || (isAuthenticated() && resource != null && isStaffOf(resource.data.hotelId));
+      allow create: if isAuthenticated();
       allow update, delete: if isSuperAdmin();
     }
 
     // Collection Group rule for activityLogs
     match /{path=**}/activityLogs/{logId} {
-      allow read, list: if isSuperAdmin() || isAuthenticated();
-      allow create: if true;
+      allow read, list: if isSuperAdmin() || (isAuthenticated() && resource != null && isStaffOf(resource.data.hotelId));
+      allow create: if isAuthenticated();
       allow update, delete: if isSuperAdmin();
     }
 

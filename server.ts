@@ -2679,13 +2679,10 @@ async function startServer() {
       }
 
       const callerRole = String(caller.profile?.role || '').trim();
-      const callerStaffRole = String(caller.profile?.staffRole || '').trim();
       const callerCanAssignEmailModule =
         isSuperAdminCaller(caller) ||
         callerRole === 'hotelAdmin' ||
-        callerRole === 'admin' ||
-        callerRole === 'hotel_admin' ||
-        callerStaffRole === 'admin';
+        callerRole === 'hotel_admin';
 
       const rawPerms = Array.isArray(permissions) ? permissions : [];
       const emailModulePerms = new Set(['view_email_templates', 'manage_email_templates']);

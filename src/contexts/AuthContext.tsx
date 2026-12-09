@@ -20,6 +20,8 @@ import {
   readStoredLastActivity,
   writeStoredLastActivity,
   clearStoredLastActivity,
+  getOrCreateBrowserInstanceId,
+  shouldRevokeExistingSessionOnLogin,
 } from '../utils/sessionIdleUtils';
 import {
   recordAuthDiagnostic,
@@ -101,6 +103,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const localSignoutReasonRef = useRef<string | null>(null);
   const currentAuthUidRef = useRef<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(currentSessionId);
+  const enforcedSingleLoginSessionRef = useRef<string | null>(null);
   const profileHotelIdRef = useRef<string | undefined>(undefined);
   const userUidRef = useRef<string | undefined>(undefined);
   profileHotelIdRef.current = profile?.hotelId;
@@ -702,6 +705,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const sessionDocRef = doc(db, 'hotels', hotelId, 'sessions', sessionId);
     const info = getClientDeviceInfo();
+    const browserInstanceId = getOrCreateBrowserInstanceId();
 
     const initSession = async () => {
       const liveSec = settingsManager.getSecuritySettings() || hotel?.settings?.security;
@@ -718,6 +722,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           userName: profile.displayName || profile.email.split('@')[0],
           userRole: profile.staffRole || profile.role,
           hotelId,
+          browserInstanceId,
           device: trackDeviceAndIp ? info.device : 'Private (Tracking Disabled)',
           browser: trackDeviceAndIp ? info.browser : 'Private',
           os: trackDeviceAndIp ? info.os : 'Private',
@@ -737,12 +742,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             sessionId,
             null,
             { device: info.device, browser: info.browser, os: info.os, screen: info.screen },
-            { metadata: { deviceInfo: info, sessionId } }
+            { metadata: { deviceInfo: info, sessionId, browserInstanceId } }
           );
         }
 
-        // Enforce Security -> Block Simultaneous Logins (restrictMultipleLogins)
+        // Enforce Security -> Block Simultaneous Logins (restrictMultipleLogins) across OTHER browsers/devices
+        // Same-browser tabs share browserInstanceId and are never self-revoked.
         if (blockMultipleLogins) {
+          enforcedSingleLoginSessionRef.current = sessionId;
           const activeSessQuery = query(
             collection(db, 'hotels', hotelId, 'sessions'),
             where('userId', '==', userId),
@@ -750,11 +757,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           );
           const activeSessSnap = await getDocs(activeSessQuery);
           const revokeTasks = activeSessSnap.docs
-            .filter(d => d.id !== sessionId)
+            .filter(d =>
+              shouldRevokeExistingSessionOnLogin(
+                { id: d.id, browserInstanceId: (d.data() as ActiveSession)?.browserInstanceId },
+                sessionId!,
+                browserInstanceId
+              )
+            )
             .map(d =>
               updateDoc(d.ref, {
                 status: 'revoked',
-                revokedReason: 'New login started (Block Simultaneous Logins policy)',
+                revokedReason: 'New login started on another browser or device (Block Simultaneous Logins policy)',
                 lastActivityAt: new Date().toISOString()
               }).catch(() => {})
             );
@@ -833,6 +846,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } catch (_) {}
     };
   }, [profile?.hotelId, user?.uid]);
+
+  // Ensure restrictMultipleLogins is also enforced once hotel security settings resolve on cold-cache devices
+  useEffect(() => {
+    const hotelId = profile?.hotelId;
+    const userId = user?.uid;
+    const sessionId = currentSessionId;
+    const blockMultipleLogins = hotel?.settings?.security?.restrictMultipleLogins === true;
+    if (!blockMultipleLogins || !hotelId || hotelId === 'system' || !userId || !sessionId || isSigningOutRef.current) {
+      return;
+    }
+    if (enforcedSingleLoginSessionRef.current === sessionId) return;
+    enforcedSingleLoginSessionRef.current = sessionId;
+
+    const browserInstanceId = getOrCreateBrowserInstanceId();
+    const activeSessQuery = query(
+      collection(db, 'hotels', hotelId, 'sessions'),
+      where('userId', '==', userId),
+      where('status', '==', 'active')
+    );
+    void getDocs(activeSessQuery)
+      .then((snap) => Promise.all(
+        snap.docs
+          .filter(d =>
+            shouldRevokeExistingSessionOnLogin(
+              { id: d.id, browserInstanceId: (d.data() as ActiveSession)?.browserInstanceId },
+              sessionId,
+              browserInstanceId
+            )
+          )
+          .map(d =>
+            updateDoc(d.ref, {
+              status: 'revoked',
+              revokedReason: 'New login started on another browser or device (Block Simultaneous Logins policy)',
+              lastActivityAt: new Date().toISOString()
+            }).catch(() => {})
+          )
+      ))
+      .catch(() => {});
+  }, [hotel?.settings?.security?.restrictMultipleLogins, profile?.hotelId, user?.uid, currentSessionId]);
 
   // 5b. Idle Session Timeout Enforcement (Admin Controls -> Security -> Auto-Logout Buffer)
   const configuredTimeoutMinutes = parseSessionTimeoutMinutes(

@@ -3,7 +3,11 @@ import { BillingEngine } from './billingEngine';
 import { calculateStayDuration } from './dateUtils';
 import { calculateBookedRoomTotal } from './rateSnapshot';
 import { isPostedPenaltyLedgerEntry } from './policyUtils';
-import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
+import {
+  computeFolioSummary,
+  isRateAdjustmentEntry,
+  isValidPostedLedgerEntry,
+} from '../modules/shared/folioSummary';
 
 export interface GuestAccountSummary {
   totalCharges: number;
@@ -44,8 +48,10 @@ export function calculateReservationAccount(
 ): GuestAccountSummary {
   const currentTime = options?.currentTime || new Date();
 
-  // Filter ledger entries specifically for this reservation
-  const resLedger = ledgerEntries ? ledgerEntries.filter(e => e.reservationId === res.id) : undefined;
+  // Filter ledger entries specifically for this reservation (excluding voided/deleted/virtual entries)
+  const resLedger = ledgerEntries
+    ? ledgerEntries.filter(e => e.reservationId === res.id && isValidPostedLedgerEntry(e))
+    : undefined;
 
   // Authoritative financial classification for No-Show & Cancelled reservations:
   // - Never count booked/stayed/chargeable nights (guest did not stay).
@@ -567,7 +573,8 @@ export function calculateGuestAccount(
   guestOrId: Guest | string | { id?: string; email?: string; ledgerBalance?: number } | null | undefined,
   reservations: Reservation[] = [],
   hotel: Hotel | null = null,
-  ledgerEntries?: LedgerEntry[]
+  ledgerEntries?: LedgerEntry[],
+  options?: { currentTime?: Date }
 ): GuestAccountSummary {
   if (!guestOrId) {
     return {
@@ -622,7 +629,7 @@ export function calculateGuestAccount(
     let totalChargeableNights = 0;
 
     matchingRes.forEach(res => {
-      const acc = calculateReservationAccount(res, hotel, ledgerEntries);
+      const acc = calculateReservationAccount(res, hotel, ledgerEntries, options);
       totalCharges += acc.totalCharges;
       totalRoomCharges += acc.totalRoomCharges;
       totalOverstayCharges += acc.totalOverstayCharges;
@@ -692,7 +699,7 @@ export function calculateGuestAccount(
 
   // If no matching reservations found, calculate directly from ledger entries if provided
   if (ledgerEntries && guestId) {
-    const guestEntries = ledgerEntries.filter(e => e.guestId === guestId);
+    const guestEntries = ledgerEntries.filter(e => e.guestId === guestId && isValidPostedLedgerEntry(e));
     if (guestEntries.length > 0) {
       let debits = 0;
       let credits = 0;

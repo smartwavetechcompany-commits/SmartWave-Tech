@@ -61,7 +61,7 @@ function DashboardRoute() {
   const { canAccessPMSModule } = useModuleAccess();
 
   if (!profile) return null;
-  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || profile.staffRole === 'admin') {
+  if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || (profile.role as string) === 'hotel_admin') {
     return <Dashboard />;
   }
 
@@ -160,8 +160,8 @@ function AppContent() {
       scheduledReportsAllowed &&
       dailyOpsActiveHotelId &&
       (profile.role === 'hotelAdmin' ||
+        (profile.role as string) === 'hotel_admin' ||
         profile.role === 'superAdmin' ||
-        profile.staffRole === 'admin' ||
         canAccessPMSModule('email_templates'))
   );
 
@@ -196,8 +196,8 @@ function AppContent() {
     }
     const isAdmin =
       profile.role === 'hotelAdmin' ||
-      profile.role === 'superAdmin' ||
-      profile.staffRole === 'admin';
+      (profile.role as string) === 'hotel_admin' ||
+      profile.role === 'superAdmin';
     if (!isAdmin) return;
 
     void repairMissingCheckedOutOverstayPokk4e(hotel, profile);

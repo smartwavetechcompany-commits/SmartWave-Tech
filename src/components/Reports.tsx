@@ -62,7 +62,12 @@ import * as XLSX from 'xlsx';
 import { toast } from 'sonner';
 import { exportTableToPDF } from '../utils/pdfExport';
 import { calculateBilling, getReservationLiveBalance } from '../utils/billingEngine';
-import { computeReservationTaxAwareDisplay, computeMonthlySalesReportRows } from '../utils/receiptStayReconciliation';
+import {
+  computeReservationTaxAwareDisplay,
+  computeMonthlySalesReportRows,
+  resolveFnbDebitTaxSplit,
+} from '../utils/receiptStayReconciliation';
+import { isRateAdjustmentEntry, isValidPostedLedgerEntry } from '../modules/shared/folioSummary';
 import { calculateStayDuration, formatStayDuration, StayDurationDisplay, safeFormatDate } from '../utils/dateUtils';
 import { calculateGuestAccount, calculateReservationAccount } from '../utils/financialUtils';
 import { PostStaySurveys } from './PostStaySurveys';
@@ -346,14 +351,17 @@ export function Reports() {
 
     // Filter live reconciled ledger entries by current date interval
     const filteredEntries = validLedgerEntries.filter(entry => {
-      if (!entry.timestamp) return false;
+      if (!entry.timestamp || !isValidPostedLedgerEntry(entry)) return false;
       const entryDate = new Date(entry.timestamp);
       return isWithinInterval(entryDate, { start: startDate, end: endDate });
     });
 
     setLedgerEntries(filteredEntries);
 
-    const isChargeDebit = (e: LedgerEntry) => e.type === 'debit' && (e.category || '').toLowerCase() !== 'refund';
+    const isChargeDebit = (e: LedgerEntry) => {
+      const cat = (e.category || '').toLowerCase().trim();
+      return e.type === 'debit' && cat !== 'refund' && cat !== 'city_ledger' && cat !== 'transfer';
+    };
 
     // Revenue calculations (gross charges excluding refund debits)
     const totalRevenue = filteredEntries
@@ -561,27 +569,58 @@ export function Reports() {
       }
       case 'daily_sales': {
         const data: any[] = [];
+        const activeHotel = hotelWithCatalog || hotel;
+        const isFnbCat = (cat: string) =>
+          ['restaurant', 'f & b', 'f&b', 'food', 'drink', 'bar', 'beverage'].includes(cat);
         let curr = new Date(startDate);
         while (curr <= endDate) {
           const dayStr = format(curr, 'yyyy-MM-dd');
-          const dayEntries = ledgerEntries.filter(e => safeFormatDate(e.timestamp, 'yyyy-MM-dd') === dayStr);
-          
-          const roomRev = dayEntries.filter(e => e.category === 'room' && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
-          const fbRev = dayEntries.filter(e => ['restaurant', 'f & b', 'food', 'bar', 'beverage'].includes((e.category || '').toLowerCase()) && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
-          const taxRev = Number((
-            dayEntries.filter(e => (e.category || '').toLowerCase() === 'tax' && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0) -
-            dayEntries.filter(e => (e.category || '').toLowerCase() === 'tax' && e.type === 'credit').reduce((acc, e) => acc + e.amount, 0)
-          ).toFixed(2));
-          const otherRev = dayEntries.filter(e => {
-            const cat = (e.category || '').toLowerCase();
-            return !['room', 'restaurant', 'f & b', 'food', 'bar', 'beverage', 'tax', 'payment', 'refund'].includes(cat) && e.type === 'debit';
-          }).reduce((acc, e) => acc + e.amount, 0);
+          const dayEntries = ledgerEntries.filter(
+            e => isValidPostedLedgerEntry(e) && safeFormatDate(e.timestamp, 'yyyy-MM-dd') === dayStr
+          );
 
-          const paidCredits = dayEntries.filter(e => isActualPaymentLedgerEntry(e)).reduce((acc, e) => acc + e.amount, 0);
-          const refundDebits = dayEntries.filter(e => (e.category === 'refund' || e.category === 'payment') && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
-          const paidCollected = Math.max(0, paidCredits - refundDebits);
+          const roomDebits = dayEntries
+            .filter(e => !isRateAdjustmentEntry(e) && (e.category || '').toLowerCase().trim() === 'room' && e.type === 'debit')
+            .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+          const roomRateAdj = dayEntries
+            .filter(e => isRateAdjustmentEntry(e))
+            .reduce((acc, e) => acc + (e.type === 'debit' ? Number(e.amount) || 0 : -(Number(e.amount) || 0)), 0);
+          const roomRev = Number((roomDebits + roomRateAdj).toFixed(2));
 
-          const totalExpected = roomRev + fbRev + otherRev + taxRev;
+          let fbRev = 0;
+          let embeddedFnbTax = 0;
+          for (const e of dayEntries) {
+            const cat = (e.category || '').toLowerCase().trim();
+            if (e.type !== 'debit' || isRateAdjustmentEntry(e) || !isFnbCat(cat)) continue;
+            const split = activeHotel
+              ? resolveFnbDebitTaxSplit(e, activeHotel, validLedgerEntries)
+              : { preTaxAmount: Number(e.amount) || 0, embeddedExclusiveTax: 0 };
+            fbRev += split.preTaxAmount;
+            embeddedFnbTax += split.embeddedExclusiveTax;
+          }
+          fbRev = Number(fbRev.toFixed(2));
+
+          const postedTaxRev =
+            dayEntries.filter(e => (e.category || '').toLowerCase().trim() === 'tax' && e.type === 'debit').reduce((acc, e) => acc + (Number(e.amount) || 0), 0) -
+            dayEntries.filter(e => (e.category || '').toLowerCase().trim() === 'tax' && e.type === 'credit').reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+          const taxRev = Number((postedTaxRev + embeddedFnbTax).toFixed(2));
+
+          const otherRev = Number(
+            dayEntries
+              .filter(e => {
+                if (isRateAdjustmentEntry(e) || e.type !== 'debit') return false;
+                const cat = (e.category || '').toLowerCase().trim();
+                return cat !== 'room' && !isFnbCat(cat) && !['tax', 'payment', 'refund', 'transfer', 'city_ledger'].includes(cat);
+              })
+              .reduce((acc, e) => acc + (Number(e.amount) || 0), 0)
+              .toFixed(2)
+          );
+
+          const paidCredits = dayEntries.filter(e => isActualPaymentLedgerEntry(e)).reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+          const refundDebits = dayEntries.filter(e => ['refund', 'payment'].includes((e.category || '').toLowerCase().trim()) && e.type === 'debit').reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+          const paidCollected = Math.max(0, Number((paidCredits - refundDebits).toFixed(2)));
+
+          const totalExpected = Number((roomRev + fbRev + otherRev + taxRev).toFixed(2));
 
           data.push({
             Date: dayStr,
@@ -591,7 +630,7 @@ export function Reports() {
             Taxes: taxRev,
             'Total Expected': totalExpected,
             'Actual Paid Collected': paidCollected,
-            'Outstanding Balance': Math.max(0, totalExpected - paidCollected)
+            'Outstanding Balance': Math.max(0, Number((totalExpected - paidCollected).toFixed(2)))
           });
           curr = addDays(curr, 1);
         }

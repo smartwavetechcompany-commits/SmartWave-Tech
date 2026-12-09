@@ -3,7 +3,7 @@ import { collection, getDocs, query, where } from 'firebase/firestore';
 import { LedgerEntry, Guest, Reservation, Hotel, FinanceRecord } from '../types';
 import { calculateStayDuration } from '../utils/dateUtils';
 import { calculateReservationAccount } from '../utils/financialUtils';
-import { isRateAdjustmentEntry } from '../modules/shared/folioSummary';
+import { isRateAdjustmentEntry, isValidPostedLedgerEntry } from '../modules/shared/folioSummary';
 
 export interface GuestAccountSummary {
   totalCharges: number;
@@ -101,7 +101,8 @@ export function calculateGuestFinancialPosition(
   guestOrId: Guest | string | { id?: string; email?: string; ledgerBalance?: number } | null | undefined,
   reservations: Reservation[] = [],
   hotel: Hotel | null = null,
-  ledgerEntries?: LedgerEntry[]
+  ledgerEntries?: LedgerEntry[],
+  options?: { currentTime?: Date }
 ): GuestAccountSummary {
   if (!guestOrId) {
     return {
@@ -148,7 +149,7 @@ export function calculateGuestFinancialPosition(
                            (guestOrId && typeof guestOrId === 'object' && e.guestId === (guestOrId as Guest).id) ||
                            (Boolean(e.reservationId) && matchingResIds.has(e.reservationId!));
       const validator = validateLedgerTransaction(e);
-      return isGuestMatch && validator.isValid;
+      return isGuestMatch && validator.isValid && isValidPostedLedgerEntry(e);
     });
   }
 
@@ -195,7 +196,7 @@ export function calculateGuestFinancialPosition(
   if (matchingRes.length > 0) {
     // 1. Authoritative calculation across reservations using unified reservation account engine
     matchingRes.forEach(res => {
-      const resAccount = calculateReservationAccount(res, hotel, validEntries);
+      const resAccount = calculateReservationAccount(res, hotel, validEntries, options);
       totalCharges += resAccount.totalCharges;
       totalRoomCharges += resAccount.totalRoomCharges;
       totalOverstayCharges += resAccount.totalOverstayCharges;

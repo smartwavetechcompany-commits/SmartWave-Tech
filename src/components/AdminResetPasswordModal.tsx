@@ -37,7 +37,7 @@ interface Props {
 }
 
 export function AdminResetPasswordModal({ user, onClose, onSuccess }: Props) {
-  const { profile, hotel } = useAuth();
+  const { profile, hotel, customRoles } = useAuth();
   const [activeTab, setActiveTab] = useState<'emailLink' | 'manualTemp'>('emailLink');
 
   // Email reset link configuration
@@ -68,8 +68,8 @@ export function AdminResetPasswordModal({ user, onClose, onSuccess }: Props) {
   const isAuthorized = profile && (
     profile.role === 'hotelAdmin' || 
     profile.role === 'superAdmin' || 
-    hasPermission(profile, 'reset_passwords') || 
-    hasPermission(profile, 'manage_staff')
+    hasPermission(profile, 'reset_passwords', customRoles) || 
+    hasPermission(profile, 'manage_staff', customRoles)
   );
 
   // Subscribe to live tokens for this staff member

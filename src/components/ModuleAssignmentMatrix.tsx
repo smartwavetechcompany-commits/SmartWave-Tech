@@ -352,13 +352,12 @@ export function ModuleAssignmentMatrix({
   const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Only Hotel Admin, Super Admin, or Admin accounts may assign or revoke Email Templates permissions
+  // Only Hotel Admin or Super Admin accounts may assign or revoke Email Templates permissions
   const canAssignEmailModule = Boolean(
     profile &&
       (profile.role === 'superAdmin' ||
         profile.role === 'hotelAdmin' ||
-        (profile.role as string) === 'admin' ||
-        profile.staffRole === 'admin')
+        (profile.role as string) === 'hotel_admin')
   );
 
   const isEmailModulePermission = (permId: string) =>

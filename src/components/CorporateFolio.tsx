@@ -204,7 +204,9 @@ export function CorporateFolio({ account, onClose, initialTab = 'overview' }: Co
         .map(d => ({ id: d.id, ...d.data() } as Reservation))
         .filter(r => {
           const resLedger = ledgerEntries.filter(entry => entry.reservationId === r.id);
-          const owed = getReservationLiveBalance(r, hotel || null, resLedger);
+          const owed = hotel
+            ? computeReservationTaxAwareDisplay(r, hotel, resLedger, { taxVisibilityField: 'showOnFolio' }).balance
+            : getReservationLiveBalance(r, null, resLedger);
           owedByResId.set(r.id, Math.max(0, owed));
           return owed > 0.001;
         })
