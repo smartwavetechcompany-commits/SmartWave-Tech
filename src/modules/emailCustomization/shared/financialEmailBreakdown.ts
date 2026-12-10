@@ -8,6 +8,7 @@
  *   so emails, receipts, folios, booking rows, and guest profiles always agree identically.
  */
 import { computeFolioSummary, isRateAdjustmentEntry } from "../../shared/folioSummary.ts";
+import { resolveEffectiveReservationTaxes } from "../../../utils/taxSnapshot.ts";
 
 export type EmailPaymentStatusLabel =
   | "Fully Settled"
@@ -51,6 +52,11 @@ export interface EmailFinancialBreakdown {
   discountAmount: number;
   /** Signed room-transfer rate adjustments (negative = downgrade credit, positive = upgrade debit) */
   rateAdjustments?: number;
+  subtotalBeforeTax?: number;
+  taxAmount?: number;
+  exclusiveTaxTotal?: number;
+  inclusiveTaxTotal?: number;
+  taxLabel?: string;
   netPayableAmount: number;
   amountPaid: number;
   remainingBalance: number;
@@ -361,6 +367,48 @@ function computeEmailExclusiveRoomTax(amount: number, hotel?: Record<string, any
     }
   }
   return round2(exclusiveTaxTotal);
+}
+
+function buildEmailTaxLabelFromRules(
+  taxes: Array<Record<string, any>>,
+  exclusiveTaxTotal: number,
+  inclusiveTaxTotal: number
+): string | undefined {
+  if (exclusiveTaxTotal <= 0.005 && inclusiveTaxTotal <= 0.005) return undefined;
+  const active = (taxes || []).filter((t) => {
+    const status = String(t?.status || "active").toLowerCase().trim();
+    const pct = toFiniteNumber(t?.percentage) ?? 0;
+    return status === "active" && pct > 0;
+  });
+  const matching =
+    exclusiveTaxTotal > 0.005 && inclusiveTaxTotal <= 0.005
+      ? active.filter((t) => !t?.isInclusive)
+      : inclusiveTaxTotal > 0.005 && exclusiveTaxTotal <= 0.005
+        ? active.filter((t) => Boolean(t?.isInclusive))
+        : active;
+  const pool = matching.length > 0 ? matching : active;
+  if (pool.length === 1) {
+    const t = pool[0];
+    const pct = toFiniteNumber(t?.percentage) ?? 0;
+    const name = String(t?.name || "Tax").trim() || "Tax";
+    return `${name} (${pct}%) ${t?.isInclusive ? "[Incl.]" : "[Excl.]"}`;
+  }
+  if (pool.length > 1) {
+    const labels = pool.map((t) => {
+      const pct = toFiniteNumber(t?.percentage) ?? 0;
+      const name = String(t?.name || "Tax").trim() || "Tax";
+      return `${name} (${pct}%)`;
+    });
+    const combined = labels.join(" + ");
+    if (combined.length <= 56) {
+      if (exclusiveTaxTotal > 0.005 && inclusiveTaxTotal <= 0.005) return `${combined} [Excl.]`;
+      if (inclusiveTaxTotal > 0.005 && exclusiveTaxTotal <= 0.005) return `${combined} [Incl.]`;
+      return combined;
+    }
+  }
+  return inclusiveTaxTotal > 0.005 && exclusiveTaxTotal <= 0.005
+    ? "Taxes & VAT [Incl.]"
+    : "Taxes & VAT";
 }
 
 function isBookedRoomChargeForEmail(entry: Record<string, any>, reservationId?: string): boolean {
@@ -915,12 +963,20 @@ export function computeEmailFinancialBreakdown(
   const triggerPayment = toFiniteNumber(input.paymentAmount);
   const isNoShowOrCancelled = resStatus === "no_show" || resStatus === "cancelled";
   const isCheckedOutRes = resStatus === "checked_out";
-  const allowLiveTaxModeSync = !isCheckedOutRes && !isNoShowOrCancelled;
-  const activeTaxes = getEmailActiveTaxes(input.hotel);
+  const taxResolution = res
+    ? resolveEffectiveReservationTaxes(res as any, input.hotel as any, entries as any)
+    : null;
+  const effectiveHotel: Record<string, any> | null | undefined =
+    taxResolution && input.hotel ? { ...input.hotel, taxes: taxResolution.taxes } : input.hotel;
+  const allowLiveTaxModeSync =
+    !isCheckedOutRes &&
+    !isNoShowOrCancelled &&
+    (!taxResolution || taxResolution.source === "legacy_unknown");
+  const activeTaxes = getEmailActiveTaxes(effectiveHotel);
 
   const stayParts =
     res && !isNoShowOrCancelled
-      ? resolveBookedStayBreakdownWithExclusiveTax(res, input.hotel, entries, input.currentTime)
+      ? resolveBookedStayBreakdownWithExclusiveTax(res, effectiveHotel, entries, input.currentTime)
       : {
           roomOnlyTotal: 0,
           bookedTotalWithExclTax: 0,
@@ -932,7 +988,7 @@ export function computeEmailFinancialBreakdown(
 
   // 1. Authoritative single-source-of-truth ledger path via computeFolioSummary
   if (entries.length > 0) {
-    const reconciledEntries = reconcileEmailMissingRoomInclusiveTaxes(entries, input.hotel, res);
+    const reconciledEntries = reconcileEmailMissingRoomInclusiveTaxes(entries, effectiveHotel, res);
     const summary = computeFolioSummary(reconciledEntries, {
       currentRoomNumber: res?.roomNumber ? String(res.roomNumber) : undefined,
       reservationStatus: resStatus || undefined,
@@ -958,7 +1014,7 @@ export function computeEmailFinancialBreakdown(
 
     // Read-only unposted booked/extension room nights (excluding transfers & overstays, never double-counting)
     let unpostedBookedRoomBase =
-      res && !isNoShowOrCancelled ? computeEmailUnpostedBookedRoomBase(res, input.hotel, reconciledEntries) : 0;
+      res && !isNoShowOrCancelled ? computeEmailUnpostedBookedRoomBase(res, effectiveHotel, reconciledEntries) : 0;
 
     if (
       unpostedBookedRoomBase <= 0.01 &&
@@ -985,12 +1041,12 @@ export function computeEmailFinancialBreakdown(
           !isRateAdjustmentEntry(e) &&
           (e.chargeType === "overstay" || String(e.description || "").toLowerCase().includes("overstay"))
       ).length;
-      const liveOverstayNights = computeEmailOverstayNights(res, input.hotel, input.currentTime);
+      const liveOverstayNights = computeEmailOverstayNights(res, effectiveHotel, input.currentTime);
       const unpostedOverstayNights = Math.max(0, liveOverstayNights - postedOverstayCount);
       if (unpostedOverstayNights > 0) {
         const overstayRate = resolveEmailOverstayNightlyRate(
           res,
-          input.hotel,
+          effectiveHotel,
           reconciledEntries,
           stayParts.fallbackNightly
         );
@@ -1000,9 +1056,9 @@ export function computeEmailFinancialBreakdown(
       }
     }
 
-    // Live tax mode sync for active stays (mirrors computeReceiptFinancialSummary 1:1)
+    // Live tax mode sync for active legacy stays (mirrors computeReceiptFinancialSummary 1:1)
     let staleExclusiveTaxDebits = 0;
-    const allHotelTaxes = Array.isArray(input.hotel?.taxes) ? input.hotel!.taxes : [];
+    const allHotelTaxes = Array.isArray(effectiveHotel?.taxes) ? effectiveHotel!.taxes : [];
     if (allowLiveTaxModeSync && allHotelTaxes.length > 0) {
       const sortedTaxes = [...allHotelTaxes].sort(
         (a: any, b: any) => String(b.name || "").length - String(a.name || "").length
@@ -1031,7 +1087,7 @@ export function computeEmailFinancialBreakdown(
       for (const e of reconciledEntries) {
         const split = resolveEmailFnbDebitTaxSplit(
           e,
-          input.hotel,
+          effectiveHotel,
           reconciledEntries,
           allowLiveTaxModeSync
         );
@@ -1130,8 +1186,9 @@ export function computeEmailFinancialBreakdown(
             : taxCat === "service"
               ? serviceOnlySubtotal
               : Math.max(0, round2(subtotalBeforeExclusiveTax - fnbPreTaxToExclude));
+      const isActiveStay = !isCheckedOutRes && !isNoShowOrCancelled;
       const reducesTaxableBase =
-        allowLiveTaxModeSync &&
+        isActiveStay &&
         discountAmount > 0.01 &&
         tax.discountReducesTaxableBase !== false;
       const nonPreTaxedDiscountRatio =
@@ -1150,7 +1207,8 @@ export function computeEmailFinancialBreakdown(
           String(e.category || "").toLowerCase() === "tax" &&
           !String(e.description || "").toLowerCase().includes("inclusive") &&
           taxNameLower.length > 0 &&
-          String(e.description || "").toLowerCase().includes(taxNameLower)
+          (String(e.description || "").toLowerCase().includes(taxNameLower) ||
+            String(e.chargeType || "").toLowerCase().includes(taxNameLower))
       );
       const matchingExclusiveTaxCredits = reconciledEntries.filter(
         (e) =>
@@ -1158,7 +1216,8 @@ export function computeEmailFinancialBreakdown(
           String(e.category || "").toLowerCase() === "tax" &&
           !String(e.description || "").toLowerCase().includes("inclusive") &&
           taxNameLower.length > 0 &&
-          String(e.description || "").toLowerCase().includes(taxNameLower)
+          (String(e.description || "").toLowerCase().includes(taxNameLower) ||
+            String(e.chargeType || "").toLowerCase().includes(taxNameLower))
       );
       const rateAdjustmentExclusiveTaxPosted = Number(
         (
@@ -1202,7 +1261,7 @@ export function computeEmailFinancialBreakdown(
           additionalExclusiveTax += nonPreTaxedTargetExcl;
         }
       } else if (
-        allowLiveTaxModeSync &&
+        isActiveStay &&
         matchingExclusiveTaxDebits.length > 0 &&
         (reducesTaxableBase || hasRateChangeInLedger || targetExcl > alreadyInGrossForTax + 0.05)
       ) {
@@ -1251,10 +1310,84 @@ export function computeEmailFinancialBreakdown(
             ? "Partially Paid"
             : "Unpaid";
 
+    const exclusiveTaxTotal = round2(
+      Math.max(
+        0,
+        summary.exclusiveTaxes + totalFnbEmbeddedExclTax + additionalExclusiveTax - staleExclusiveTaxDebits
+      )
+    );
+    let inclusiveTaxTotal = 0;
+    if (summary.inclusiveTaxes > 0.005) {
+      let unpostedRoomInclusiveTax = 0;
+      if (unpostedRoomTaxBase > 0.01) {
+        for (const tax of activeTaxes) {
+          if (!tax.isInclusive || !isEmailRoomApplicableTax(tax)) continue;
+          const pct = toFiniteNumber(tax.percentage) ?? 0;
+          if (pct > 0) {
+            unpostedRoomInclusiveTax += round2(
+              unpostedRoomTaxBase - unpostedRoomTaxBase / (1 + pct / 100)
+            );
+          }
+        }
+        unpostedRoomInclusiveTax = round2(unpostedRoomInclusiveTax);
+      }
+      inclusiveTaxTotal = round2(Math.max(0, summary.inclusiveTaxes + unpostedRoomInclusiveTax));
+    } else {
+      let computedInclusiveTax = 0;
+      for (const tax of activeTaxes) {
+        if (!tax.isInclusive) continue;
+        const pct = toFiniteNumber(tax.percentage) ?? 0;
+        if (pct <= 0) continue;
+        const taxCat = String(tax.category || "").toLowerCase().trim();
+        const rawBase =
+          taxCat === "room"
+            ? roomOnlySubtotal
+            : taxCat === "restaurant" || taxCat === "f & b" || taxCat === "f&b" || taxCat === "food"
+              ? fbSubtotal
+              : taxCat === "service"
+                ? serviceOnlySubtotal
+                : subtotalBeforeExclusiveTax;
+        const inclusiveRoomAdj = isEmailRoomApplicableTax(tax) ? summary.rateAdjustments : 0;
+        const rawInclApplicable = Math.max(0, round2(rawBase + inclusiveRoomAdj));
+        const reducesTaxableBase =
+          allowLiveTaxModeSync &&
+          discountAmount > 0.01 &&
+          tax.discountReducesTaxableBase !== false;
+        const inclDiscountRatio =
+          rawInclApplicable > 0
+            ? Math.max(0, (rawInclApplicable - discountAmount) / rawInclApplicable)
+            : 0;
+        const inclApplicable = reducesTaxableBase
+          ? taxCat === "all" || !taxCat
+            ? Math.max(0, round2(rawInclApplicable - discountAmount))
+            : Math.max(0, round2(rawInclApplicable * inclDiscountRatio))
+          : rawInclApplicable;
+        if (inclApplicable > 0.005) {
+          computedInclusiveTax += round2(inclApplicable - inclApplicable / (1 + pct / 100));
+        }
+      }
+      inclusiveTaxTotal = round2(computedInclusiveTax);
+    }
+    const taxAmount = round2(exclusiveTaxTotal + inclusiveTaxTotal);
+    const subtotalBeforeTax =
+      taxAmount > 0.005
+        ? round2(Math.max(0, subtotalBeforeExclusiveTax - inclusiveTaxTotal))
+        : undefined;
+    const taxLabel = buildEmailTaxLabelFromRules(activeTaxes, exclusiveTaxTotal, inclusiveTaxTotal);
+
     return {
       originalAmount,
       discountAmount,
       rateAdjustments,
+      ...(taxAmount > 0.005
+        ? {
+            subtotalBeforeTax,
+            taxAmount,
+            exclusiveTaxTotal,
+            inclusiveTaxTotal,
+            taxLabel,
+          }
+        : {}),
       netPayableAmount,
       amountPaid,
       remainingBalance,
@@ -1399,9 +1532,54 @@ export function computeEmailFinancialBreakdown(
           ? "Partially Paid"
           : "Unpaid";
 
+  // Compute read-only tax breakdown for reservation-only path from effective snapshot rules
+  const resRoomActiveTaxes = activeTaxes.filter((t) => isEmailRoomApplicableTax(t));
+  const exclRoomTaxes = resRoomActiveTaxes.filter((t) => !t?.isInclusive);
+  const inclRoomTaxes = resRoomActiveTaxes.filter((t) => Boolean(t?.isInclusive));
+  let resExclTaxTotal = 0;
+  let resInclTaxTotal = 0;
+  if (!isNoShowOrCancelled && originalAmount > 0.01 && resRoomActiveTaxes.length > 0) {
+    const roomBase = stayParts.roomOnlyTotal > 0 ? stayParts.roomOnlyTotal : 0;
+    if (exclRoomTaxes.length > 0) {
+      if (roomBase > 0) {
+        resExclTaxTotal = computeEmailExclusiveRoomTax(roomBase, effectiveHotel);
+      } else {
+        const exclPct = exclRoomTaxes.reduce((s, t) => s + (toFiniteNumber(t?.percentage) ?? 0), 0);
+        if (exclPct > 0) {
+          resExclTaxTotal = round2(originalAmount - originalAmount / (1 + exclPct / 100));
+        }
+      }
+    }
+    if (inclRoomTaxes.length > 0) {
+      const inclBase = roomBase > 0 ? roomBase : Math.max(0, originalAmount - resExclTaxTotal);
+      for (const t of inclRoomTaxes) {
+        const pct = toFiniteNumber(t?.percentage) ?? 0;
+        if (pct > 0) {
+          resInclTaxTotal += round2(inclBase - inclBase / (1 + pct / 100));
+        }
+      }
+      resInclTaxTotal = round2(resInclTaxTotal);
+    }
+  }
+  const resTaxAmount = round2(resExclTaxTotal + resInclTaxTotal);
+  const resSubtotalBeforeTax =
+    resTaxAmount > 0.005
+      ? round2(Math.max(0, originalAmount - resExclTaxTotal - resInclTaxTotal))
+      : undefined;
+  const resTaxLabel = buildEmailTaxLabelFromRules(resRoomActiveTaxes, resExclTaxTotal, resInclTaxTotal);
+
   return {
     originalAmount,
     discountAmount,
+    ...(resTaxAmount > 0.005
+      ? {
+          subtotalBeforeTax: resSubtotalBeforeTax,
+          taxAmount: resTaxAmount,
+          exclusiveTaxTotal: resExclTaxTotal,
+          inclusiveTaxTotal: resInclTaxTotal,
+          taxLabel: resTaxLabel,
+        }
+      : {}),
     netPayableAmount,
     amountPaid,
     remainingBalance,
@@ -1432,6 +1610,9 @@ const TRANSACTION_AMOUNT_EVENTS = new Set<string>([
 export interface NotificationEventFinancialResolution {
   financialBreakdown: EmailFinancialBreakdown;
   totalAmount?: number;
+  subtotalAmount?: number;
+  taxAmount?: number;
+  taxLabel?: string;
   chargeAmount?: number;
   originalAmount?: number;
   discountAmount?: number;
@@ -1600,9 +1781,22 @@ export function resolveNotificationEventFinancials(params: {
         : chargeAmount;
   }
 
+  const includeStayTaxBreakdown =
+    !isTransactionEvent &&
+    eventType !== "refund.processed" &&
+    eventType !== "deposit.received" &&
+    Boolean(financialBreakdown.taxAmount && financialBreakdown.taxAmount > 0.005);
+
   return {
     financialBreakdown,
     totalAmount,
+    ...(includeStayTaxBreakdown
+      ? {
+          subtotalAmount: financialBreakdown.subtotalBeforeTax,
+          taxAmount: financialBreakdown.taxAmount,
+          taxLabel: financialBreakdown.taxLabel,
+        }
+      : {}),
     chargeAmount,
     originalAmount,
     discountAmount,

@@ -251,8 +251,8 @@ export function ReceiptGenerator({ hotel, reservation: initialReservation, accou
     ? filteredEntries
     : reconcileMissingRoomInclusiveTaxes(filteredEntries, hotelWithCatalog, reservation, activeCorpReservations);
 
-  // Merge hidden taxes into their parent entries based on active settings
-  const processedEntries = processLedgerTaxes(reconciledEntries, hotel.taxes || [], 'showOnReceipt');
+  // Merge hidden taxes into their parent entries based on reservation snapshot / active settings
+  const processedEntries = processLedgerTaxes(reconciledEntries, hotel.taxes || [], 'showOnReceipt', reservation);
 
   const receiptSummary = computeReceiptFinancialSummary({
     hotel: hotelWithCatalog,

@@ -616,6 +616,25 @@ export interface GracePeriodRequest {
   reviewedAt?: string;
 }
 
+export interface TaxSnapshotRule {
+  id: string;
+  name: string;
+  percentage: number;
+  isInclusive: boolean;
+  category: Tax['category'];
+  taxType?: Tax['taxType'];
+  showOnReceipt?: boolean;
+  showOnFolio?: boolean;
+  discountReducesTaxableBase?: boolean;
+  status: 'active' | 'inactive';
+}
+
+export interface ReservationTaxSnapshot {
+  capturedAt: string;
+  source: 'hotel_config' | 'legacy_inferred' | 'legacy_unknown';
+  taxes: TaxSnapshotRule[];
+}
+
 export interface Reservation {
   id: string;
   hotelId?: string;
@@ -649,7 +668,8 @@ export interface Reservation {
   rateSnapshot?: ReservationRateSnapshot; // Per-night & extension rate snapshot history
   totalDiscount?: number; // Added to track total discounts separately from payments
   taxAmount?: number;
-  taxDetails?: { name: string; percentage: number; amount: number; isInclusive: boolean }[];
+  taxDetails?: { id?: string; name: string; percentage: number; amount: number; isInclusive: boolean; category?: Tax['category'] }[];
+  taxSnapshot?: ReservationTaxSnapshot; // Immutable tax configuration in force when reservation was created
   ledgerBalance?: number; // Added to track current balance on the reservation level
   overstayNights?: number; // Stored overstay nights
   charges?: any[]; // Stored charges / incidentals

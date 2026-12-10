@@ -2089,6 +2089,12 @@ export function buildTemplateVariablesMap(
       : ctx.totalAmount;
   const chargeAmount = fmtMoney(ctx.chargeAmount);
   const totalAmount = fmtMoney(ctx.totalAmount);
+  const subtotalAmount = fmtMoney(ctx.subtotalAmount);
+  const taxAmount = fmtMoney(ctx.taxAmount);
+  const taxLabel =
+    Number(ctx.taxAmount || 0) > 0.005
+      ? String(ctx.taxLabel || "").trim() || (language === "de" ? "Steuern / MwSt." : "Taxes & VAT")
+      : String(ctx.taxLabel || "").trim();
   const originalAmount = fmtMoney(originalAmountVal);
   const discountAmount = fmtMoney(ctx.discountAmount);
   const amountPaidVal =
@@ -2159,6 +2165,9 @@ export function buildTemplateVariablesMap(
     rate_adjustment: String(ctx.rateAdjustment || "").trim(),
     transfer_target: String(ctx.transferTarget || "").trim(),
     total_amount: totalAmount,
+    subtotal_amount: subtotalAmount,
+    tax_amount: taxAmount,
+    tax_label: taxLabel,
     original_amount: originalAmount,
     discount_amount: discountAmount,
     amount_paid: amountPaid,

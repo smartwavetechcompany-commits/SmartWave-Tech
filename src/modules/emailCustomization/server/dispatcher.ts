@@ -156,6 +156,14 @@ function buildRenderContextFromRecords(params: {
     paymentAmount,
   });
   const totalAmount = financial.hasFinancialData ? financial.netPayableAmount : undefined;
+  const subtotalAmount =
+    financial.taxAmount && financial.taxAmount > 0.005
+      ? financial.subtotalBeforeTax
+      : undefined;
+  const taxAmount =
+    financial.taxAmount && financial.taxAmount > 0.005 ? financial.taxAmount : undefined;
+  const taxLabel =
+    financial.taxAmount && financial.taxAmount > 0.005 ? financial.taxLabel : undefined;
   const originalAmount = financial.hasFinancialData ? financial.originalAmount : undefined;
   const discountAmount = financial.discountAmount > 0 ? financial.discountAmount : undefined;
   const amountPaid = financial.hasFinancialData ? financial.amountPaid : undefined;
@@ -242,6 +250,9 @@ function buildRenderContextFromRecords(params: {
     bookingReference,
     chargeAmount,
     totalAmount,
+    subtotalAmount,
+    taxAmount,
+    taxLabel,
     originalAmount,
     discountAmount,
     amountPaid,
@@ -597,12 +608,34 @@ export async function sendHotelEmail(
     if (legacyEventType) {
       const legacyPref = isHotelEmailEventEnabled(hotelDoc, legacyEventType, audience);
       if (!legacyPref.enabled) {
+        const skipReason = legacyPref.reason || "event_disabled_in_hotel_preferences";
+        try {
+          const skipLogId = `em_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+          const nowIso = new Date().toISOString();
+          recordEmailDeliveryLog({
+            logId: skipLogId,
+            hotelId,
+            eventType: legacyEventType || normalizedEvent,
+            audience,
+            recipients: [],
+            subject: `[Skipped] ${eventMeta.name}`,
+            reservationId,
+            guestId: typeof reservationDoc.guestId === "string" ? reservationDoc.guestId : undefined,
+            provider: "resend",
+            status: "skipped",
+            error: skipReason,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        } catch {
+          // Non-blocking audit log
+        }
         return {
           ok: true,
           sent: false,
           skipped: true,
           eventType: normalizedEvent,
-          reason: legacyPref.reason || "event_disabled_in_hotel_preferences",
+          reason: skipReason,
         };
       }
     }
@@ -623,12 +656,34 @@ export async function sendHotelEmail(
     }
 
     if (recipients.length === 0) {
+      const skipReason = audience === "guest" ? "no_guest_email" : "no_staff_recipient";
+      try {
+        const skipLogId = `em_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+        const nowIso = new Date().toISOString();
+        recordEmailDeliveryLog({
+          logId: skipLogId,
+          hotelId,
+          eventType: legacyEventType || normalizedEvent,
+          audience,
+          recipients: [],
+          subject: `[Skipped] ${eventMeta.name}`,
+          reservationId,
+          guestId: typeof reservationDoc.guestId === "string" ? reservationDoc.guestId : undefined,
+          provider: "resend",
+          status: "skipped",
+          error: skipReason,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      } catch {
+        // Non-blocking audit log
+      }
       return {
         ok: true,
         sent: false,
         skipped: true,
         eventType: normalizedEvent,
-        reason: audience === "guest" ? "no_guest_email" : "no_staff_recipient",
+        reason: skipReason,
       };
     }
 
@@ -655,6 +710,27 @@ export async function sendHotelEmail(
     }
 
     if (!resolved.enabled) {
+      try {
+        const skipLogId = `em_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+        const nowIso = new Date().toISOString();
+        recordEmailDeliveryLog({
+          logId: skipLogId,
+          hotelId,
+          eventType: legacyEventType || normalizedEvent,
+          audience,
+          recipients,
+          subject: `[Skipped] ${eventMeta.name}`,
+          reservationId,
+          guestId: typeof reservationDoc.guestId === "string" ? reservationDoc.guestId : undefined,
+          provider: "resend",
+          status: "skipped",
+          error: "event_disabled",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      } catch {
+        // Non-blocking audit log
+      }
       return {
         ok: true,
         sent: false,
@@ -893,7 +969,7 @@ export async function runScheduledHotelEmails(options: {
       const checkInYmd = String(resDoc.checkIn || "").slice(0, 10);
       const checkOutYmd = String(resDoc.checkOut || "").slice(0, 10);
 
-      if (status === "confirmed" && checkInYmd === targetCheckInYmd) {
+      if ((status === "confirmed" || status === "pending") && checkInYmd === targetCheckInYmd) {
         if (options.dryRun) {
           preArrivalSent += 1;
         } else {

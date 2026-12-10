@@ -61,6 +61,37 @@ function normalizeReservationEvent(eventType: ReservationEmailEventType): Reserv
   return eventType;
 }
 
+const RETRYABLE_EMAIL_HTTP_STATUS = new Set([404, 409, 429, 500, 502, 503, 504]);
+
+async function postJsonWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  maxRetries = 2
+): Promise<Response> {
+  let lastError: any = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers,
+        body,
+      });
+      if (resp.ok || !RETRYABLE_EMAIL_HTTP_STATUS.has(resp.status) || attempt === maxRetries) {
+        return resp;
+      }
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxRetries) {
+        throw err;
+      }
+    }
+    const delayMs = 450 * Math.pow(2, attempt);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  throw lastError || new Error('Email request failed after retries');
+}
+
 /**
  * Triggers the dedicated server-side reservation notification endpoint
  * (`POST /api/reservations/:id/notify`) using ONLY the reservation ID, hotelId,
@@ -83,19 +114,19 @@ export async function notifyReservationEmailEvent(
 
     const normalizedEvent = normalizeReservationEvent(eventType);
 
-    const resp = await fetch(`/api/reservations/${encodeURIComponent(reservationId)}/notify`, {
-      method: 'POST',
-      headers: {
+    const resp = await postJsonWithRetry(
+      `/api/reservations/${encodeURIComponent(reservationId)}/notify`,
+      {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
       },
-      body: JSON.stringify({
+      JSON.stringify({
         hotelId,
         event: normalizedEvent,
         ...(options?.idempotencySuffix ? { idempotencySuffix: options.idempotencySuffix } : {}),
         ...(typeof options?.paymentAmount === 'number' ? { paymentAmount: options.paymentAmount } : {}),
-      }),
-    });
+      })
+    );
 
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
@@ -111,7 +142,7 @@ export async function notifyReservationEmailEvent(
     }
   } catch (err: any) {
     console.warn(
-      `[TransactionalEmail] reservation.${eventType} dispatch skipped:`,
+      `[TransactionalEmail] reservation.${eventType} dispatch failed after retries:`,
       err?.message || 'Network error'
     );
   }
@@ -144,13 +175,13 @@ export async function notifyPlatformEvent(params: NotifyPlatformEventParams): Pr
     const idToken = await currentUser.getIdToken();
     if (!idToken) return;
 
-    const resp = await fetch('/api/notifications/events', {
-      method: 'POST',
-      headers: {
+    const resp = await postJsonWithRetry(
+      '/api/notifications/events',
+      {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
       },
-      body: JSON.stringify({
+      JSON.stringify({
         hotelId: params.hotelId,
         eventType: params.eventType,
         entityId: params.entityId,
@@ -160,8 +191,8 @@ export async function notifyPlatformEvent(params: NotifyPlatformEventParams): Pr
         staffUid: params.staffUid,
         idempotencyKey: params.idempotencyKey,
         metadata: params.metadata,
-      }),
-    });
+      })
+    );
 
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
@@ -175,7 +206,7 @@ export async function notifyPlatformEvent(params: NotifyPlatformEventParams): Pr
     }
   } catch (err: any) {
     console.warn(
-      `[TransactionalEmail] ${params.eventType} dispatch skipped:`,
+      `[TransactionalEmail] ${params.eventType} dispatch failed after retries:`,
       err?.message || 'Network error'
     );
   }
@@ -190,13 +221,13 @@ export async function notifyTrackingCodeRequestAlert(requestId: string): Promise
   if (!requestId) return;
 
   try {
-    const resp = await fetch('/api/emails/tracking-code-request-alert', {
-      method: 'POST',
-      headers: {
+    const resp = await postJsonWithRetry(
+      '/api/emails/tracking-code-request-alert',
+      {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ requestId }),
-    });
+      JSON.stringify({ requestId })
+    );
 
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
@@ -210,7 +241,7 @@ export async function notifyTrackingCodeRequestAlert(requestId: string): Promise
     }
   } catch (err: any) {
     console.warn(
-      '[TransactionalEmail] Tracking code alert skipped:',
+      '[TransactionalEmail] Tracking code alert failed after retries:',
       err?.message || 'Network error'
     );
   }

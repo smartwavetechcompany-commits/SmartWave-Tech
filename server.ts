@@ -25,6 +25,7 @@ import {
   callerHasAnyPermission,
 } from "./src/utils/serverSecurity.ts";
 import { formatPMSCurrency } from "./src/modules/shared/folioSummary.ts";
+import { resolveEffectiveReservationTaxes } from "./src/utils/taxSnapshot.ts";
 import {
   sendEmailWithResend,
   isResendConfigured,
@@ -650,10 +651,14 @@ async function startServer() {
           category !== 'transfer' &&
           category !== 'city_ledger'
         ) {
-          const activeTaxes = (hotelData.taxes || []).filter((t: any) => {
+          const entryCat = (category || '').toLowerCase().trim();
+          const isFnbEntry = entryCat === 'restaurant' || entryCat === 'f & b' || entryCat === 'food' || entryCat === 'bar' || entryCat === 'room_service';
+          const taxRulesForEntry = !isFnbEntry && resData
+            ? resolveEffectiveReservationTaxes(resData as any, hotelData as any).taxes
+            : (hotelData.taxes || []);
+          const activeTaxes = (taxRulesForEntry || []).filter((t: any) => {
             const status = (t.status || '').toLowerCase().trim();
             const taxCat = (t.category || '').toLowerCase().trim();
-            const entryCat = (category || '').toLowerCase().trim();
             
             if (status !== 'active') return false;
             if (taxCat === 'all' || taxCat === entryCat) return true;
@@ -5269,6 +5274,22 @@ async function startServer() {
             { label: "Guest", value: resolvedGuestName },
             ...(safeResId ? [{ label: "Booking Reference", value: safeResId.slice(0, 8).toUpperCase() }] : []),
             ...(roomStr ? [{ label: "Room", value: roomStr }] : []),
+            ...(!isRefund && resolvedFin.taxAmount && resolvedFin.taxAmount > 0.005
+              ? [
+                  ...(resolvedFin.subtotalAmount !== undefined
+                    ? [
+                        {
+                          label: "Subtotal",
+                          value: formatMoneyForEmail(resolvedFin.subtotalAmount, hotelBrand.currency),
+                        },
+                      ]
+                    : []),
+                  {
+                    label: resolvedFin.taxLabel || "Taxes & VAT",
+                    value: formatMoneyForEmail(resolvedFin.taxAmount, hotelBrand.currency),
+                  },
+                ]
+              : []),
             ...(!isRefund && financialBreakdown.originalAmount > 0
               ? [
                   {
@@ -6301,6 +6322,9 @@ async function startServer() {
               originalAmount: resolvedFin.originalAmount,
               discountAmount: resolvedFin.discountAmount,
               totalAmount: resolvedFin.totalAmount,
+              subtotalAmount: resolvedFin.subtotalAmount,
+              taxAmount: resolvedFin.taxAmount,
+              taxLabel: resolvedFin.taxLabel,
               amountPaid: resolvedFin.amountPaid,
               balanceDue: resolvedFin.balanceDue,
               creditBalance: resolvedFin.creditBalance,

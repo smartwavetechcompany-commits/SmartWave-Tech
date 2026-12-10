@@ -261,6 +261,10 @@ export function Settings() {
 
   const handleSaveTaxes = async () => {
     if (!hotel?.id) return;
+    if (profile?.role !== 'hotelAdmin' && profile?.role !== 'superAdmin') {
+      toast.error('Access denied: Only Hotel Administrators can modify tax settings.');
+      return;
+    }
     setIsSaving(true);
     try {
       const oldTaxes = hotel.taxes || [];
@@ -274,85 +278,34 @@ export function Settings() {
         hotelId: hotel.id,
         module: 'Settings',
         action: 'UPDATE_TAX_SETTINGS',
-        details: 'Updated global tax, service charge, and outlet configurations',
+        details: 'Updated global tax, service charge, and outlet configurations (go-forward only)',
         metadata: {
           changes: {
             taxes: {
-              from: oldTaxes.map(t => ({ name: t.name, percentage: t.percentage })),
-              to: newTaxes.map(t => ({ name: t.name, percentage: t.percentage }))
+              from: oldTaxes.map(t => ({
+                id: t.id,
+                name: t.name,
+                percentage: t.percentage,
+                isInclusive: Boolean(t.isInclusive),
+                status: t.status,
+                category: t.category
+              })),
+              to: newTaxes.map(t => ({
+                id: t.id,
+                name: t.name,
+                percentage: t.percentage,
+                isInclusive: Boolean(t.isInclusive),
+                status: t.status,
+                category: t.category
+              }))
             }
           }
         }
       });
 
-      // After saving taxes, update existing active reservations to reflect new tax policy
-      const activeTaxes = localTaxes.filter(t => t.status === 'active' && t.category !== 'restaurant');
-      const q = query(
-        collection(db, 'hotels', hotel.id, 'reservations'),
-        where('status', 'in', ['pending', 'confirmed', 'checked_in'])
-      );
-      
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        const batch = writeBatch(db);
-        let updateCount = 0;
-
-        for (const resDoc of snap.docs) {
-          const res = { id: resDoc.id, ...resDoc.data() } as Reservation;
-          // Calculate the existing base amount by removing any exclusive taxes already in totalAmount
-          const existingExclusiveTax = (res.taxDetails || [])
-            .filter(t => !t.isInclusive)
-            .reduce((acc, t) => acc + t.amount, 0);
-          
-          const nights = res.nights || 1;
-          // The true base amount for the stay (excl taxes)
-          const stayBaseAmount = res.nightlyRate 
-            ? res.nightlyRate * nights 
-            : (res.totalAmount - existingExclusiveTax);
-
-          let stayTaxTotal = 0;
-          let stayExclusiveTaxTotal = 0;
-          const stayTaxDetails = activeTaxes.map(tax => {
-            const amount = tax.isInclusive 
-              ? stayBaseAmount - (stayBaseAmount / (1 + (tax.percentage / 100)))
-              : stayBaseAmount * (tax.percentage / 100);
-            
-            stayTaxTotal += amount;
-            if (!tax.isInclusive) {
-              stayExclusiveTaxTotal += amount;
-            }
-            return { name: tax.name, percentage: tax.percentage, amount, isInclusive: tax.isInclusive };
-          });
-
-          const newTotalAmount = stayBaseAmount + stayExclusiveTaxTotal;
-          
-          // Avoid JSON.stringify for comparison
-          const taxDetailsMatch = res.taxDetails && stayTaxDetails.length === res.taxDetails.length && 
-            stayTaxDetails.every((t, i) => t.amount === res.taxDetails[i].amount);
-          
-          if (newTotalAmount !== res.totalAmount || !taxDetailsMatch) {
-            batch.update(doc(db, 'hotels', hotel.id, 'reservations', res.id), {
-              totalAmount: newTotalAmount,
-              taxAmount: stayTaxTotal,
-              taxDetails: stayTaxDetails
-            });
-            updateCount++;
-          }
-        }
-
-        if (updateCount > 0) {
-          await database.commitBatch(hotel.id, batch, {
-            module: 'Settings',
-            action: 'RECALCULATE_RESERVATION_TAXES',
-            details: `Recalculated taxes for ${updateCount} active reservations`
-          });
-          toast.success(`Taxes updated and ${updateCount} active reservations recalculated.`);
-        } else {
-          toast.success('Taxes updated successfully');
-        }
-      } else {
-        toast.success('Taxes updated successfully');
-      }
+      // Go-forward policy: Tax Management changes apply ONLY to future reservations and new F&B charges.
+      // Existing reservations preserve the tax configuration that was in force when they were created.
+      toast.success('Taxes updated successfully (applies to new bookings going forward)');
     } catch (err: any) {
       console.error("Save taxes error:", err.message || safeStringify(err));
       toast.error('Failed to update taxes');
@@ -2620,7 +2573,7 @@ export function Settings() {
               </div>
             </div>
           )}
-          {activeTab === 'taxes' && (
+          {activeTab === 'taxes' && (profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
             <div className="space-y-8">
               <div className="flex items-center justify-between mb-8">
                 <div>

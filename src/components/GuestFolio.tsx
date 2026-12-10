@@ -30,6 +30,7 @@ import {
   getUnpostedDueStayCharges,
   resolveFnbDebitTaxSplit,
 } from '../utils/receiptStayReconciliation';
+import { resolveEffectiveReservationTaxes } from '../utils/taxSnapshot';
 import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 import { DiscountApplication } from './DiscountApplication';
 import { ConfirmModal } from './ConfirmModal';
@@ -1321,7 +1322,8 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
     }
   }
 
-  const processedDisplayedEntries = processLedgerTaxes(displayedEntries, hotel?.taxes || [], 'showOnFolio');
+  const resTaxResolution = resolveEffectiveReservationTaxes(currentReservation, hotelWithCatalog, displayedEntries);
+  const processedDisplayedEntries = processLedgerTaxes(displayedEntries, resTaxResolution.taxes, 'showOnFolio', currentReservation);
 
   const folioBreakdown = BillingEngine.calculateFolioBreakdown(currentReservation, hotelWithCatalog, processedDisplayedEntries);
   const resAccount = calculateReservationAccount(currentReservation, hotelWithCatalog, processedDisplayedEntries);
@@ -1356,11 +1358,12 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
         )
       : 0;
   const ancillaryItemsWithDisplayAmount = folioBreakdown.tier1.ancillaryCharges.map((e) => {
-    const split = resolveFnbDebitTaxSplit(e, hotelWithCatalog, displayedEntries, {
+    const split = resolveFnbDebitTaxSplit(e, { ...hotelWithCatalog, taxes: resTaxResolution.taxes } as any, displayedEntries, {
       allowLiveTaxModeSync:
         currentReservation.status !== 'checked_out' &&
         currentReservation.status !== 'no_show' &&
-        currentReservation.status !== 'cancelled',
+        currentReservation.status !== 'cancelled' &&
+        resTaxResolution.source === 'legacy_unknown',
     });
     const displayAmount = split.carriesOwnExclusiveTax
       ? split.preTaxAmount

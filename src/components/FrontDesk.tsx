@@ -23,6 +23,7 @@ import { printDocument } from '../utils/printUtils';
 import { notifyReservationEmailEvent, notifyPlatformEvent } from '../services/transactionalEmailClient';
 import { tryAutoAwardLoyaltyOnStayCompletion } from '../services/loyaltyService';
 import { findReturningGuestMatch, buildMissingGuestFieldUpdates } from '../utils/guestMatchingUtils';
+import { buildReservationTaxSnapshot, calculateStayTaxesFromRules, resolveEffectiveReservationTaxes } from '../utils/taxSnapshot';
 import { QrCode, Key as SmartKeyIcon } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
@@ -1412,28 +1413,12 @@ export function FrontDesk() {
         const nights = Math.max(1, Math.ceil(hours / 24));
         const baseAmount = pricePerNight * nights;
 
-        // Calculate taxes for this specific stay
-        const activeTaxes = (hotel?.taxes || []).filter(t => {
-          const status = (t.status || '').toLowerCase().trim();
-          const category = (t.category || '').toLowerCase().trim();
-          return status === 'active' && category !== 'restaurant';
-        });
-
-        let stayTaxTotal = 0;
-        let stayExclusiveTaxTotal = 0;
-        const stayTaxDetails = activeTaxes.map(tax => {
-          const amount = tax.isInclusive 
-            ? baseAmount - (baseAmount / (1 + (tax.percentage / 100)))
-            : baseAmount * (tax.percentage / 100);
-          
-          stayTaxTotal += amount;
-          if (!tax.isInclusive) {
-            stayExclusiveTaxTotal += amount;
-          }
-          return { name: tax.name, percentage: tax.percentage, amount, isInclusive: tax.isInclusive };
-        });
-
-        const totalAmount = baseAmount + stayExclusiveTaxTotal;
+        // Calculate taxes for this specific stay using shared snapshot-aware formula
+        const stayTaxSnapshot = buildReservationTaxSnapshot(hotel?.taxes || []);
+        const stayTaxCalc = calculateStayTaxesFromRules(baseAmount, hotel?.taxes || []);
+        const stayTaxTotal = stayTaxCalc.taxTotal;
+        const stayTaxDetails = stayTaxCalc.taxDetails;
+        const totalAmount = stayTaxCalc.totalAmount;
 
         let guestId = stay.guestId;
         if (!guestId) {
@@ -1529,6 +1514,7 @@ export function FrontDesk() {
           totalAmount,
           taxAmount: stayTaxTotal,
           taxDetails: stayTaxDetails,
+          taxSnapshot: stayTaxSnapshot,
           paidAmount: 0, // Initialize to 0, settleLedger will update this
           totalDiscount: 0,
           paymentStatus: 'unpaid',
@@ -2279,8 +2265,9 @@ export function FrontDesk() {
       const newBookedNights = prevNightsCount + extraNights;
       const preservedOriginalRate = res.originalNightlyRate ?? res.nightlyRate ?? updatedRateSnapshot.originalNightlyRate;
 
-      // Calculate exclusive taxes for the extension to update totalAmount correctly
-      const activeTaxes = (hotel?.taxes || []).filter(t => {
+      // Calculate exclusive taxes for the extension using the reservation's snapshotted tax rules
+      const effectiveResTaxes = resolveEffectiveReservationTaxes(res, hotel, resLedger).taxes;
+      const activeTaxes = effectiveResTaxes.filter(t => {
         const status = (t.status || '').toLowerCase().trim();
         const category = (t.category || '').toLowerCase().trim();
         return status === 'active' && category !== 'restaurant';
@@ -3653,7 +3640,8 @@ export function FrontDesk() {
         priceDifference = Math.round((newPrice - oldPrice) * remainingNights * 100) / 100;
       }
 
-      const activeRoomTaxes = (hotel.taxes || []).filter(t => {
+      const effectiveTransferTaxes = resolveEffectiveReservationTaxes(res, hotel, resLedger).taxes;
+      const activeRoomTaxes = effectiveTransferTaxes.filter(t => {
         const status = (t.status || '').toLowerCase().trim();
         const category = (t.category || '').toLowerCase().trim();
         return (

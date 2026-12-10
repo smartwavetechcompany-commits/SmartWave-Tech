@@ -46,7 +46,8 @@ import {
 import { cn, formatCurrency, exportToCSV } from '../utils';
 import { canBlockRoom, canUnblockRoom, canCheckout, isCheckoutBlockedOnlyByPendingReconciliation } from '../utils/policyUtils';
 import { showPolicyBlockedToast } from '../utils/policyToast';
-import { ensureBaseRateSnapshot } from '../utils/rateSnapshot';
+import { ensureBaseRateSnapshot, getNightlyRateForStayIndex } from '../utils/rateSnapshot';
+import { resolveEffectiveReservationTaxes } from '../utils/taxSnapshot';
 import { calculateBilling, parseLocalDateTime, getReservationLiveBalance, BillingService } from '../utils/billingEngine';
 import { computeReservationTaxAwareDisplay, getUnpostedDueStayCharges } from '../utils/receiptStayReconciliation';
 import { calculateStayDuration, safeFormatDate, parseTimestampToDate } from '../utils/dateUtils';
@@ -1111,11 +1112,15 @@ export function Rooms() {
       const resRef = doc(db, 'hotels', hotel.id, 'reservations', res.id);
       
       const resUpdatePayload: any = { status };
+      let frozenSnapshot: any = res.rateSnapshot || null;
       if (status === 'checked_in' && !res.rateSnapshot) {
-        const frozenSnapshot = ensureBaseRateSnapshot(res, hotel);
+        frozenSnapshot = ensureBaseRateSnapshot(res, hotel);
         resUpdatePayload.rateSnapshot = frozenSnapshot;
         resUpdatePayload.originalNightlyRate = res.originalNightlyRate ?? frozenSnapshot.originalNightlyRate;
         resUpdatePayload.nightlyRate = res.nightlyRate ?? frozenSnapshot.originalNightlyRate;
+      }
+      if (status === 'checked_in' && !res.taxSnapshot && Array.isArray(res.taxDetails) && res.taxDetails.length > 0) {
+        resUpdatePayload.taxSnapshot = resolveEffectiveReservationTaxes(res, hotel).snapshot;
       }
 
       batch.update(resRef, resUpdatePayload);
@@ -1130,8 +1135,66 @@ export function Rooms() {
         details: `Updated reservation for ${res.guestName} to ${status}`
       });
 
-      if (status === 'checked_in' && res.corporateId) {
-        reconcileCorporateAccountBalance(hotel.id, res.corporateId).catch(() => {});
+      if (status === 'checked_in') {
+        try {
+          const staffName = profile.displayName || (profile as any).name || profile.email || 'Front Desk Staff';
+          const effectiveRes: Reservation = {
+            ...res,
+            ...(frozenSnapshot ? { rateSnapshot: frozenSnapshot } : {}),
+            ...(resUpdatePayload.taxSnapshot ? { taxSnapshot: resUpdatePayload.taxSnapshot } : {}),
+          };
+          const night1Info = getNightlyRateForStayIndex(effectiveRes, 1, hotel);
+          const { checkInDateTime } = BillingService.calculateStayWindow(effectiveRes, hotel);
+          const checkOutTime = effectiveRes.checkOutTime || hotel?.defaultCheckOutTime || '12:00';
+          const nightStart = checkInDateTime;
+          const nightEnd = parseLocalDateTime(format(addDays(checkInDateTime, 1), 'yyyy-MM-dd'), checkOutTime);
+          const existingRoomSnap = await getDocs(
+            query(
+              collection(db, 'hotels', hotel.id, 'ledger'),
+              where('reservationId', '==', res.id),
+              where('category', '==', 'room'),
+              where('type', '==', 'debit')
+            )
+          );
+          if (existingRoomSnap.empty && res.guestId) {
+            await postToLedger(hotel.id, res.guestId, res.id, {
+              amount: night1Info.rate,
+              type: 'debit',
+              category: 'room',
+              description: `Room Charge: Room ${res.roomNumber} (Night of ${format(nightStart, 'MMM dd, yyyy')})`,
+              referenceId: `${res.id}_NIGHT_1`,
+              idempotencyKey: `${res.id}_NIGHT_1`,
+              postedBy: profile.uid,
+              postedByName: staffName,
+              chargePeriodStart: nightStart.toISOString(),
+              chargePeriodEnd: nightEnd.toISOString(),
+              chargeType: 'room_rate',
+              rateSegment: night1Info.segment,
+              rateSource: night1Info.rateSource,
+              appliedNightlyRate: night1Info.rate,
+              effectiveDate: night1Info.effectiveDate,
+            } as any, profile.uid, res.corporateId, 'cash', {
+              uid: profile.uid,
+              email: profile.email,
+              role: profile.role || 'staff',
+              displayName: staffName,
+            });
+          }
+        } catch (nightErr) {
+          console.warn('[Rooms] Night 1 ledger posting warning:', nightErr);
+        }
+
+        if (res.corporateId) {
+          reconcileCorporateAccountBalance(hotel.id, res.corporateId).catch(() => {});
+        }
+
+        if (res.status !== 'checked_in') {
+          try {
+            void notifyReservationEmailEvent(hotel.id, res.id, 'checked_in');
+          } catch {
+            // Non-blocking
+          }
+        }
       }
 
       // Log action for UI

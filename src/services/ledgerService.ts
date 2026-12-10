@@ -8,6 +8,7 @@ import { calculateStayDuration, getGracePeriodInfo } from '../utils/dateUtils';
 import { getNightlyRateForStayIndex, computeOverstayNightAmount, hasReservationRoomTransfer } from '../utils/rateSnapshot';
 import { calculateCorporateUnpostedStayCharge } from '../utils/financialUtils';
 import { isRateAdjustmentEntry, computeReconciledLedgerTotals } from '../modules/shared/folioSummary';
+import { resolveEffectiveReservationTaxes } from '../utils/taxSnapshot';
 
 import { validateLedgerTransaction, calculateGuestFinancialPosition } from './financialService';
 import {
@@ -290,7 +291,12 @@ export const postToLedger = async (
   // 2. Automatically post taxes if it's a debit charge (Room, Restaurant, etc.)
   if (shouldFetchHotel && hotelSnap && hotelSnap.exists()) {
     const hotelData = hotelSnap.data();
-    const activeTaxes = (hotelData.taxes || []).filter((t: any) => {
+    const resDataForTax = resSnap && resSnap.exists() ? (resSnap.data() as Reservation) : null;
+    const isFnbCharge = isRestaurantCategory(entry.category);
+    const baseTaxRules = !isFnbCharge && resDataForTax
+      ? resolveEffectiveReservationTaxes(resDataForTax, hotelData as Hotel).taxes
+      : (hotelData.taxes || []);
+    const activeTaxes = (baseTaxRules || []).filter((t: any) => {
       const status = (t.status || '').toLowerCase().trim();
       const category = (t.category || '').toLowerCase().trim();
       const entryCategory = (entry.category || '').toLowerCase().trim();
@@ -2886,7 +2892,8 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
         return cat === 'room' || ct === 'room_rate' || ct === 'stay_extension' || ct === 'extension';
       });
 
-      const activeRoomExclTaxes = (liveHotelData.taxes || []).filter((t) => {
+      const effectiveResTaxes = resolveEffectiveReservationTaxes(res, liveHotelData, postStep1Entries).taxes;
+      const activeRoomExclTaxes = effectiveResTaxes.filter((t) => {
         const st = String(t.status || '').toLowerCase().trim();
         const cat = String(t.category || '').toLowerCase().trim();
         return (

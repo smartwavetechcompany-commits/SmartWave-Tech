@@ -8,6 +8,7 @@ import {
   isRateAdjustmentEntry,
   isValidPostedLedgerEntry,
 } from '../modules/shared/folioSummary';
+import { withEffectiveReservationTaxes } from './taxSnapshot';
 
 export interface GuestAccountSummary {
   totalCharges: number;
@@ -152,7 +153,8 @@ export function calculateReservationAccount(
     };
   }
 
-  const duration = calculateStayDuration(res.checkIn, res.checkOut, res.overstayNights, res.status, { hotel, res, currentTime });
+  const effectiveHotel = withEffectiveReservationTaxes(hotel, res, resLedger) || hotel;
+  const duration = calculateStayDuration(res.checkIn, res.checkOut, res.overstayNights, res.status, { hotel: effectiveHotel, res, currentTime });
   const totalNights = duration.totalNights;
   const totalDays = duration.totalDays;
 
@@ -181,11 +183,11 @@ export function calculateReservationAccount(
       0,
       Number((ledgerSummary.rateAdjustmentReductions - reversedTransferUpgrade).toFixed(2))
     );
-    const overstayNightly = BillingEngine.getOverstayNightlyRate(res, hotel, ledgerEntries);
+    const overstayNightly = BillingEngine.getOverstayNightlyRate(res, effectiveHotel, ledgerEntries);
     const maxLegitimateGrossRoom = calculateBookedRoomTotal(
       res,
       Math.max(1, duration.bookedNights || res.nights || 1),
-      hotel,
+      effectiveHotel,
       ledgerEntries
     ) + (Math.max(0, duration.overstayNights || 0) * overstayNightly);
 
@@ -269,8 +271,8 @@ export function calculateReservationAccount(
     totalRefunds = refundDebits.reduce((sum, e) => sum + e.amount, 0);
     const postedRoomSum = roomDebits.reduce((sum, e) => sum + e.amount, 0);
 
-    // Identify active inclusive and exclusive taxes from hotel settings
-    const activeTaxes = (hotel?.taxes || []).filter(t => (t.status || '').toLowerCase() === 'active');
+    // Identify active inclusive and exclusive taxes from reservation snapshot / effective hotel settings
+    const activeTaxes = (effectiveHotel?.taxes || []).filter(t => (t.status || '').toLowerCase() === 'active');
     const activeInclusiveTaxes = activeTaxes.filter(t => t.isInclusive);
     const hasActiveExclusiveTaxes = activeTaxes.some(t => !t.isInclusive);
 
@@ -324,20 +326,37 @@ export function calculateReservationAccount(
     }
 
     // Authoritative calculation of room revenue and overstay:
-    // Rate: nightly (₦180,000 / night)
-    // Booked stay: bookedNights * nightly (1 * ₦180,000 = ₦180,000)
-    // Overstay: overstayNights * nightly (2 * ₦180,000 = ₦360,000 once 2nd grace period expires)
-    // Total Room: (bookedNights + overstayNights) * nightly (3 * ₦180,000 = ₦540,000)
     const bookedNights = Math.max(1, duration.bookedNights || res.nights || 1);
     const overstayNights = Math.max(0, duration.overstayNights || 0);
-    const baseRoom = calculateBookedRoomTotal(res, bookedNights, hotel, ledgerEntries);
+    const baseRoom = calculateBookedRoomTotal(res, bookedNights, effectiveHotel, ledgerEntries);
     const overstayAmount = (res.status === 'checked_in' && res.autoNightDeduction !== false && overstayNights > 0)
       ? overstayNights * overstayNightly
       : (overstayNights > 0 ? overstayNights * overstayNightly : 0);
 
+    let unpostedStayCharges = 0;
+    if (res.status === 'checked_in' && res.autoNightDeduction !== false) {
+      const totalRoomStayRequired = baseRoom + overstayAmount;
+      if (totalRoomStayRequired > postedRoomSum) {
+        unpostedStayCharges = Number((totalRoomStayRequired - postedRoomSum).toFixed(2));
+      }
+    }
+
+    let unpostedExclusiveTax = 0;
+    if (unpostedStayCharges > 0 && hasActiveExclusiveTaxes) {
+      const activeExclusiveRoomTaxes = activeTaxes.filter(t => {
+        if (t.isInclusive) return false;
+        const cat = (t.category || '').toLowerCase().trim();
+        return cat !== 'restaurant' && cat !== 'f & b' && cat !== 'food' && cat !== 'service';
+      });
+      activeExclusiveRoomTaxes.forEach(t => {
+        unpostedExclusiveTax += unpostedStayCharges * ((Number(t.percentage) || 0) / 100);
+      });
+      unpostedExclusiveTax = Number(unpostedExclusiveTax.toFixed(2));
+    }
+
     totalOverstayCharges = overstayAmount;
     totalRoomCharges = baseRoom + overstayAmount;
-    totalServiceCharges = ancillarySum + exclusiveTaxDebitsSum;
+    totalServiceCharges = ancillarySum + exclusiveTaxDebitsSum + unpostedExclusiveTax;
     totalCharges = totalRoomCharges + totalServiceCharges;
 
     if (reversedTransferUpgrade > 0) {
@@ -348,15 +367,8 @@ export function calculateReservationAccount(
     const rawLedgerDebitsSum = resLedger.filter(e => e.type === 'debit' && e.category !== 'refund').reduce((sum, e) => sum + e.amount, 0);
     const totalTaxCreditsSum = taxCredits.reduce((sum, e) => sum + e.amount, 0);
     const ledgerDebitsSum = Math.max(0, Number((rawLedgerDebitsSum - reversedTransferUpgrade - totalTaxCreditsSum).toFixed(2)));
-    let unpostedStayCharges = 0;
-    if (res.status === 'checked_in' && res.autoNightDeduction !== false) {
-      const totalRoomStayRequired = baseRoom + overstayAmount;
-      if (totalRoomStayRequired > postedRoomSum) {
-        unpostedStayCharges = totalRoomStayRequired - postedRoomSum;
-      }
-    }
     if (ledgerDebitsSum > 0) {
-      totalCharges = Math.max(totalCharges, ledgerDebitsSum + unpostedStayCharges);
+      totalCharges = Math.max(totalCharges, ledgerDebitsSum + unpostedStayCharges + unpostedExclusiveTax);
     }
 
     // If reservation has a recorded discount on its document that is not reflected in ledger credits:
@@ -371,23 +383,34 @@ export function calculateReservationAccount(
     const roomDebitsPosted = roomDebits.length > 0;
     if (!roomDebitsPosted && res.status === 'checked_in' && totalCharges === 0) {
       const unpostedRoom = baseRoom + overstayAmount;
-      totalCharges += unpostedRoom;
+      totalCharges += unpostedRoom + unpostedExclusiveTax;
       totalRoomCharges += unpostedRoom;
     }
   } else {
     // Fallback: If no ledger entries exist yet, compute from reservation rate breakdown
-    const overstayNightly = BillingEngine.getOverstayNightlyRate(res, hotel);
+    const overstayNightly = BillingEngine.getOverstayNightlyRate(res, effectiveHotel);
     const bookedNightsFallback = duration.bookedNights > 0 ? duration.bookedNights : (res.nights || 1);
-    const baseRoom = calculateBookedRoomTotal(res, bookedNightsFallback, hotel);
+    const baseRoom = calculateBookedRoomTotal(res, bookedNightsFallback, effectiveHotel);
     const overstayAmount = (res.autoNightDeduction !== false && duration.overstayNights > 0) 
       ? overstayNightly * duration.overstayNights 
       : 0;
+    let overstayExclusiveTax = 0;
+    if (overstayAmount > 0 && effectiveHotel?.taxes?.length) {
+      effectiveHotel.taxes.filter(t => {
+        const st = (t.status || '').toLowerCase().trim();
+        const cat = (t.category || '').toLowerCase().trim();
+        return st === 'active' && !t.isInclusive && cat !== 'restaurant' && cat !== 'f & b' && cat !== 'food' && cat !== 'service';
+      }).forEach(t => {
+        overstayExclusiveTax += overstayAmount * ((Number(t.percentage) || 0) / 100);
+      });
+      overstayExclusiveTax = Number(overstayExclusiveTax.toFixed(2));
+    }
     totalOverstayCharges = overstayAmount;
     totalRoomCharges = baseRoom + overstayAmount;
     totalCharges = (res.totalAmount && res.totalAmount > 0 && duration.overstayNights === 0) 
       ? res.totalAmount 
-      : ((res.totalAmount && res.totalAmount > 0) ? res.totalAmount + overstayAmount : totalRoomCharges);
-    totalServiceCharges = 0;
+      : ((res.totalAmount && res.totalAmount > 0) ? res.totalAmount + overstayAmount + overstayExclusiveTax : totalRoomCharges + overstayExclusiveTax);
+    totalServiceCharges = overstayExclusiveTax;
     
     // Explicitly track legitimate credits: direct payments received vs discounts granted
     const discountCredits = Math.max(0, res.totalDiscount || res.discountAmount || 0);
@@ -503,8 +526,9 @@ export function calculateCorporateUnpostedStayBreakdown(
     return (e as any).isVirtual !== true && !['projection', 'forecast', 'preview', 'simulation'].includes(src);
   });
 
+  const effectiveHotel = withEffectiveReservationTaxes(hotel, res, validResEntries) || hotel;
   const duration = calculateStayDuration(res.checkIn, res.checkOut, res.overstayNights, res.status, {
-    hotel,
+    hotel: effectiveHotel,
     res,
     currentTime,
   });
@@ -525,15 +549,15 @@ export function calculateCorporateUnpostedStayBreakdown(
   const postedRoomGross = postedRoomDebits.reduce((sum, e) => sum + (e.amount || 0), 0);
   const postedNightsCount = postedRoomDebits.length;
 
-  const overstayNightly = BillingEngine.getOverstayNightlyRate(res, hotel, validResEntries);
+  const overstayNightly = BillingEngine.getOverstayNightlyRate(res, effectiveHotel, validResEntries);
   const expectedRoomGross =
-    calculateBookedRoomTotal(res, bookedNights, hotel, validResEntries) + overstayNights * overstayNightly;
+    calculateBookedRoomTotal(res, bookedNights, effectiveHotel, validResEntries) + overstayNights * overstayNightly;
 
   const unpostedRoomBase = Math.max(0, Number((expectedRoomGross - postedRoomGross).toFixed(2)));
 
   let unpostedExclusiveTax = 0;
-  if (unpostedRoomBase > 0 && hotel?.taxes?.length) {
-    const activeExclusiveRoomTaxes = hotel.taxes.filter(t => {
+  if (unpostedRoomBase > 0 && effectiveHotel?.taxes?.length) {
+    const activeExclusiveRoomTaxes = effectiveHotel.taxes.filter(t => {
       const status = (t.status || '').toLowerCase().trim();
       const category = (t.category || '').toLowerCase().trim();
       if (status !== 'active' || t.isInclusive) return false;

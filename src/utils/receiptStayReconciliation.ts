@@ -6,6 +6,7 @@ import {
   hasReservationRoomTransfer,
 } from './rateSnapshot';
 import { BillingEngine, getReservationLiveBalance } from './billingEngine';
+import { resolveEffectiveReservationTaxes, withEffectiveReservationTaxes } from './taxSnapshot';
 import {
   calculateCorporateUnpostedStayBreakdown,
   calculateReservationAccount,
@@ -28,8 +29,12 @@ const getSafeStr = (val: any, fallback = ''): string => {
 export function processLedgerTaxes(
   entries: LedgerEntry[],
   taxes: Tax[] = [],
-  showOnField: 'showOnReceipt' | 'showOnFolio'
+  showOnField: 'showOnReceipt' | 'showOnFolio',
+  reservation?: Reservation
 ): LedgerEntry[] {
+  const effectiveTaxes = reservation
+    ? resolveEffectiveReservationTaxes(reservation, { taxes } as Hotel, entries).taxes
+    : taxes;
   const result: LedgerEntry[] = [];
   const taxEntriesToMerge: { taxEntry: LedgerEntry; targetParentDesc: string }[] = [];
 
@@ -38,7 +43,7 @@ export function processLedgerTaxes(
     .map((e) => ({ ...e }));
 
   const taxDebits = entries.filter((e) => String(e.category) === 'tax' && e.type === 'debit');
-  const sortedTaxes = [...(taxes || [])].sort((a, b) => b.name.length - a.name.length);
+  const sortedTaxes = [...(effectiveTaxes || [])].sort((a, b) => b.name.length - a.name.length);
 
   for (const taxEntry of taxDebits) {
     const taxDesc = getSafeStr(taxEntry.description).toLowerCase();
@@ -111,34 +116,23 @@ export function reconcileMissingRoomInclusiveTaxes(
   reservation?: Reservation,
   corporateReservations?: Reservation[]
 ): LedgerEntry[] {
-  if (!entries || entries.length === 0 || !hotel?.taxes || hotel.taxes.length === 0) {
+  if (!entries || entries.length === 0 || !hotel) {
     return entries;
   }
 
-  const activeRoomInclusiveTaxes = hotel.taxes.filter((t) => {
-    const status = (t.status || '').toLowerCase().trim();
-    const category = (t.category || '').toLowerCase().trim();
-    return (
-      status === 'active' &&
-      Boolean(t.isInclusive) &&
-      (t.percentage || 0) > 0 &&
-      category !== 'f & b' &&
-      category !== 'restaurant' &&
-      category !== 'food'
-    );
-  });
-
-  if (activeRoomInclusiveTaxes.length === 0) {
-    return entries;
-  }
-
-  const taxFractionSum = activeRoomInclusiveTaxes.reduce(
-    (sum, t) => sum + t.percentage / (100 + t.percentage),
-    0
-  );
-  if (taxFractionSum <= 0 || taxFractionSum >= 1) {
-    return entries;
-  }
+  const getActiveRoomInclusiveTaxes = (h: Hotel | null | undefined) =>
+    (h?.taxes || []).filter((t) => {
+      const status = (t.status || '').toLowerCase().trim();
+      const category = (t.category || '').toLowerCase().trim();
+      return (
+        status === 'active' &&
+        Boolean(t.isInclusive) &&
+        (t.percentage || 0) > 0 &&
+        category !== 'f & b' &&
+        category !== 'restaurant' &&
+        category !== 'food'
+      );
+    });
 
   const existingTaxDebits = entries.filter(
     (e) => e.type === 'debit' && getSafeStr(e.category).toLowerCase() === 'tax'
@@ -152,6 +146,23 @@ export function reconcileMissingRoomInclusiveTaxes(
     const isRoomCharge =
       cat === 'room' || entry.chargeType === 'room_rate' || entry.chargeType === 'overstay';
     if (!isRoomCharge || !(entry.amount > 0)) continue;
+
+    const matchedRes =
+      reservation && (!entry.reservationId || entry.reservationId === reservation.id)
+        ? reservation
+        : corporateReservations?.find((r) => r.id === entry.reservationId);
+
+    const entryHotel = matchedRes
+      ? withEffectiveReservationTaxes(hotel, matchedRes, entries) || hotel
+      : hotel;
+    const activeRoomInclusiveTaxes = getActiveRoomInclusiveTaxes(entryHotel);
+    if (activeRoomInclusiveTaxes.length === 0) continue;
+
+    const taxFractionSum = activeRoomInclusiveTaxes.reduce(
+      (sum, t) => sum + t.percentage / (100 + t.percentage),
+      0
+    );
+    if (taxFractionSum <= 0 || taxFractionSum >= 1) continue;
 
     const entryDesc = getSafeStr(entry.description).toLowerCase().trim();
     const entryTime = entry.timestamp ? parseTimestampToDate(entry.timestamp).getTime() : NaN;
@@ -185,17 +196,12 @@ export function reconcileMissingRoomInclusiveTaxes(
 
     if (missingTaxes.length === 0) continue;
 
-    const matchedRes =
-      reservation && (!entry.reservationId || entry.reservationId === reservation.id)
-        ? reservation
-        : corporateReservations?.find((r) => r.id === entry.reservationId);
-
     const candidateGrossRates: number[] = [];
     const appliedRate = Number((entry as any).appliedNightlyRate || 0);
     if (appliedRate > 0) candidateGrossRates.push(appliedRate);
 
     if (matchedRes) {
-      const engineRate = BillingEngine.getNightlyRate(matchedRes, hotel, entries);
+      const engineRate = BillingEngine.getNightlyRate(matchedRes, entryHotel, entries);
       if (engineRate > 0 && !candidateGrossRates.includes(engineRate)) {
         candidateGrossRates.push(engineRate);
       }
@@ -220,7 +226,7 @@ export function reconcileMissingRoomInclusiveTaxes(
       const taxAmount = matchedGross - matchedGross / (1 + tax.percentage / 100);
       synthesizedTaxes.push({
         id: `reconciled-tax-${entry.id || entryDesc}-${tax.id || tax.name}`,
-        hotelId: entry.hotelId || hotel.id,
+        hotelId: entry.hotelId || entryHotel.id,
         guestId: entry.guestId || matchedRes?.guestId || '',
         reservationId: entry.reservationId || matchedRes?.id,
         corporateId: entry.corporateId,
@@ -1185,10 +1191,20 @@ export function computeReceiptFinancialSummary(params: {
       ? Number((unpostedOverstayNights * overstayNightlyRate).toFixed(2))
       : 0;
 
-  const isCheckedOutRes = reservation?.status === 'checked_out';
-  const allowLiveTaxModeSync = Boolean(!isCheckedOutRes && !isNoShowOrCancelledRes);
+  const taxResolution =
+    reservation && type !== 'corporate' && type !== 'restaurant'
+      ? resolveEffectiveReservationTaxes(reservation, hotel, reconciledEntries)
+      : null;
+  const effectiveHotel: Hotel = taxResolution ? { ...hotel, taxes: taxResolution.taxes } : hotel;
 
-  const activeTaxes = (hotel.taxes || []).filter((t) => {
+  const isCheckedOutRes = reservation?.status === 'checked_out';
+  const allowLiveTaxModeSync = Boolean(
+    !isCheckedOutRes &&
+      !isNoShowOrCancelledRes &&
+      (!taxResolution || taxResolution.source === 'legacy_unknown')
+  );
+
+  const activeTaxes = (effectiveHotel.taxes || []).filter((t) => {
     const status = (t.status || '').toLowerCase();
     const category = (t.category || '').toLowerCase();
     if (status !== 'active') return false;
@@ -1201,12 +1217,12 @@ export function computeReceiptFinancialSummary(params: {
     return category === 'all';
   });
 
-  // For active (non-checked-out) stays, detect any stale non-inclusive tax debits in ledger
+  // For active (non-checked-out) legacy stays without a snapshot, detect any stale non-inclusive tax debits in ledger
   // that belong to a tax rule currently configured as Inclusive, Inactive, or 0% so Grand Total / Balance stays synced.
   let staleExclusiveTaxDebits = 0;
   let staleMergedExclusiveTax = 0;
-  if (allowLiveTaxModeSync && useLedgerAsSingleSource && (hotel.taxes || []).length > 0) {
-    const sortedTaxes = [...(hotel.taxes || [])].sort(
+  if (allowLiveTaxModeSync && useLedgerAsSingleSource && (effectiveHotel.taxes || []).length > 0) {
+    const sortedTaxes = [...(effectiveHotel.taxes || [])].sort(
       (a, b) => getSafeStr(b.name).length - getSafeStr(a.name).length
     );
     const isRuleNoLongerExclusive = (t: Tax) =>
@@ -1244,7 +1260,7 @@ export function computeReceiptFinancialSummary(params: {
   if (type !== 'restaurant' && !isNoShowOrCancelledRes) {
     for (const e of debits) {
       if (isRateAdjustmentEntry(e) || !isFnbLedgerBucket(e)) continue;
-      const split = resolveFnbDebitTaxSplit(e, hotel, reconciledEntries, { allowLiveTaxModeSync });
+      const split = resolveFnbDebitTaxSplit(e, effectiveHotel, reconciledEntries, { allowLiveTaxModeSync });
       if (!split.carriesOwnExclusiveTax) continue;
       totalFnbEmbeddedExclTax += split.embeddedExclusiveTax;
       totalFnbSelfTaxedPreTaxBase += split.preTaxAmount;
@@ -1410,8 +1426,9 @@ export function computeReceiptFinancialSummary(params: {
       0,
       Number((rawApplicableSubtotal + inclusiveRoomAdjustment).toFixed(2))
     );
+    const isActiveStay = !isCheckedOutRes && !isNoShowOrCancelledRes;
     const reducesTaxableBase =
-      allowLiveTaxModeSync &&
+      isActiveStay &&
       totalDiscounts > 0.01 &&
       tax.discountReducesTaxableBase !== false;
     const nonPreTaxedDiscountRatio =
@@ -1441,14 +1458,16 @@ export function computeReceiptFinancialSummary(params: {
           getSafeStr(e.category).toLowerCase() === 'tax' &&
           e.type === 'debit' &&
           taxNameLower.length > 0 &&
-          getSafeStr(e.description).toLowerCase().includes(taxNameLower)
+          (getSafeStr(e.description).toLowerCase().includes(taxNameLower) ||
+            getSafeStr((e as any).chargeType).toLowerCase().includes(taxNameLower))
       );
       const matchingAllTaxCredits = processedEntries.filter(
         (e) =>
           getSafeStr(e.category).toLowerCase() === 'tax' &&
           e.type === 'credit' &&
           taxNameLower.length > 0 &&
-          getSafeStr(e.description).toLowerCase().includes(taxNameLower)
+          (getSafeStr(e.description).toLowerCase().includes(taxNameLower) ||
+            getSafeStr((e as any).chargeType).toLowerCase().includes(taxNameLower))
       );
       const matchingExclusiveTaxDebits = matchingAllTaxDebits.filter(
         (e) => !getSafeStr(e.description).toLowerCase().includes('inclusive')
@@ -1606,7 +1625,7 @@ export function computeReceiptFinancialSummary(params: {
             const d = getSafeStr(e.description);
             return /\d+(?:\.\d+)?\s*%/.test(d) && !pctRegex.test(d);
           });
-        if (allowLiveTaxModeSync && !tax.isInclusive && pct > 0) {
+        if (isActiveStay && !tax.isInclusive && pct > 0) {
           const nonPreTaxedTargetExcl = Number((applicableSubtotal * (pct / 100)).toFixed(2));
           const targetExcl = Math.max(
             0,
@@ -1715,7 +1734,7 @@ export function computeReceiptFinancialSummary(params: {
         ) {
           const baseTaxAmount = Number(storedTax.amount) || 0;
           const overstayCharge = reservation
-            ? calculateReservationAccount(reservation, hotel, filteredEntries).totalOverstayCharges
+            ? calculateReservationAccount(reservation, effectiveHotel, filteredEntries, { ...(currentTime ? { currentTime } : {}) }).totalOverstayCharges
             : 0;
           const overstayTaxAmount = tax.isInclusive
             ? overstayCharge - overstayCharge / (1 + pct / 100)
@@ -1796,7 +1815,7 @@ export function computeReceiptFinancialSummary(params: {
       reservation &&
       ((reservation.taxDetails || []).some((st) => {
         const stName = getSafeStr(st?.name).toLowerCase().trim();
-        const matchedActive = (hotel.taxes || []).find(
+        const matchedActive = (effectiveHotel.taxes || []).find(
           (t) =>
             (t.status || '').toLowerCase() === 'active' &&
             getSafeStr(t.name).toLowerCase().trim() === stName
@@ -1834,8 +1853,8 @@ export function computeReceiptFinancialSummary(params: {
 
   const hasPaymentInLedger = activeLedger.some(
     (e) =>
-      !e.voided &&
-      String(e.status || '').toLowerCase() !== 'voided' &&
+      !(e as any).voided &&
+      String((e as any).status || '').toLowerCase() !== 'voided' &&
       getSafeStr(e.category).toLowerCase() === 'payment' &&
       e.type === 'credit'
   );
@@ -1867,7 +1886,7 @@ export function computeReceiptFinancialSummary(params: {
     : Number((grandTotal - netPaid).toFixed(2));
 
   if (!useLedgerAsSingleSource && reservation && type !== 'corporate' && type !== 'restaurant') {
-    const liveBal = getReservationLiveBalance(reservation, hotel, activeLedger);
+    const liveBal = getReservationLiveBalance(reservation, effectiveHotel, activeLedger);
     if (isNoShowOrCancelledRes) {
       grandTotal = Math.max(0, Number(totalChargeDebits.toFixed(2)));
       balance = Number((grandTotal - netPaid).toFixed(2));
@@ -2007,11 +2026,12 @@ export function computeReservationTaxAwareDisplay(
     }
   }
 
-  const reconciledEntries = reconcileMissingRoomInclusiveTaxes(filteredEntries, hotel, reservation);
-  const processedEntries = processLedgerTaxes(reconciledEntries, hotel?.taxes || [], showField);
+  const effectiveHotel = withEffectiveReservationTaxes(hotel, reservation, filteredEntries) || hotel;
+  const reconciledEntries = reconcileMissingRoomInclusiveTaxes(filteredEntries, effectiveHotel, reservation);
+  const processedEntries = processLedgerTaxes(reconciledEntries, effectiveHotel?.taxes || [], showField, reservation);
 
   const summary = computeReceiptFinancialSummary({
-    hotel,
+    hotel: effectiveHotel,
     reservation,
     type: 'comprehensive',
     folioType,
@@ -2115,15 +2135,16 @@ export function getUnpostedDueStayCharges(params: {
     }
   }
 
-  const display = computeReservationTaxAwareDisplay(effectiveReservation, hotel, ledgerEntries, {
+  const effectiveHotel = withEffectiveReservationTaxes(hotel, effectiveReservation, ledgerEntries) || hotel;
+  const display = computeReservationTaxAwareDisplay(effectiveReservation, effectiveHotel, ledgerEntries, {
     folioType: 'all',
     taxVisibilityField: 'showOnFolio',
     currentTime: now,
   });
   const s = display.summary;
-  const allowOverstay = hotel.autoChargeOverstays !== false && effectiveReservation.autoNightDeduction !== false;
+  const allowOverstay = effectiveHotel.autoChargeOverstays !== false && effectiveReservation.autoNightDeduction !== false;
   const unpostedRoomBase = Number((s.unpostedRoomBase || 0).toFixed(2));
-  const { exclusiveRoomTaxRatePct } = getActiveRoomExclusiveTaxes(hotel);
+  const { exclusiveRoomTaxRatePct } = getActiveRoomExclusiveTaxes(effectiveHotel);
 
   let unpostedOverstayNightsCount = allowOverstay ? s.unpostedOverstayNights || 0 : 0;
   let unpostedLiveOverstayAmount = allowOverstay ? Number((s.unpostedLiveOverstayAmount || 0).toFixed(2)) : 0;

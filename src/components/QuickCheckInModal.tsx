@@ -31,8 +31,10 @@ import { doc, collection, addDoc, updateDoc, setDoc, getDoc, getDocs, query, whe
 import { db } from '../firebase';
 import { database } from '../utils/database';
 import { logActivity } from '../utils/activityLogger';
-import { postToLedger, settleLedger } from '../services/ledgerService';
-import { buildInitialRateSnapshot, ensureBaseRateSnapshot } from '../utils/rateSnapshot';
+import { postToLedger, settleLedger, reconcileCorporateAccountBalance } from '../services/ledgerService';
+import { buildInitialRateSnapshot, ensureBaseRateSnapshot, getNightlyRateForStayIndex } from '../utils/rateSnapshot';
+import { BillingService, parseLocalDateTime } from '../utils/billingEngine';
+import { buildReservationTaxSnapshot, calculateStayTaxesFromRules, resolveEffectiveReservationTaxes } from '../utils/taxSnapshot';
 import { toast } from 'sonner';
 import { notifyReservationEmailEvent } from '../services/transactionalEmailClient';
 import { findReturningGuestMatch, buildMissingGuestFieldUpdates } from '../utils/guestMatchingUtils';
@@ -236,6 +238,7 @@ export function QuickCheckInModal({
   const [customRate, setCustomRate] = useState<number | ''>('');
   const [paymentOption, setPaymentOption] = useState<'unpaid' | 'cash' | 'card' | 'transfer'>('unpaid');
   const [paymentAmount, setPaymentAmount] = useState<number | ''>('');
+  const [isPaymentAutoFilled, setIsPaymentAutoFilled] = useState<boolean>(true);
   const [isSubmittingWalkIn, setIsSubmittingWalkIn] = useState(false);
 
   const detectedWalkInMatch = useMemo(() => {
@@ -300,17 +303,32 @@ export function QuickCheckInModal({
     return 0;
   }, [customRate, selectedRoom]);
 
-  // Calculated total amount
-  const walkInTotalAmount = useMemo(() => {
-    return effectiveNightlyRate * walkInNights;
+  // Calculated subtotal, taxes (exclusive & inclusive), and grand total using shared tax engine
+  const walkInBaseAmount = useMemo(() => {
+    return Number((effectiveNightlyRate * walkInNights).toFixed(2));
   }, [effectiveNightlyRate, walkInNights]);
+
+  const walkInTaxSummary = useMemo(() => {
+    const activeRules = (effectiveHotel?.taxes || hotel?.taxes || []);
+    return calculateStayTaxesFromRules(walkInBaseAmount, activeRules);
+  }, [walkInBaseAmount, effectiveHotel?.taxes, hotel?.taxes]);
+
+  const walkInTotalAmount = walkInTaxSummary.totalAmount;
+
+  useEffect(() => {
+    if (paymentOption !== 'unpaid' && isPaymentAutoFilled) {
+      setPaymentAmount(walkInTotalAmount);
+    }
+  }, [walkInTotalAmount, paymentOption, isPaymentAutoFilled]);
 
   // Auto-fill payment amount when total changes and payment option is not unpaid
   const handlePaymentOptionChange = (option: 'unpaid' | 'cash' | 'card' | 'transfer') => {
     setPaymentOption(option);
     if (option === 'unpaid') {
       setPaymentAmount('');
+      setIsPaymentAutoFilled(true);
     } else {
+      setIsPaymentAutoFilled(true);
       setPaymentAmount(walkInTotalAmount);
     }
   };
@@ -369,6 +387,9 @@ export function QuickCheckInModal({
       const resRef = doc(db, 'hotels', hotel.id, 'reservations', res.id);
 
       const arrivalSnapshot = !res.rateSnapshot ? ensureBaseRateSnapshot(res, hotel) : null;
+      const arrivalTaxSnapshot = !res.taxSnapshot && Array.isArray(res.taxDetails) && res.taxDetails.length > 0
+        ? resolveEffectiveReservationTaxes(res, hotel).snapshot
+        : null;
 
       // 1. Update reservation status
       await database.safeUpdate(resRef, {
@@ -383,7 +404,8 @@ export function QuickCheckInModal({
           rateSnapshot: arrivalSnapshot,
           originalNightlyRate: res.originalNightlyRate ?? arrivalSnapshot.originalNightlyRate,
           nightlyRate: res.nightlyRate ?? arrivalSnapshot.originalNightlyRate
-        } : {})
+        } : {}),
+        ...(arrivalTaxSnapshot ? { taxSnapshot: arrivalTaxSnapshot } : {})
       }, {
         hotelId: hotel.id,
         module: 'Front Desk',
@@ -533,6 +555,63 @@ export function QuickCheckInModal({
         paidAmount: res.paidAmount || 0,
         paymentStatus: res.paymentStatus || 'unpaid'
       }, { merge: true });
+
+      // 3b. Post Night 1 room charge + snapshotted taxes to ledger if not already posted (matches FrontDesk.tsx)
+      try {
+        const effectiveResForNight1: Reservation = {
+          ...res,
+          guestId: resolvedGuestId || res.guestId || 'guest_walkin',
+          ...(arrivalSnapshot ? {
+            rateSnapshot: arrivalSnapshot,
+            originalNightlyRate: res.originalNightlyRate ?? arrivalSnapshot.originalNightlyRate,
+            nightlyRate: res.nightlyRate ?? arrivalSnapshot.originalNightlyRate,
+          } : {}),
+          ...(arrivalTaxSnapshot ? { taxSnapshot: arrivalTaxSnapshot } : {}),
+        };
+        const night1Info = getNightlyRateForStayIndex(effectiveResForNight1, 1, hotel);
+        const { checkInDateTime } = BillingService.calculateStayWindow(effectiveResForNight1, hotel);
+        const checkOutTime = effectiveResForNight1.checkOutTime || hotel?.defaultCheckOutTime || '12:00';
+        const nightStart = checkInDateTime;
+        const nightEnd = parseLocalDateTime(format(addDays(checkInDateTime, 1), 'yyyy-MM-dd'), checkOutTime);
+
+        const existingRoomSnap = await getDocs(
+          query(
+            collection(db, 'hotels', hotel.id, 'ledger'),
+            where('reservationId', '==', res.id),
+            where('category', '==', 'room'),
+            where('type', '==', 'debit')
+          )
+        );
+        if (existingRoomSnap.empty) {
+          await postToLedger(hotel.id, effectiveResForNight1.guestId, res.id, {
+            amount: night1Info.rate,
+            type: 'debit',
+            category: 'room',
+            description: `Room Charge: Room ${res.roomNumber} (Night of ${format(nightStart, 'MMM dd, yyyy')})`,
+            referenceId: `${res.id}_NIGHT_1`,
+            idempotencyKey: `${res.id}_NIGHT_1`,
+            postedBy: profile.uid,
+            postedByName: staffName,
+            chargePeriodStart: nightStart.toISOString(),
+            chargePeriodEnd: nightEnd.toISOString(),
+            chargeType: 'room_rate',
+            rateSegment: night1Info.segment,
+            rateSource: night1Info.rateSource,
+            appliedNightlyRate: night1Info.rate,
+            effectiveDate: night1Info.effectiveDate,
+          } as any, profile.uid, res.corporateId, 'cash', {
+            uid: profile.uid,
+            email: profile.email,
+            role: profile.role || 'staff',
+            displayName: staffName,
+          });
+        }
+        if (res.corporateId) {
+          void reconcileCorporateAccountBalance(hotel.id, res.corporateId).catch(() => {});
+        }
+      } catch (nightErr) {
+        console.warn('[QuickCheckInModal] Arrival Night 1 ledger posting warning:', nightErr);
+      }
 
       // 4. Log audit activity
       await logActivity(
@@ -739,6 +818,8 @@ export function QuickCheckInModal({
         effectiveDate: checkInDate
       });
 
+      const walkInTaxSnapshot = buildReservationTaxSnapshot(effectiveHotel?.taxes || hotel?.taxes || [], now.toISOString());
+
       const reservationsCol = collection(db, 'hotels', hotel.id, 'reservations');
       const newResData: any = {
         guestName: trimmedName,
@@ -757,9 +838,12 @@ export function QuickCheckInModal({
         nightlyRate: effectiveNightlyRate,
         originalNightlyRate: effectiveNightlyRate,
         rateSnapshot: walkInRateSnapshot,
+        taxAmount: walkInTaxSummary.taxTotal,
+        taxDetails: walkInTaxSummary.taxDetails,
+        taxSnapshot: walkInTaxSnapshot,
         totalAmount: walkInTotalAmount,
-        paidAmount: initialPaid,
-        paymentStatus,
+        paidAmount: 0, // Initialized to 0; settleLedger below increments paidAmount & updates paymentStatus
+        paymentStatus: 'unpaid',
         status: 'checked_in',
         operationalStatus: 'checked_in',
         bookingSource: 'Walk-in',
@@ -767,7 +851,7 @@ export function QuickCheckInModal({
         mealPlan: 'Bed & Breakfast',
         breakfastEntitlement: 'Standard Breakfast Included',
         autoNightDeduction: hotel?.settings?.reservations?.autoNightDeduction ?? true,
-        ledgerBalance: Math.max(0, walkInTotalAmount - initialPaid),
+        ledgerBalance: walkInTotalAmount,
         bookedBy: profile.uid || 'system',
         bookedByName: staffName,
         checkedInBy: profile.email || profile.uid || 'System',
@@ -797,6 +881,38 @@ export function QuickCheckInModal({
         guestId: linkedGuestId,
         checkInTimestamp: now.toISOString()
       }, { merge: true });
+
+      // 4b. Post Night 1 room charge + snapshotted taxes to ledger (matches normal FrontDesk check-in)
+      try {
+        const { checkInDateTime } = BillingService.calculateStayWindow({ ...newResData, id: reservationId } as Reservation, hotel);
+        const checkOutTimeStr = newResData.checkOutTime || hotel?.defaultCheckOutTime || '12:00';
+        const night1Start = checkInDateTime;
+        const night1End = parseLocalDateTime(format(addDays(checkInDateTime, 1), 'yyyy-MM-dd'), checkOutTimeStr);
+        await postToLedger(hotel.id, linkedGuestId, reservationId, {
+          amount: effectiveNightlyRate,
+          type: 'debit',
+          category: 'room',
+          description: `Room Charge: Room ${selectedRoom.roomNumber} (Night of ${format(night1Start, 'MMM dd, yyyy')})`,
+          referenceId: `${reservationId}_NIGHT_1`,
+          idempotencyKey: `${reservationId}_NIGHT_1`,
+          postedBy: profile.uid,
+          postedByName: staffName,
+          chargePeriodStart: night1Start.toISOString(),
+          chargePeriodEnd: night1End.toISOString(),
+          chargeType: 'room_rate',
+          rateSegment: 'original',
+          rateSource: walkInRateSnapshot.originalRateSource,
+          appliedNightlyRate: effectiveNightlyRate,
+          effectiveDate: checkInDate,
+        } as any, profile.uid, undefined, 'cash', {
+          uid: profile.uid,
+          email: profile.email,
+          role: profile.role || 'staff',
+          displayName: staffName,
+        });
+      } catch (night1Err) {
+        console.error('Failed to post Night 1 room charge during walk-in check-in:', night1Err);
+      }
 
       // 5. Post initial payment to ledger if collected
       if (initialPaid > 0 && paymentOption !== 'unpaid') {
@@ -1344,10 +1460,32 @@ export function QuickCheckInModal({
                     </label>
                     <div className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-xs sm:text-sm font-mono font-bold text-emerald-400 flex items-center justify-between min-h-[44px]">
                       <span>{formatCurrency(walkInTotalAmount, safeCurrency, exchangeRate)}</span>
-                      <span className="text-[10px] text-zinc-500 font-sans font-normal">Auto-computed</span>
+                      <span className="text-[10px] text-zinc-500 font-sans font-normal">
+                        {walkInTaxSummary.exclusiveTaxTotal > 0 ? 'Incl. Excl. Tax' : walkInTaxSummary.inclusiveTaxTotal > 0 ? 'Tax-Inclusive' : 'Auto-computed'}
+                      </span>
                     </div>
                   </div>
                 </div>
+
+                {walkInTaxSummary.taxDetails.length > 0 && (
+                  <div className="bg-zinc-900/70 border border-zinc-800/80 rounded-lg p-2.5 space-y-1 text-xs">
+                    <div className="flex items-center justify-between text-zinc-400">
+                      <span>Base Room Charge ({walkInNights} night{walkInNights > 1 ? 's' : ''})</span>
+                      <span className="font-mono text-zinc-200">{formatCurrency(walkInTaxSummary.baseAmount, safeCurrency, exchangeRate)}</span>
+                    </div>
+                    {walkInTaxSummary.taxDetails.map((tax) => (
+                      <div key={tax.id} className="flex items-center justify-between text-zinc-400">
+                        <span>
+                          {tax.name} ({tax.percentage}%) {tax.isInclusive ? '[Incl.]' : '[Excl.]'}
+                        </span>
+                        <span className="font-mono text-zinc-300">
+                          {tax.isInclusive ? '' : '+'}
+                          {formatCurrency(tax.amount, safeCurrency, exchangeRate)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 <div>
                   <label className="block text-xs font-semibold text-zinc-400 mb-1">
@@ -1386,7 +1524,10 @@ export function QuickCheckInModal({
                         min={0}
                         max={walkInTotalAmount || undefined}
                         value={paymentAmount}
-                        onChange={(e) => setPaymentAmount(e.target.value ? Number(e.target.value) : '')}
+                        onChange={(e) => {
+                          setIsPaymentAutoFilled(false);
+                          setPaymentAmount(e.target.value ? Number(e.target.value) : '');
+                        }}
                         className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3.5 py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-emerald-500 font-mono min-h-[44px]"
                         placeholder="Amount"
                       />

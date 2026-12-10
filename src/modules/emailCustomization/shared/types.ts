@@ -163,6 +163,9 @@ export const ALLOWED_TEMPLATE_VARIABLES = [
   "rate_adjustment",
   "transfer_target",
   "total_amount",
+  "subtotal_amount",
+  "tax_amount",
+  "tax_label",
   "original_amount",
   "discount_amount",
   "amount_paid",
@@ -264,6 +267,9 @@ export const VARIABLE_DESCRIPTIONS: Record<
   rate_adjustment: { label: "Room Rate Adjustment", group: "Billing", sample: "+NGN 25,000.00" },
   transfer_target: { label: "Transfer Destination", group: "Billing", sample: "Meridian Travel Group City Ledger" },
   total_amount: { label: "Total Amount", group: "Billing", sample: "NGN 100,000.00" },
+  subtotal_amount: { label: "Subtotal (Before Tax)", group: "Billing", sample: "NGN 93,023.26" },
+  tax_amount: { label: "Tax / VAT Amount", group: "Billing", sample: "NGN 6,976.74" },
+  tax_label: { label: "Tax / VAT Label", group: "Billing", sample: "VAT (7.5%)" },
   original_amount: { label: "Original Amount (Before Discount)", group: "Billing", sample: "NGN 100,000.00" },
   discount_amount: { label: "Discount Granted", group: "Billing", sample: "NGN 20,000.00" },
   amount_paid: { label: "Amount Paid / Settled", group: "Billing", sample: "NGN 80,000.00" },
@@ -1173,6 +1179,9 @@ export interface EmailRenderContext {
   rateAdjustment?: string;
   transferTarget?: string;
   totalAmount?: number;
+  subtotalAmount?: number;
+  taxAmount?: number;
+  taxLabel?: string;
   originalAmount?: number;
   discountAmount?: number;
   amountPaid?: number;

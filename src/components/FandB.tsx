@@ -1662,15 +1662,28 @@ export function FandB() {
       const additionalSubtotal = additionalCart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
       const newSubtotal = (addItemsOrderModal.price || 0) + additionalSubtotal;
 
-      // Calculate Taxes on new subtotal
-      const activeTaxes = (hotel?.taxes || []).filter(t => {
+      // Calculate Taxes on new subtotal — preserve order's existing tax configuration if already recorded
+      const existingOrderTaxDetails = Array.isArray((addItemsOrderModal as any).taxDetails)
+        ? (addItemsOrderModal as any).taxDetails
+        : [];
+      const liveFnbTaxes = (hotel?.taxes || []).filter(t => {
         const status = (t.status || '').toLowerCase().trim();
         const category = (t.category || '').toLowerCase().trim();
         return status === 'active' && (category === 'restaurant' || category === 'f & b' || category === 'all');
       });
-      const exclusiveTaxes = activeTaxes.filter(t => !t.isInclusive);
-      const totalExclusiveTax = exclusiveTaxes.reduce((acc, t) => acc + (newSubtotal * (t.percentage / 100)), 0);
-      const taxDetails = activeTaxes.map(t => ({
+      const activeTaxes = existingOrderTaxDetails.length > 0
+        ? existingOrderTaxDetails.map((td: any, idx: number) => ({
+            id: td?.id || `order_tax_${idx}`,
+            name: String(td?.name || 'Tax'),
+            percentage: Number(td?.percentage) || 0,
+            isInclusive: Boolean(td?.isInclusive),
+            category: 'restaurant' as const,
+            status: 'active' as const,
+          }))
+        : liveFnbTaxes;
+      const exclusiveTaxes = activeTaxes.filter((t: any) => !t.isInclusive);
+      const totalExclusiveTax = exclusiveTaxes.reduce((acc: number, t: any) => acc + (newSubtotal * (t.percentage / 100)), 0);
+      const taxDetails = activeTaxes.map((t: any) => ({
         name: t.name,
         percentage: t.percentage,
         amount: t.isInclusive ? (newSubtotal - (newSubtotal / (1 + (t.percentage / 100)))) : (newSubtotal * (t.percentage / 100)),

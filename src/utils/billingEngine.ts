@@ -5,6 +5,7 @@ import { calculateStayDuration, StayDuration, getGracePeriodInfo } from './dateU
 import { calculateBookedRoomTotal, hasReservationRoomTransfer, resolveLegacyOriginalRate, resolveOverstayNightlyRate } from './rateSnapshot';
 import { isPostedPenaltyLedgerEntry } from './policyUtils';
 import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
+import { withEffectiveReservationTaxes } from './taxSnapshot';
 
 /**
  * Safely parses a date string (YYYY-MM-DD) and optional time string (HH:MM)
@@ -272,7 +273,8 @@ export class BillingEngine {
       };
     }
 
-    const activeTaxes = (hotel?.taxes || []).filter(t => 
+    const effectiveHotel = withEffectiveReservationTaxes(hotel, res, resLedger) || hotel;
+    const activeTaxes = (effectiveHotel?.taxes || []).filter(t => 
       (t.status || '').toLowerCase() === 'active' && 
       (t.category || '').toLowerCase() !== 'restaurant'
     );
@@ -336,7 +338,10 @@ export class BillingEngine {
         const totalRoomStayRequired = bookedRoomTotal + (stayDuration.overstayNights * overstayNightlyRate);
         if (totalRoomStayRequired > postedRoomChargesSum) {
           unpostedStayCharges = totalRoomStayRequired - postedRoomChargesSum;
-          totalCharges += unpostedStayCharges;
+          const unpostedExclTax = activeTaxes
+            .filter(t => !t.isInclusive)
+            .reduce((sum, t) => sum + unpostedStayCharges * ((Number(t.percentage) || 0) / 100), 0);
+          totalCharges += unpostedStayCharges + Number(unpostedExclTax.toFixed(2));
         }
         calculatedOverstayGross = stayDuration.overstayNights * overstayNightlyRate;
       } else {
@@ -608,13 +613,14 @@ export class BillingEngine {
     // Subtotal before taxes and service charges
     const subtotalBeforeDiscount = roomCharge + overstayCharge + extraServices;
     const subtotalAfterDiscount = Math.max(0, subtotalBeforeDiscount - discount);
+    const effectiveHotel = withEffectiveReservationTaxes(hotel, res, reconstructedLedger) || hotel;
 
     // 5. Tax
-    const taxInfo = this.calculateTax(subtotalAfterDiscount, hotel, options);
+    const taxInfo = this.calculateTax(subtotalAfterDiscount, effectiveHotel, options);
     let taxAmount = taxInfo.amount;
 
     // 6. Service Charge
-    const serviceChargeInfo = this.calculateServiceCharge(subtotalAfterDiscount, hotel, options);
+    const serviceChargeInfo = this.calculateServiceCharge(subtotalAfterDiscount, effectiveHotel, options);
     let serviceChargeAmount = serviceChargeInfo.amount;
 
     // 7. Total
