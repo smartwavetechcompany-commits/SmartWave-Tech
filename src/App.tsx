@@ -484,17 +484,17 @@ function AppContent() {
               </PermissionGuard>
             } />
             <Route path="/room-status" element={
-              <PermissionGuard moduleId="rooms" showError>
+              <PermissionGuard moduleId="room_status" showError>
                 <RoomStatusDashboard />
               </PermissionGuard>
             } />
             <Route path="/breakfast-list" element={
-              <PermissionGuard moduleId="kitchen" showError>
+              <PermissionGuard moduleId="breakfast_list" showError>
                 <BreakfastList />
               </PermissionGuard>
             } />
             <Route path="/dss-report" element={
-              <PermissionGuard moduleId="reports" showError>
+              <PermissionGuard moduleId="dss_report" showError>
                 <DSSGuestReport />
               </PermissionGuard>
             } />
@@ -534,7 +534,7 @@ function AppContent() {
               </PermissionGuard>
             } />
             <Route path="/operations" element={
-              <PermissionGuard moduleId="reservations" showError>
+              <PermissionGuard moduleId="operations" showError>
                 <OperationsDashboard />
               </PermissionGuard>
             } />
@@ -544,7 +544,7 @@ function AppContent() {
               </PermissionGuard>
             } />
             <Route path="/debt-ledger" element={
-              <PermissionGuard moduleId="finance" showError>
+              <PermissionGuard moduleId="debt_ledger" showError>
                 <div className="p-4 sm:p-8 h-full">
                   <OutstandingGuestLedger 
                     hotel={hotel} 
@@ -583,19 +583,19 @@ function AppContent() {
               </PermissionGuard>
             } />
             <Route path="/promotions" element={
-              <PermissionGuard moduleId="settings" showError>
+              <PermissionGuard moduleId="promotions" showError>
                 <PromotionsManagement />
               </PermissionGuard>
             } />
             <Route path="/activity-logs" element={
-              <PermissionGuard moduleId="staff" showError>
+              <PermissionGuard moduleId="activity_logs" showError>
                 <div className="p-4 sm:p-8 h-full">
                   <AuditLogs />
                 </div>
               </PermissionGuard>
             } />
             <Route path="/tasks" element={
-              <PermissionGuard permission="view_dashboard" showError>
+              <PermissionGuard moduleId="tasks" showError>
                 <Tasks />
               </PermissionGuard>
             } />

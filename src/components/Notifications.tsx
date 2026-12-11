@@ -17,6 +17,8 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, safeStringify } from '../utils';
+import { hasFinancialVisibility, hasPermission } from '../utils/permissions';
+import { toKobo } from '../modules/shared/folioSummary';
 import { errorService, ErrorSeverity } from '../services/errorService';
 import { format } from 'date-fns';
 import { safeFormatDate } from '../utils/dateUtils';
@@ -35,7 +37,7 @@ interface Notification {
 }
 
 export function Notifications() {
-  const { hotel, profile } = useAuth();
+  const { hotel, profile, customRoles } = useAuth();
   const { settings: liveSettings } = useSettings(hotel?.id);
   const navigate = useNavigate();
   const [notifications, setNotifications] = useState<Notification[]>([]);
@@ -81,12 +83,8 @@ export function Notifications() {
   useEffect(() => {
     if (!hotel?.id || !profile?.uid || !sendOverduePaymentAlerts) return;
     const isAuthorized =
-      profile.role === 'hotelAdmin' ||
-      profile.role === 'superAdmin' ||
-      profile.staffRole === 'admin' ||
-      profile.staffRole === 'manager' ||
-      profile.staffRole === 'accountant' ||
-      profile.staffRole === 'frontDesk';
+      hasFinancialVisibility(profile, customRoles) ||
+      hasPermission(profile, 'view_debt_ledger', customRoles);
     if (!isAuthorized) return;
 
     const todayKey = new Date().toISOString().slice(0, 10);
@@ -110,7 +108,7 @@ export function Notifications() {
         if (cancelled) return;
         const activeCount = debtSnap.docs.filter((d) => {
           const data = d.data() as any;
-          return Number(data?.remainingBalance ?? data?.amountOwed ?? 0) > 0.01;
+          return toKobo(Number(data?.remainingBalance ?? data?.amountOwed ?? 0)) > 0;
         }).length;
 
         try {
@@ -138,7 +136,7 @@ export function Notifications() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [hotel?.id, profile?.uid, profile?.role, profile?.staffRole, sendOverduePaymentAlerts]);
+  }, [hotel?.id, profile, customRoles, sendOverduePaymentAlerts]);
 
   const markAsRead = async (id: string) => {
     if (!hotel?.id) return;

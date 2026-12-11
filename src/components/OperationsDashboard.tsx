@@ -4,6 +4,7 @@ import { db, handleFirestoreError } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { Reservation, Room, RoomBlocking, RoomType, OperationType, LedgerEntry, CorporateRate } from '../types';
 import { cn, formatCurrency, exportToCSV } from '../utils';
+import { isPMSModuleAssigned, hasAnyPermission } from '../utils/permissions';
 import { exportTableToPDF } from '../utils/pdfExport';
 import { printDocument } from '../utils/printUtils';
 import { 
@@ -88,6 +89,20 @@ export function OperationsDashboard() {
   const [dateFilter, setDateFilter] = useState<{ start: string; end: string }>({ start: '', end: '' });
   const [searchTerm, setSearchTerm] = useState('');
   const [opView, setOpView] = useState<'flow' | 'room_status' | 'breakfast' | 'dss'>('flow');
+  const canViewRoomGridTab = isPMSModuleAssigned(profile, 'room_status', customRoles, hotelWithCatalog);
+  const canViewBreakfastTab = isPMSModuleAssigned(profile, 'breakfast_list', customRoles, hotelWithCatalog);
+  const canViewDssTab = isPMSModuleAssigned(profile, 'dss_report', customRoles, hotelWithCatalog);
+  const canQuickCheckIn = hasAnyPermission(profile, ['check_in_guests', 'create_reservations', 'access_front_desk'], customRoles);
+
+  useEffect(() => {
+    if (
+      (opView === 'room_status' && !canViewRoomGridTab) ||
+      (opView === 'breakfast' && !canViewBreakfastTab) ||
+      (opView === 'dss' && !canViewDssTab)
+    ) {
+      setOpView('flow');
+    }
+  }, [opView, canViewRoomGridTab, canViewBreakfastTab, canViewDssTab]);
   const [activeTab, setActiveTab] = useState<'arrivals' | 'checkins' | 'due_checkouts' | 'checkouts' | 'inhouse'>('due_checkouts');
   const [selectedFolioRes, setSelectedFolioRes] = useState<Reservation | null>(null);
   const [currentMonth, setCurrentMonth] = useState<Date>(new Date());
@@ -859,39 +874,45 @@ export function OperationsDashboard() {
               <Calendar size={14} className="shrink-0" />
               <span>Daily Movements</span>
             </button>
-            <button
-              type="button"
-              onClick={() => setOpView('room_status')}
-              className={cn(
-                "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
-                opView === 'room_status' ? "bg-emerald-500 text-black shadow-sm" : "text-zinc-400 hover:text-zinc-100"
-              )}
-            >
-              <LayoutGrid size={14} className="shrink-0" />
-              <span>Room Grid</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setOpView('breakfast')}
-              className={cn(
-                "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
-                opView === 'breakfast' ? "bg-emerald-500 text-black shadow-sm" : "text-zinc-400 hover:text-zinc-100"
-              )}
-            >
-              <Coffee size={14} className="shrink-0" />
-              <span>Breakfast List</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setOpView('dss')}
-              className={cn(
-                "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
-                opView === 'dss' ? "bg-emerald-500 text-black shadow-sm" : "text-zinc-400 hover:text-zinc-100"
-              )}
-            >
-              <FileText size={14} className="shrink-0" />
-              <span>DSS Report</span>
-            </button>
+            {canViewRoomGridTab && (
+              <button
+                type="button"
+                onClick={() => setOpView('room_status')}
+                className={cn(
+                  "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
+                  opView === 'room_status' ? "bg-emerald-500 text-black shadow-sm" : "text-zinc-400 hover:text-zinc-100"
+                )}
+              >
+                <LayoutGrid size={14} className="shrink-0" />
+                <span>Room Grid</span>
+              </button>
+            )}
+            {canViewBreakfastTab && (
+              <button
+                type="button"
+                onClick={() => setOpView('breakfast')}
+                className={cn(
+                  "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
+                  opView === 'breakfast' ? "bg-emerald-500 text-black shadow-sm" : "text-zinc-400 hover:text-zinc-100"
+                )}
+              >
+                <Coffee size={14} className="shrink-0" />
+                <span>Breakfast List</span>
+              </button>
+            )}
+            {canViewDssTab && (
+              <button
+                type="button"
+                onClick={() => setOpView('dss')}
+                className={cn(
+                  "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0",
+                  opView === 'dss' ? "bg-emerald-500 text-black shadow-sm" : "text-zinc-400 hover:text-zinc-100"
+                )}
+              >
+                <FileText size={14} className="shrink-0" />
+                <span>DSS Report</span>
+              </button>
+            )}
           </div>
 
           {occupancyAlerts.length > 0 && (
@@ -1056,19 +1077,19 @@ export function OperationsDashboard() {
         </div>
       </div>
 
-      {opView === 'room_status' && (
+      {opView === 'room_status' && canViewRoomGridTab && (
         <div className="space-y-6">
           <RoomStatusDashboard />
         </div>
       )}
 
-      {opView === 'breakfast' && (
+      {opView === 'breakfast' && canViewBreakfastTab && (
         <div className="space-y-6">
           <BreakfastList />
         </div>
       )}
 
-      {opView === 'dss' && (
+      {opView === 'dss' && canViewDssTab && (
         <div className="space-y-6">
           <DSSGuestReport />
         </div>
@@ -2232,70 +2253,74 @@ export function OperationsDashboard() {
       )}
 
       {/* Quick Check-in Floating Action Button (FAB) - Draggable & Floatable */}
-      <motion.div
-        drag
-        dragMomentum={false}
-        dragElastic={0.08}
-        dragConstraints={dragBounds}
-        whileDrag={{ scale: 1.05, cursor: 'grabbing', zIndex: 60 }}
-        whileHover={{ scale: 1.02 }}
-        onDragStart={() => {
-          isFabDraggingRef.current = true;
-        }}
-        onDragEnd={() => {
-          setTimeout(() => {
-            isFabDraggingRef.current = false;
-          }, 120);
-        }}
-        className="fixed bottom-5 right-4 sm:bottom-6 sm:right-6 z-40 touch-none select-none pb-[env(safe-area-inset-bottom,0px)]"
-      >
-        <button
-          type="button"
-          onClick={() => {
-            if (isFabDraggingRef.current) return;
-            setQuickCheckInInitialRes(null);
-            setShowQuickCheckIn(true);
-          }}
-          className="flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2.5 sm:py-3 min-h-[46px] rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-zinc-950 font-black shadow-2xl shadow-emerald-950/80 hover:shadow-emerald-500/30 border border-emerald-300/50 transition-shadow duration-150 active:scale-95 group tracking-tight cursor-grab active:cursor-grabbing"
-          title="Quick Check-in: Click to open, or drag anywhere to reposition"
-          aria-label="Quick Check-in (Draggable)"
-        >
-          <div 
-            className="flex items-center text-zinc-950/40 group-hover:text-zinc-950/80 transition-colors -ml-1 pr-0.5 cursor-grab active:cursor-grabbing"
-            title="Drag to reposition"
+      {canQuickCheckIn && (
+        <>
+          <motion.div
+            drag
+            dragMomentum={false}
+            dragElastic={0.08}
+            dragConstraints={dragBounds}
+            whileDrag={{ scale: 1.05, cursor: 'grabbing', zIndex: 60 }}
+            whileHover={{ scale: 1.02 }}
+            onDragStart={() => {
+              isFabDraggingRef.current = true;
+            }}
+            onDragEnd={() => {
+              setTimeout(() => {
+                isFabDraggingRef.current = false;
+              }, 120);
+            }}
+            className="fixed bottom-5 right-4 sm:bottom-6 sm:right-6 z-40 touch-none select-none pb-[env(safe-area-inset-bottom,0px)]"
           >
-            <GripVertical size={16} className="stroke-[2.5]" />
-          </div>
-          <div className="p-1 rounded-full bg-zinc-950/15 group-hover:bg-zinc-950/25 transition-colors">
-            <LogIn size={16} className="text-zinc-950 stroke-[2.5]" />
-          </div>
-          <span className="text-xs sm:text-sm font-black uppercase tracking-wider">Quick Check-in</span>
-          {arrivals.length > 0 && (
-            <span className="ml-0.5 px-1.5 sm:px-2 py-0.5 text-[10px] sm:text-xs font-black rounded-full bg-zinc-950 text-emerald-400 border border-zinc-800 shadow-sm animate-pulse">
-              {arrivals.length}
-            </span>
-          )}
-        </button>
-      </motion.div>
+            <button
+              type="button"
+              onClick={() => {
+                if (isFabDraggingRef.current) return;
+                setQuickCheckInInitialRes(null);
+                setShowQuickCheckIn(true);
+              }}
+              className="flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2.5 sm:py-3 min-h-[46px] rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-zinc-950 font-black shadow-2xl shadow-emerald-950/80 hover:shadow-emerald-500/30 border border-emerald-300/50 transition-shadow duration-150 active:scale-95 group tracking-tight cursor-grab active:cursor-grabbing"
+              title="Quick Check-in: Click to open, or drag anywhere to reposition"
+              aria-label="Quick Check-in (Draggable)"
+            >
+              <div 
+                className="flex items-center text-zinc-950/40 group-hover:text-zinc-950/80 transition-colors -ml-1 pr-0.5 cursor-grab active:cursor-grabbing"
+                title="Drag to reposition"
+              >
+                <GripVertical size={16} className="stroke-[2.5]" />
+              </div>
+              <div className="p-1 rounded-full bg-zinc-950/15 group-hover:bg-zinc-950/25 transition-colors">
+                <LogIn size={16} className="text-zinc-950 stroke-[2.5]" />
+              </div>
+              <span className="text-xs sm:text-sm font-black uppercase tracking-wider">Quick Check-in</span>
+              {arrivals.length > 0 && (
+                <span className="ml-0.5 px-1.5 sm:px-2 py-0.5 text-[10px] sm:text-xs font-black rounded-full bg-zinc-950 text-emerald-400 border border-zinc-800 shadow-sm animate-pulse">
+                  {arrivals.length}
+                </span>
+              )}
+            </button>
+          </motion.div>
 
-      {showQuickCheckIn && (
-        <QuickCheckInModal
-          isOpen={showQuickCheckIn}
-          onClose={() => {
-            setShowQuickCheckIn(false);
-            setQuickCheckInInitialRes(null);
-          }}
-          reservations={reservations}
-          rooms={rooms}
-          roomBlockings={roomBlockings}
-          roomTypes={roomTypes}
-          hotel={hotel}
-          profile={profile}
-          customRoles={customRoles}
-          currency={currency}
-          exchangeRate={exchangeRate}
-          initialSelectedReservation={quickCheckInInitialRes}
-        />
+          {showQuickCheckIn && (
+            <QuickCheckInModal
+              isOpen={showQuickCheckIn}
+              onClose={() => {
+                setShowQuickCheckIn(false);
+                setQuickCheckInInitialRes(null);
+              }}
+              reservations={reservations}
+              rooms={rooms}
+              roomBlockings={roomBlockings}
+              roomTypes={roomTypes}
+              hotel={hotel}
+              profile={profile}
+              customRoles={customRoles}
+              currency={currency}
+              exchangeRate={exchangeRate}
+              initialSelectedReservation={quickCheckInInitialRes}
+            />
+          )}
+        </>
       )}
       {/* Hidden Printable Quick Stats & Daily Operations Summary Sheet */}
       <div

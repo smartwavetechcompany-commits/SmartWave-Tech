@@ -297,6 +297,54 @@ service cloud.firestore {
       );
     }
 
+    function canManagePromotions(hotelId) {
+      let data = getUserData();
+      let roleId = data != null ? data.get('customRoleId', '') : '';
+      let hasCustomRoleDoc = roleId is string && roleId != '' && exists(/databases/$(database)/documents/hotels/$(hotelId)/customRoles/$(roleId));
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        isStrictHotelAdminOf(hotelId) ||
+        (sameHotel(hotelId) && data != null &&
+         data.role != "guest" && data.role != "corporate" &&
+         data.get('status', 'active') != "suspended" &&
+         data.get('status', 'active') != "inactive" && (
+          hasCustomRoleDoc
+            ? customRoleHasPermission(hotelId, roleId, 'manage_promotions')
+            : (
+                (data.get('permissions', []) is list && data.get('permissions', []).hasAny(['manage_promotions', 'all'])) ||
+                (data.permissions == null && (data.get('staffRole', '') == 'manager' || data.role == 'manager'))
+              )
+        ))
+      );
+    }
+
+    function canManageRoomsAndRates(hotelId) {
+      let data = getUserData();
+      let roleId = data != null ? data.get('customRoleId', '') : '';
+      let hasCustomRoleDoc = roleId is string && roleId != '' && exists(/databases/$(database)/documents/hotels/$(hotelId)/customRoles/$(roleId));
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        isStrictHotelAdminOf(hotelId) ||
+        (sameHotel(hotelId) && data != null &&
+         data.role != "guest" && data.role != "corporate" &&
+         data.get('status', 'active') != "suspended" &&
+         data.get('status', 'active') != "inactive" && (
+          hasCustomRoleDoc
+            ? (customRoleHasPermission(hotelId, roleId, 'manage_rooms') ||
+               customRoleHasPermission(hotelId, roleId, 'delete_rooms') ||
+               customRoleHasPermission(hotelId, roleId, 'create_rates') ||
+               customRoleHasPermission(hotelId, roleId, 'edit_rates') ||
+               customRoleHasPermission(hotelId, roleId, 'delete_rates') ||
+               customRoleHasPermission(hotelId, roleId, 'edit_hotel_settings') ||
+               customRoleHasPermission(hotelId, roleId, 'edit_settings'))
+            : (
+                (data.get('permissions', []) is list && data.get('permissions', []).hasAny(['manage_rooms', 'delete_rooms', 'create_rates', 'edit_rates', 'delete_rates', 'edit_hotel_settings', 'edit_settings', 'all'])) ||
+                (data.permissions == null && (data.get('staffRole', '') == 'manager' || data.role == 'manager'))
+              )
+        ))
+      );
+    }
+
     function canViewCityLedger(hotelId) {
       let data = getUserData();
       let roleId = data != null ? data.get('customRoleId', '') : '';
@@ -647,14 +695,16 @@ service cloud.firestore {
         allow delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId);
       }
 
-      // Outstanding Debt Ledger (AR) and guest balances (strict tenant isolation)
+      // Outstanding Debt Ledger (AR) and guest balances (strict tenant isolation; deletion restricted to Hotel Admin / void perm)
       match /outstanding_debt_ledger/{debtId} {
-        allow read, create, update, delete: if isSuperAdmin() || isStaffOf(hotelId) || isHotelAdminUID(hotelId);
+        allow read, create, update: if isSuperAdmin() || isStaffOf(hotelId) || isHotelAdminUID(hotelId);
+        allow delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId) || canVoidLedgerEntry(hotelId);
       }
 
-      // Financial transaction records & summaries (strict tenant isolation)
+      // Financial transaction records & summaries (strict tenant isolation; deletion restricted to Hotel Admin / void perm)
       match /finance/{docId} {
-        allow read, create, update, delete: if isSuperAdmin() || isStaffOf(hotelId) || isHotelAdminUID(hotelId);
+        allow read, create, update: if isSuperAdmin() || isStaffOf(hotelId) || isHotelAdminUID(hotelId);
+        allow delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId) || canVoidLedgerEntry(hotelId);
       }
 
       // Staff account activation and password reset tokens for this property
@@ -670,9 +720,8 @@ service cloud.firestore {
       // Promotional campaigns and discount codes
       match /promotions/{promoId} {
         allow read: if isSuperAdmin() || isStaffOf(hotelId) || sameHotel(hotelId);
-        allow create, delete: if isSuperAdmin() || (sameHotel(hotelId) && (isHotelAdmin() || isAdmin()));
-        allow update: if isSuperAdmin() || 
-                         (sameHotel(hotelId) && (isHotelAdmin() || isAdmin())) ||
+        allow create, delete: if canManagePromotions(hotelId);
+        allow update: if canManagePromotions(hotelId) ||
                          (sameHotel(hotelId) && isStaffOf(hotelId) && 
                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount', 'redemptions', 'updatedAt', 'updatedBy']));
       }
@@ -708,12 +757,13 @@ service cloud.firestore {
           ]) ||
           canBlockRestaurantPosting(hotelId)
         );
-        allow delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId) || isStaffOf(hotelId);
+        allow delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId) || canManageRoomsAndRates(hotelId);
       }
 
       // Rate Configurations (Room Pricing & Seasonal Rates)
       match /rate_configurations/{configId} {
-        allow read, create, update, delete: if isSuperAdmin() || isStaffOf(hotelId) || isHotelAdminUID(hotelId);
+        allow read: if isSuperAdmin() || isStaffOf(hotelId) || isHotelAdminUID(hotelId);
+        allow create, update, delete: if canManageRoomsAndRates(hotelId);
       }
 
       // Guest Account Deposit Transactions: Enforce deposit_guest_account RBAC on creating new deposit entries

@@ -1134,7 +1134,8 @@ export function CorporateFolio({ account, onClose, initialTab = 'overview' }: Co
                         <input
                           required
                           type="number"
-                          min="1"
+                          min="0.01"
+                          step="0.01"
                           value={chargeData.amount}
                           onChange={(e) => setChargeData({ ...chargeData, amount: Number(e.target.value) })}
                           className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-2 text-zinc-50 focus:outline-none focus:border-emerald-500/50"

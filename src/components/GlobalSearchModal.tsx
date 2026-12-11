@@ -25,6 +25,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { createPortal } from 'react-dom';
 import { cn, formatCurrency } from '../utils';
+import { hasPermission } from '../utils/permissions';
 import { safeFormatDate } from '../utils/dateUtils';
 import { Guest, Reservation, Room } from '../types';
 
@@ -50,7 +51,11 @@ interface SearchResultItem {
 
 export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: GlobalSearchModalProps) {
   const navigate = useNavigate();
-  const { hotel, profile, currency, exchangeRate } = useAuth();
+  const { hotel, profile, customRoles, currency, exchangeRate } = useAuth();
+  const canSearchGuests = hasPermission(profile, 'view_guests', customRoles);
+  const canSearchReservations = hasPermission(profile, 'view_reservations', customRoles);
+  const canSearchRooms = hasPermission(profile, 'view_rooms', customRoles);
+  const hasAnySearchAccess = canSearchGuests || canSearchReservations || canSearchRooms;
   const [searchTerm, setSearchTerm] = useState(initialQuery);
   const [activeTab, setActiveTab] = useState<SearchCategory>('all');
   const [isLoading, setIsLoading] = useState(false);
@@ -92,7 +97,7 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
     if (!isOpen || !hotel?.id) return;
 
     const term = searchTerm.trim().toLowerCase();
-    if (!term) {
+    if (!term || !hasAnySearchAccess) {
       setGuests([]);
       setReservations([]);
       setRooms([]);
@@ -105,11 +110,11 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
       try {
         const hotelId = hotel.id;
 
-        // Query collections in parallel with generous limits for client-side multi-field filtering
+        // Query permitted collections in parallel with generous limits for client-side multi-field filtering
         const [guestsSnap, resSnap, roomsSnap] = await Promise.all([
-          getDocs(query(collection(db, 'hotels', hotelId, 'guests'), limit(80))),
-          getDocs(query(collection(db, 'hotels', hotelId, 'reservations'), limit(80))),
-          getDocs(query(collection(db, 'hotels', hotelId, 'rooms'), limit(80)))
+          canSearchGuests ? getDocs(query(collection(db, 'hotels', hotelId, 'guests'), limit(80))) : Promise.resolve({ docs: [] } as any),
+          canSearchReservations ? getDocs(query(collection(db, 'hotels', hotelId, 'reservations'), limit(80))) : Promise.resolve({ docs: [] } as any),
+          canSearchRooms ? getDocs(query(collection(db, 'hotels', hotelId, 'rooms'), limit(80))) : Promise.resolve({ docs: [] } as any)
         ]);
 
         const allGuests = guestsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Guest));
@@ -162,12 +167,12 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
     }, 120);
 
     return () => clearTimeout(timer);
-  }, [searchTerm, isOpen, hotel?.id]);
+  }, [searchTerm, isOpen, hotel?.id, canSearchGuests, canSearchReservations, canSearchRooms, hasAnySearchAccess]);
 
   // Transform raw items into unified list items
   const unifiedItems: SearchResultItem[] = [];
 
-  if (activeTab === 'all' || activeTab === 'guests') {
+  if (canSearchGuests && (activeTab === 'all' || activeTab === 'guests')) {
     guests.forEach(g => {
       unifiedItems.push({
         id: `guest-${g.id}`,
@@ -183,7 +188,7 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
     });
   }
 
-  if (activeTab === 'all' || activeTab === 'reservations') {
+  if (canSearchReservations && (activeTab === 'all' || activeTab === 'reservations')) {
     reservations.forEach(r => {
       let variant: SearchResultItem['statusVariant'] = 'info';
       if (r.status === 'checked_in') variant = 'success';
@@ -207,7 +212,7 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
     });
   }
 
-  if (activeTab === 'all' || activeTab === 'rooms') {
+  if (canSearchRooms && (activeTab === 'all' || activeTab === 'rooms')) {
     rooms.forEach(rm => {
       let variant: SearchResultItem['statusVariant'] = 'neutral';
       if (rm.status === 'clean') variant = 'success';
@@ -380,71 +385,77 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
             )}
           </button>
 
-          <button
-            type="button"
-            onClick={() => { setActiveTab('guests'); setSelectedIndex(0); }}
-            className={cn(
-              "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer",
-              activeTab === 'guests'
-                ? "bg-emerald-500 text-black shadow-sm"
-                : "bg-zinc-800/60 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
-            )}
-          >
-            <Users size={13} />
-            <span>Guests</span>
-            {searchTerm.trim() && (
-              <span className={cn(
-                "px-1.5 py-0.2 rounded-full text-[10px] font-mono",
-                activeTab === 'guests' ? "bg-black/20 text-black font-black" : "bg-zinc-700 text-zinc-300"
-              )}>
-                {guests.length}
-              </span>
-            )}
-          </button>
+          {canSearchGuests && (
+            <button
+              type="button"
+              onClick={() => { setActiveTab('guests'); setSelectedIndex(0); }}
+              className={cn(
+                "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer",
+                activeTab === 'guests'
+                  ? "bg-emerald-500 text-black shadow-sm"
+                  : "bg-zinc-800/60 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
+              )}
+            >
+              <Users size={13} />
+              <span>Guests</span>
+              {searchTerm.trim() && (
+                <span className={cn(
+                  "px-1.5 py-0.2 rounded-full text-[10px] font-mono",
+                  activeTab === 'guests' ? "bg-black/20 text-black font-black" : "bg-zinc-700 text-zinc-300"
+                )}>
+                  {guests.length}
+                </span>
+              )}
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => { setActiveTab('reservations'); setSelectedIndex(0); }}
-            className={cn(
-              "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer",
-              activeTab === 'reservations'
-                ? "bg-emerald-500 text-black shadow-sm"
-                : "bg-zinc-800/60 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
-            )}
-          >
-            <Calendar size={13} />
-            <span>Reservations</span>
-            {searchTerm.trim() && (
-              <span className={cn(
-                "px-1.5 py-0.2 rounded-full text-[10px] font-mono",
-                activeTab === 'reservations' ? "bg-black/20 text-black font-black" : "bg-zinc-700 text-zinc-300"
-              )}>
-                {reservations.length}
-              </span>
-            )}
-          </button>
+          {canSearchReservations && (
+            <button
+              type="button"
+              onClick={() => { setActiveTab('reservations'); setSelectedIndex(0); }}
+              className={cn(
+                "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer",
+                activeTab === 'reservations'
+                  ? "bg-emerald-500 text-black shadow-sm"
+                  : "bg-zinc-800/60 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
+              )}
+            >
+              <Calendar size={13} />
+              <span>Reservations</span>
+              {searchTerm.trim() && (
+                <span className={cn(
+                  "px-1.5 py-0.2 rounded-full text-[10px] font-mono",
+                  activeTab === 'reservations' ? "bg-black/20 text-black font-black" : "bg-zinc-700 text-zinc-300"
+                )}>
+                  {reservations.length}
+                </span>
+              )}
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => { setActiveTab('rooms'); setSelectedIndex(0); }}
-            className={cn(
-              "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer",
-              activeTab === 'rooms'
-                ? "bg-emerald-500 text-black shadow-sm"
-                : "bg-zinc-800/60 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
-            )}
-          >
-            <Bed size={13} />
-            <span>Rooms</span>
-            {searchTerm.trim() && (
-              <span className={cn(
-                "px-1.5 py-0.2 rounded-full text-[10px] font-mono",
-                activeTab === 'rooms' ? "bg-black/20 text-black font-black" : "bg-zinc-700 text-zinc-300"
-              )}>
-                {rooms.length}
-              </span>
-            )}
-          </button>
+          {canSearchRooms && (
+            <button
+              type="button"
+              onClick={() => { setActiveTab('rooms'); setSelectedIndex(0); }}
+              className={cn(
+                "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer",
+                activeTab === 'rooms'
+                  ? "bg-emerald-500 text-black shadow-sm"
+                  : "bg-zinc-800/60 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
+              )}
+            >
+              <Bed size={13} />
+              <span>Rooms</span>
+              {searchTerm.trim() && (
+                <span className={cn(
+                  "px-1.5 py-0.2 rounded-full text-[10px] font-mono",
+                  activeTab === 'rooms' ? "bg-black/20 text-black font-black" : "bg-zinc-700 text-zinc-300"
+                )}>
+                  {rooms.length}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         {/* Results Body */}
@@ -452,7 +463,17 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
           ref={listRef}
           className="flex-1 overflow-y-auto p-2 sm:p-3 space-y-1 custom-scrollbar min-h-[220px]"
         >
-          {!searchTerm.trim() ? (
+          {!hasAnySearchAccess ? (
+            <div className="py-12 px-4 text-center">
+              <div className="w-12 h-12 rounded-2xl bg-zinc-800/60 border border-zinc-700/50 flex items-center justify-center mx-auto mb-3 text-zinc-400">
+                <ShieldAlert size={22} className="text-amber-500" />
+              </div>
+              <h4 className="text-sm font-bold text-zinc-200">Search Access Restricted</h4>
+              <p className="text-xs text-zinc-500 mt-1 max-w-sm mx-auto">
+                Your assigned permissions do not include viewing guests, reservations, or rooms.
+              </p>
+            </div>
+          ) : !searchTerm.trim() ? (
             <div className="py-12 px-4 text-center">
               <div className="w-12 h-12 rounded-2xl bg-zinc-800/60 border border-zinc-700/50 flex items-center justify-center mx-auto mb-3 text-zinc-400">
                 <Search size={22} className="text-emerald-500" />
@@ -462,9 +483,9 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
                 Type any guest name, phone number, room number (e.g. 101), or reservation reference to instantly find records across the system.
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 mt-4 text-[11px] text-zinc-400">
-                <span className="bg-zinc-800/80 px-2 py-1 rounded-md border border-zinc-700/60">Guests by Name or Phone</span>
-                <span className="bg-zinc-800/80 px-2 py-1 rounded-md border border-zinc-700/60">Rooms by Number or Type</span>
-                <span className="bg-zinc-800/80 px-2 py-1 rounded-md border border-zinc-700/60">Live Reservations & Dates</span>
+                {canSearchGuests && <span className="bg-zinc-800/80 px-2 py-1 rounded-md border border-zinc-700/60">Guests by Name or Phone</span>}
+                {canSearchRooms && <span className="bg-zinc-800/80 px-2 py-1 rounded-md border border-zinc-700/60">Rooms by Number or Type</span>}
+                {canSearchReservations && <span className="bg-zinc-800/80 px-2 py-1 rounded-md border border-zinc-700/60">Live Reservations & Dates</span>}
               </div>
             </div>
           ) : unifiedItems.length === 0 && !isLoading ? (

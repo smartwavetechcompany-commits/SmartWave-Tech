@@ -4,7 +4,7 @@ import { calculateReservationAccount } from './financialUtils';
 import { calculateStayDuration, StayDuration, getGracePeriodInfo } from './dateUtils';
 import { calculateBookedRoomTotal, hasReservationRoomTransfer, resolveLegacyOriginalRate, resolveOverstayNightlyRate } from './rateSnapshot';
 import { isPostedPenaltyLedgerEntry } from './policyUtils';
-import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
+import { computeFolioSummary, isRateAdjustmentEntry, isSettledKobo, round2, roundHalfUp, sumKobo, toKobo } from '../modules/shared/folioSummary';
 import { withEffectiveReservationTaxes } from './taxSnapshot';
 
 /**
@@ -130,7 +130,7 @@ export class BillingEngine {
     const duration = this.calculateStay(res, hotel, currentTime);
     const roomRate = this.getOverstayNightlyRate(res, hotel, options?.ledgerEntries);
 
-    return Number((roomRate * duration.overstayNights).toFixed(2));
+    return round2(roomRate * duration.overstayNights);
   }
 
   /**
@@ -139,13 +139,15 @@ export class BillingEngine {
   static calculateExtraServices(res: Reservation, ledgerEntries?: LedgerEntry[]): number {
     if (ledgerEntries) {
       // Incidentals are debits that are not room rate, overstay charges, or taxes
-      return ledgerEntries
-        .filter(e => e.type === 'debit' && e.category !== 'room' && e.category !== 'tax' && e.category !== 'refund' && e.chargeType !== 'room_rate' && e.chargeType !== 'overstay')
-        .reduce((acc, e) => acc + e.amount, 0);
+      return sumKobo(
+        ledgerEntries
+          .filter(e => e.type === 'debit' && e.category !== 'room' && e.category !== 'tax' && e.category !== 'refund' && e.chargeType !== 'room_rate' && e.chargeType !== 'overstay')
+          .map(e => Number(e.amount) || 0)
+      );
     }
     // Fallback: Estimate extra charges from original reservation amounts if ledger is not yet populated
     const baseRoom = this.calculateRoomCharges(res);
-    return Math.max(0, (res.totalAmount || 0) - baseRoom);
+    return round2(Math.max(0, (res.totalAmount || 0) - baseRoom));
   }
 
   /**
@@ -185,7 +187,7 @@ export class BillingEngine {
       amount = subtotal * (taxRate / 100);
     }
 
-    return { amount: Number(amount.toFixed(2)), isInclusive: taxInclusive, rate: taxRate };
+    return { amount: round2(amount), isInclusive: taxInclusive, rate: taxRate };
   }
 
   /**
@@ -208,7 +210,7 @@ export class BillingEngine {
       amount = subtotal * (serviceChargeRate / 100);
     }
 
-    return { amount: Number(amount.toFixed(2)), isInclusive: serviceChargeInclusive, rate: serviceChargeRate };
+    return { amount: round2(amount), isInclusive: serviceChargeInclusive, rate: serviceChargeRate };
   }
 
   /**
@@ -426,33 +428,33 @@ export class BillingEngine {
       totalRefunds = 0;
     }
 
-    const overstayGross = Number(((stayDuration.overstayNights > 0 && res.autoNightDeduction !== false) ? (overstayNightlyRate * stayDuration.overstayNights) : 0).toFixed(2));
-    baseRoomGross = Number(baseRoomGross.toFixed(2));
-    ancillaryTotal = Number(ancillaryTotal.toFixed(2));
-    totalGrossRate = Number((baseRoomGross + overstayGross + ancillaryTotal).toFixed(2));
-    inclusiveTaxTotal = Number(inclusiveTaxTotal.toFixed(2));
-    exclusiveTaxTotal = Number(exclusiveTaxTotal.toFixed(2));
-    totalTaxAmount = Number(totalTaxAmount.toFixed(2));
-    totalCharges = Number(totalCharges.toFixed(2));
-    totalPayments = Number(totalPayments.toFixed(2));
-    totalRefunds = Number(totalRefunds.toFixed(2));
+    const overstayGross = round2((stayDuration.overstayNights > 0 && res.autoNightDeduction !== false) ? (overstayNightlyRate * stayDuration.overstayNights) : 0);
+    baseRoomGross = round2(baseRoomGross);
+    ancillaryTotal = round2(ancillaryTotal);
+    totalGrossRate = round2(baseRoomGross + overstayGross + ancillaryTotal);
+    inclusiveTaxTotal = round2(inclusiveTaxTotal);
+    exclusiveTaxTotal = round2(exclusiveTaxTotal);
+    totalTaxAmount = round2(totalTaxAmount);
+    totalCharges = round2(totalCharges);
+    totalPayments = round2(totalPayments);
+    totalRefunds = round2(totalRefunds);
 
-    const netPayments = Math.max(0, totalPayments - totalRefunds);
+    const netPayments = round2(Math.max(0, totalPayments - totalRefunds));
     const rawBalance = totalCharges - netPayments;
-    const outstandingBalance = Number(rawBalance.toFixed(2));
+    const outstandingBalance = round2(rawBalance);
     const netAmountDue = Math.max(0, outstandingBalance);
     const creditBalance = Math.max(0, -outstandingBalance);
 
     let accountStatus: FolioBreakdown['tier3']['accountStatus'] = 'ZERO_BALANCE';
-    if (outstandingBalance > 0.01) {
+    if (toKobo(outstandingBalance) > 0) {
       accountStatus = 'OUTSTANDING';
-    } else if (outstandingBalance < -0.01) {
+    } else if (toKobo(outstandingBalance) < 0) {
       accountStatus = 'OVERPAID';
     } else {
       accountStatus = 'SETTLED';
     }
 
-    const overstayCharge = Number((overstayNightlyRate * stayDuration.overstayNights).toFixed(2));
+    const overstayCharge = round2(overstayNightlyRate * stayDuration.overstayNights);
     const isOverstaying = res.status === 'checked_in' && stayDuration.overstayNights > 0;
 
     return {
@@ -633,9 +635,9 @@ export class BillingEngine {
     }
 
     if (roundTotals) {
-      grandTotal = Math.round(grandTotal * factor) / factor;
-      taxAmount = Math.round(taxAmount * factor) / factor;
-      serviceChargeAmount = Math.round(serviceChargeAmount * factor) / factor;
+      grandTotal = roundHalfUp(grandTotal, precision);
+      taxAmount = roundHalfUp(taxAmount, precision);
+      serviceChargeAmount = roundHalfUp(serviceChargeAmount, precision);
     }
 
     // 8. Payments
@@ -821,26 +823,26 @@ export function getReservationLiveBalance(
 
   // 2. If reservation is checked out and has a recorded ledger balance, use it if non-zero or if account is also settled
   if (res.status === 'checked_out') {
-    if (res.ledgerBalance !== undefined && Math.abs(res.ledgerBalance) > 0.01) {
-      return Number(res.ledgerBalance.toFixed(2));
+    if (res.ledgerBalance !== undefined && !isSettledKobo(res.ledgerBalance)) {
+      return round2(res.ledgerBalance);
     }
     return account.outstandingBalance;
   }
 
   // 3. For active stays (checked_in, pending, etc.):
   // If res.ledgerBalance is set to a non-zero value, use it if explicit; otherwise use account.outstandingBalance
-  if (res.ledgerBalance !== undefined && Math.abs(res.ledgerBalance) > 0.01) {
-    return Number(res.ledgerBalance.toFixed(2));
+  if (res.ledgerBalance !== undefined && !isSettledKobo(res.ledgerBalance)) {
+    return round2(res.ledgerBalance);
   }
 
   // 4. If reservation is marked paid or paidAmount covers totalAmount, debt is completely settled:
   if (
     res.paymentStatus === 'paid' || 
     res.financialStatus === 'SETTLED' || 
-    ((res.totalAmount || 0) > 0 && (res.paidAmount || 0) >= (res.totalAmount || 0) - 0.01)
+    (toKobo(res.totalAmount || 0) > 0 && toKobo(res.paidAmount || 0) >= toKobo(res.totalAmount || 0))
   ) {
-    if (res.ledgerBalance !== undefined && Math.abs(res.ledgerBalance) > 0.01) {
-      return Number(res.ledgerBalance.toFixed(2));
+    if (res.ledgerBalance !== undefined && !isSettledKobo(res.ledgerBalance)) {
+      return round2(res.ledgerBalance);
     }
     return 0;
   }

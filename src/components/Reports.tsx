@@ -27,9 +27,10 @@ import {
 import { BreakfastList } from './BreakfastList';
 import { DSSGuestReport } from './DSSGuestReport';
 import { cn, formatCurrency, safeStringify, sanitizeExportValue } from '../utils';
+import { round2, toKobo, isSettledKobo } from '../modules/shared/folioSummary';
 import { printDocument } from '../utils/printUtils';
 import { isModuleEnabled } from '../utils/plans';
-import { hasPermission, hasFinancialVisibility } from '../utils/permissions';
+import { hasPermission, hasFinancialVisibility, isPMSModuleAssigned } from '../utils/permissions';
 import {
   calculateGuestFinancialPosition,
   reconcileFinanceRecords,
@@ -530,7 +531,7 @@ export function Reports() {
               Arrival: res.checkIn,
               Departure: res.checkOut,
               'Stay Duration': formatStayDuration(res.checkIn, res.checkOut, res.overstayNights || 0),
-              'Payment Status': res.paymentStatus ? res.paymentStatus.toUpperCase() : (bal <= 0.01 ? 'PAID' : 'UNPAID'),
+              'Payment Status': res.paymentStatus ? res.paymentStatus.toUpperCase() : (toKobo(bal) <= 0 ? 'PAID' : 'UNPAID'),
               Balance: bal,
               _id: res.id,
               _collection: 'reservations',
@@ -585,7 +586,7 @@ export function Reports() {
           const roomRateAdj = dayEntries
             .filter(e => isRateAdjustmentEntry(e))
             .reduce((acc, e) => acc + (e.type === 'debit' ? Number(e.amount) || 0 : -(Number(e.amount) || 0)), 0);
-          const roomRev = Number((roomDebits + roomRateAdj).toFixed(2));
+          const roomRev = round2(roomDebits + roomRateAdj);
 
           let fbRev = 0;
           let embeddedFnbTax = 0;
@@ -598,14 +599,14 @@ export function Reports() {
             fbRev += split.preTaxAmount;
             embeddedFnbTax += split.embeddedExclusiveTax;
           }
-          fbRev = Number(fbRev.toFixed(2));
+          fbRev = round2(fbRev);
 
           const postedTaxRev =
             dayEntries.filter(e => (e.category || '').toLowerCase().trim() === 'tax' && e.type === 'debit').reduce((acc, e) => acc + (Number(e.amount) || 0), 0) -
             dayEntries.filter(e => (e.category || '').toLowerCase().trim() === 'tax' && e.type === 'credit').reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
-          const taxRev = Number((postedTaxRev + embeddedFnbTax).toFixed(2));
+          const taxRev = round2(postedTaxRev + embeddedFnbTax);
 
-          const otherRev = Number(
+          const otherRev = round2(
             dayEntries
               .filter(e => {
                 if (isRateAdjustmentEntry(e) || e.type !== 'debit') return false;
@@ -613,14 +614,13 @@ export function Reports() {
                 return cat !== 'room' && !isFnbCat(cat) && !['tax', 'payment', 'refund', 'transfer', 'city_ledger'].includes(cat);
               })
               .reduce((acc, e) => acc + (Number(e.amount) || 0), 0)
-              .toFixed(2)
           );
 
           const paidCredits = dayEntries.filter(e => isActualPaymentLedgerEntry(e)).reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
           const refundDebits = dayEntries.filter(e => ['refund', 'payment'].includes((e.category || '').toLowerCase().trim()) && e.type === 'debit').reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
-          const paidCollected = Math.max(0, Number((paidCredits - refundDebits).toFixed(2)));
+          const paidCollected = Math.max(0, round2(paidCredits - refundDebits));
 
-          const totalExpected = Number((roomRev + fbRev + otherRev + taxRev).toFixed(2));
+          const totalExpected = round2(roomRev + fbRev + otherRev + taxRev);
 
           data.push({
             Date: dayStr,
@@ -630,7 +630,7 @@ export function Reports() {
             Taxes: taxRev,
             'Total Expected': totalExpected,
             'Actual Paid Collected': paidCollected,
-            'Outstanding Balance': Math.max(0, Number((totalExpected - paidCollected).toFixed(2)))
+            'Outstanding Balance': Math.max(0, round2(totalExpected - paidCollected))
           });
           curr = addDays(curr, 1);
         }
@@ -693,7 +693,7 @@ export function Reports() {
         return reservations
           .filter(res => {
             const bal = getReservationDisplaySummary(res).balance;
-            return res.status === 'checked_in' || (res.status === 'checked_out' && Math.abs(bal) > 0.01);
+            return res.status === 'checked_in' || (res.status === 'checked_out' && !isSettledKobo(bal));
           })
           .map(res => {
             const guest = guests.find(g => g.id === res.guestId);
@@ -953,9 +953,9 @@ export function Reports() {
             'Total Rooms': typeTotal,
             'Occupied Rooms': occupiedCount,
             'Occupancy %': ratio,
-            'Room Revenue': roomRev,
-            ADR: occupiedCount > 0 ? Math.round(roomRev / occupiedCount) : 0,
-            RevPAR: typeTotal > 0 ? Math.round(roomRev / typeTotal) : 0
+            'Room Revenue': round2(roomRev),
+            ADR: occupiedCount > 0 ? round2(roomRev / occupiedCount) : 0,
+            RevPAR: typeTotal > 0 ? round2(roomRev / typeTotal) : 0
           };
         });
       }
@@ -982,8 +982,8 @@ export function Reports() {
           'Booking Source': src,
           'Total Bookings': d.count,
           'Total Nights': d.nights,
-          'Total Revenue': d.revenue,
-          'Avg Booking Value': d.count > 0 ? Math.round(d.revenue / d.count) : 0
+          'Total Revenue': round2(d.revenue),
+          'Avg Booking Value': d.count > 0 ? round2(d.revenue / d.count) : 0
         }));
       }
       case 'countries': {
@@ -1111,7 +1111,8 @@ export function Reports() {
   };
 
   const formatForExport = (amount: number) => {
-    return `${currency} ${amount.toLocaleString()}`;
+    const val = round2(Number(amount) || 0);
+    return `${currency} ${val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   };
 
   const exportExcel = () => {
@@ -1212,6 +1213,9 @@ export function Reports() {
     if (settings?.restrictSensitiveReports && !['hotelAdmin', 'superAdmin'].includes(profile?.role || '') && profile?.staffRole !== 'manager') {
       if (['profit_loss', 'revenue_analysis', 'financial_ledger', 'expenses_detail', 'trial_balance', 'balance_sheet', 'net_income'].includes(r.id)) return false;
     }
+
+    if (r.id === 'breakfast_list' && !isPMSModuleAssigned(profile, 'breakfast_list', customRoles, hotel)) return false;
+    if (r.id === 'dss_guest_report' && !isPMSModuleAssigned(profile, 'dss_report', customRoles, hotel)) return false;
 
     if (settings?.allowRevenueAnalytics === false && ['revenue_analysis', 'profit_loss', 'daily_sales', 'monthly_sales', 'net_income'].includes(r.id)) return false;
     if (settings?.allowOccupancyAnalytics === false && ['occupancy_rate', 'occupancy', 'occupancy_ratio'].includes(r.id)) return false;
@@ -1403,7 +1407,7 @@ export function Reports() {
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke={isLight ? "#dce2eb" : "#27272a"} vertical={false} />
                   <XAxis dataKey="name" stroke={isLight ? "#64748b" : "#71717a"} fontSize={12} tickLine={false} axisLine={false} />
-                  <YAxis stroke={isLight ? "#64748b" : "#71717a"} fontSize={12} tickLine={false} axisLine={false} tickFormatter={(value) => currency === 'USD' ? `$${(value/exchangeRate).toFixed(0)}` : `₦${value.toLocaleString()}`} />
+                  <YAxis stroke={isLight ? "#64748b" : "#71717a"} fontSize={12} tickLine={false} axisLine={false} tickFormatter={(value) => currency === 'USD' ? `$${round2(value/exchangeRate).toFixed(2)}` : `₦${round2(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`} />
                   <Tooltip 
                     contentStyle={isLight
                       ? { backgroundColor: '#f8f9fb', border: '1px solid #cbd5e1', borderRadius: '8px', color: '#0f172a', boxShadow: '0 8px 20px rgba(15,23,42,0.08)' }
@@ -1464,13 +1468,13 @@ export function Reports() {
             <PostStaySurveys hotelId={hotel.id} currency={currency} exchangeRate={exchangeRate} />
           )}
 
-          {activeReport === 'breakfast_list' && (
+          {activeReport === 'breakfast_list' && isPMSModuleAssigned(profile, 'breakfast_list', customRoles, hotel) && (
             <div className="space-y-4">
               <BreakfastList />
             </div>
           )}
 
-          {activeReport === 'dss_guest_report' && (
+          {activeReport === 'dss_guest_report' && isPMSModuleAssigned(profile, 'dss_report', customRoles, hotel) && (
             <div className="space-y-4">
               <DSSGuestReport />
             </div>
@@ -1483,7 +1487,7 @@ export function Reports() {
             <h3 className="font-bold text-zinc-50 text-sm">{reportTypes.find(r => r.id === activeReport)?.label}</h3>
             <p className="text-[10px] text-zinc-500 font-medium">Detailed report: {dateRange.start} – {dateRange.end}</p>
           </div>
-          {(hotel?.settings?.reporting?.allowExports ?? true) && (hasPermission(profile, 'export_reports') || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
+          {(hotel?.settings?.reporting?.allowExports ?? true) && (hasPermission(profile, 'export_reports', customRoles) || profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
             <div className="flex gap-2">
               <button 
                 onClick={exportExcel}

@@ -47,27 +47,27 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
 
   const menuItems = [
     { icon: LayoutDashboard, label: t('sidebar.dashboard'), path: '/', capability: 'view_dashboard', module: 'dashboard', pmsModuleId: 'dashboard' },
-    { icon: Activity, label: 'Operations', path: '/operations', capability: 'access_front_desk', module: 'dashboard', pmsModuleId: 'reservations' },
+    { icon: Activity, label: 'Operations', path: '/operations', capability: 'view_operations', module: 'operations', pmsModuleId: 'operations' },
     { icon: CalendarDays, label: t('sidebar.calendar'), path: '/front-desk', capability: 'access_front_desk', module: 'frontDesk', pmsModuleId: 'reservations' },
     { icon: Bed, label: t('sidebar.rooms'), path: '/rooms', capability: 'manage_rooms', module: 'rooms', pmsModuleId: 'rooms' },
-    { icon: Activity, label: 'Room Status', path: '/room-status', capability: 'manage_rooms', module: 'rooms', pmsModuleId: 'rooms' },
+    { icon: Activity, label: 'Room Status', path: '/room-status', capability: 'view_room_status', module: 'room_status', pmsModuleId: 'room_status' },
     { icon: ClipboardList, label: t('sidebar.housekeeping'), path: '/housekeeping', capability: 'view_housekeeping', module: 'housekeeping', pmsModuleId: 'housekeeping' },
     { icon: ChefHat, label: 'F & B', path: '/f-and-b', capability: 'manage_kitchen', module: 'kitchen', pmsModuleId: 'kitchen' },
-    { icon: Coffee, label: 'Breakfast List', path: '/breakfast-list', capability: 'manage_kitchen', module: 'kitchen', pmsModuleId: 'kitchen' },
+    { icon: Coffee, label: 'Breakfast List', path: '/breakfast-list', capability: 'view_breakfast_list', module: 'breakfast_list', pmsModuleId: 'breakfast_list' },
     { icon: Package, label: t('sidebar.inventory'), path: '/inventory', capability: 'manage_inventory', module: 'inventory', pmsModuleId: 'inventory' },
     { icon: Wrench, label: t('sidebar.maintenance'), path: '/maintenance', capability: 'manage_maintenance', module: 'maintenance', pmsModuleId: 'maintenance' },
-    { icon: CheckCircle, label: 'Tasks', path: '/tasks', capability: 'view_dashboard', module: 'dashboard', pmsModuleId: 'dashboard' },
+    { icon: CheckCircle, label: 'Tasks', path: '/tasks', capability: 'view_tasks', module: 'tasks', pmsModuleId: 'tasks' },
     { icon: Users, label: t('sidebar.guests'), path: '/guests', capability: 'edit_guest_profiles', module: 'guests', pmsModuleId: 'guests' },
     { icon: Building2, label: 'Corporate', path: '/corporate', capability: 'manage_corporate', module: 'corporate', pmsModuleId: 'corporate' },
     { icon: DollarSign, label: t('sidebar.finance'), path: '/finance', capability: 'view_financial_records', module: 'finance', pmsModuleId: 'finance' },
-    { icon: Receipt, label: 'Debt Ledger (AR)', path: '/debt-ledger', capability: 'view_debt_ledger', module: 'finance', pmsModuleId: 'finance' },
+    { icon: Receipt, label: 'Debt Ledger (AR)', path: '/debt-ledger', capability: 'view_debt_ledger', module: 'debt_ledger', pmsModuleId: 'debt_ledger' },
     { icon: BarChart3, label: t('sidebar.reports'), path: '/reports', capability: 'view_reports', module: 'reports', pmsModuleId: 'reports' },
-    { icon: FileText, label: 'DSS Report', path: '/dss-report', capability: 'view_reports', module: 'reports', pmsModuleId: 'reports' },
+    { icon: FileText, label: 'DSS Report', path: '/dss-report', capability: 'view_dss_report', module: 'dss_report', pmsModuleId: 'dss_report' },
     { icon: UserCog, label: t('sidebar.staff'), path: '/staff', capability: 'manage_staff', module: 'staff', pmsModuleId: 'staff' },
     { icon: ShieldCheck, label: 'Admin Controls', path: '/admin-settings', capability: 'edit_hotel_settings', module: 'settings', pmsModuleId: 'settings' },
     { icon: Mail, label: 'Email Templates', path: '/email-templates', capability: 'view_email_templates', module: 'email_templates', pmsModuleId: 'email_templates' },
-    { icon: Tag, label: 'Discounts & Promos', path: '/promotions', capability: 'edit_hotel_settings', module: 'settings', pmsModuleId: 'settings' },
-    { icon: ClipboardList, label: 'Activity Logs', path: '/activity-logs', capability: 'view_activity_logs', module: 'staff', pmsModuleId: 'staff' },
+    { icon: Tag, label: 'Discounts & Promos', path: '/promotions', capability: 'view_promotions', module: 'promotions', pmsModuleId: 'promotions' },
+    { icon: ClipboardList, label: 'Activity Logs', path: '/activity-logs', capability: 'view_activity_logs', module: 'activity_logs', pmsModuleId: 'activity_logs' },
     { icon: ShieldCheck, label: 'Super Admin', path: '/super-admin', capability: 'access_super_admin' },
     { icon: Settings, label: t('sidebar.settings'), path: '/settings', capability: 'view_settings', module: 'settings', pmsModuleId: 'settings' },
   ];
@@ -110,10 +110,10 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
       }
     }
 
-    // Promotions Management: Only visible to Hotel Admins, Super Admins (handled above), or users with settings privileges
+    // Promotions Management: Visible to users with granular promotions permissions
     if (item.path === '/promotions') {
-      const hasSettingsPerm = hasPermission(profile, 'edit_hotel_settings', customRoles) || hasPermission(profile, 'edit_settings', customRoles);
-      if (!hasSettingsPerm) {
+      const hasPromotionsPerm = hasPermission(profile, 'view_promotions', customRoles) || hasPermission(profile, 'manage_promotions', customRoles);
+      if (!hasPromotionsPerm) {
         return false;
       }
     }

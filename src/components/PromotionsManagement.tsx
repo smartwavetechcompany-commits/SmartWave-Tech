@@ -53,6 +53,7 @@ import {
 import { collection, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { formatCurrency, cn, exportToCSV } from '../utils';
+import { hasPermission } from '../utils/permissions';
 import { format, parseISO, isAfter, isBefore } from 'date-fns';
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'motion/react';
@@ -62,7 +63,7 @@ import { Pagination } from './Pagination';
 type TabFilter = 'all' | 'active' | 'corporate' | 'scheduled' | 'paused' | 'expired' | 'exhausted';
 
 export function PromotionsManagement() {
-  const { hotel, profile, currency, exchangeRate } = useAuth();
+  const { hotel, profile, customRoles, currency, exchangeRate } = useAuth();
   const [promotions, setPromotions] = useState<Promotion[]>([]);
   const [roomTypes, setRoomTypes] = useState<RoomType[]>([]);
   const [corporateAccounts, setCorporateAccounts] = useState<CorporateAccount[]>([]);
@@ -81,7 +82,11 @@ export function PromotionsManagement() {
   const [historyPage, setHistoryPage] = useState<number>(1);
   const [historyPageSize, setHistoryPageSize] = useState<number>(10);
 
-  const isAuthorized = useMemo(() => canManagePromotions(profile), [profile]);
+  const canManage = useMemo(() => canManagePromotions(profile, customRoles), [profile, customRoles]);
+  const isAuthorized = useMemo(
+    () => canManage || hasPermission(profile, 'view_promotions', customRoles),
+    [canManage, profile, customRoles]
+  );
 
   // Form state
   const [formData, setFormData] = useState<{
@@ -373,13 +378,18 @@ export function PromotionsManagement() {
       return;
     }
 
+    if (!canManage) {
+      toast.error('You do not have permission (manage_promotions) to modify promotional campaigns.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       if (editingPromo) {
-        await updatePromotion(hotel.id, editingPromo.id, formData, profile);
+        await updatePromotion(hotel.id, editingPromo.id, formData, profile, customRoles);
         toast.success(`Promotional campaign "${formData.code}" updated successfully.`);
       } else {
-        await createPromotion(hotel.id, formData, profile);
+        await createPromotion(hotel.id, formData, profile, customRoles);
         toast.success(`Promotional campaign "${formData.code.toUpperCase()}" created successfully!`);
       }
       setIsModalOpen(false);
@@ -393,9 +403,9 @@ export function PromotionsManagement() {
 
   // Toggle Status
   const handleToggleStatus = async (promo: Promotion) => {
-    if (!hotel?.id || !profile) return;
+    if (!hotel?.id || !profile || !canManage) return;
     try {
-      await togglePromotionStatus(hotel.id, promo.id, promo.status, profile);
+      await togglePromotionStatus(hotel.id, promo.id, promo.status, profile, customRoles);
       toast.success(`Promotion "${promo.code}" is now ${promo.status === 'active' ? 'paused' : 'active'}.`);
     } catch (err: any) {
       toast.error(err.message || 'Failed to update promotion status.');
@@ -404,9 +414,9 @@ export function PromotionsManagement() {
 
   // Delete Promotion
   const handleDeletePromotion = async (promo: Promotion) => {
-    if (!hotel?.id || !profile) return;
+    if (!hotel?.id || !profile || !canManage) return;
     try {
-      await deletePromotion(hotel.id, promo.id, profile);
+      await deletePromotion(hotel.id, promo.id, profile, customRoles);
       toast.success(`Promotion "${promo.code}" deleted.`);
       setIsDeletingId(null);
     } catch (err: any) {
@@ -514,13 +524,15 @@ export function PromotionsManagement() {
             <Download size={15} />
             Export Audit CSV
           </button>
-          <button
-            onClick={handleOpenCreateModal}
-            className="flex items-center gap-2 px-4 py-2 bg-emerald-500 hover:bg-emerald-600 text-black text-xs font-bold rounded-xl transition-all shadow-lg shadow-emerald-500/20 active:scale-95"
-          >
-            <Plus size={16} />
-            Create Promotion
-          </button>
+          {canManage && (
+            <button
+              onClick={handleOpenCreateModal}
+              className="flex items-center gap-2 px-4 py-2 bg-emerald-500 hover:bg-emerald-600 text-black text-xs font-bold rounded-xl transition-all shadow-lg shadow-emerald-500/20 active:scale-95"
+            >
+              <Plus size={16} />
+              Create Promotion
+            </button>
+          )}
         </div>
       </div>
 
@@ -875,51 +887,53 @@ export function PromotionsManagement() {
                     History ({promo.usedCount || 0})
                   </button>
 
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => handleToggleStatus(promo)}
-                      className={cn(
-                        "p-1.5 rounded-lg text-xs transition-colors",
-                        promo.status === 'active' 
-                          ? "text-amber-400 hover:bg-amber-500/10" 
-                          : "text-emerald-400 hover:bg-emerald-500/10"
-                      )}
-                      title={promo.status === 'active' ? "Pause campaign" : "Activate campaign"}
-                    >
-                      {promo.status === 'active' ? <Pause size={15} /> : <Play size={15} />}
-                    </button>
-                    <button
-                      onClick={() => handleOpenEditModal(promo)}
-                      className="p-1.5 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/80 rounded-lg transition-colors"
-                      title="Edit promotion configuration"
-                    >
-                      <Edit3 size={15} />
-                    </button>
-                    {isDeletingId === promo.id ? (
-                      <div className="flex items-center gap-1 bg-red-500/12 dark:bg-red-950/80 border border-red-500/40 dark:border-red-800 rounded-lg p-1">
-                        <button
-                          onClick={() => handleDeletePromotion(promo)}
-                          className="text-[10px] text-red-700 dark:text-red-200 font-bold px-1.5 py-0.5 hover:bg-red-500/20 dark:hover:bg-red-900 rounded"
-                        >
-                          Confirm
-                        </button>
-                        <button
-                          onClick={() => setIsDeletingId(null)}
-                          className="text-[10px] text-zinc-400 hover:text-zinc-200 px-1"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    ) : (
+                  {canManage && (
+                    <div className="flex items-center gap-1">
                       <button
-                        onClick={() => setIsDeletingId(promo.id)}
-                        className="p-1.5 text-zinc-400 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors"
-                        title="Delete promotion"
+                        onClick={() => handleToggleStatus(promo)}
+                        className={cn(
+                          "p-1.5 rounded-lg text-xs transition-colors",
+                          promo.status === 'active' 
+                            ? "text-amber-400 hover:bg-amber-500/10" 
+                            : "text-emerald-400 hover:bg-emerald-500/10"
+                        )}
+                        title={promo.status === 'active' ? "Pause campaign" : "Activate campaign"}
                       >
-                        <Trash2 size={15} />
+                        {promo.status === 'active' ? <Pause size={15} /> : <Play size={15} />}
                       </button>
-                    )}
-                  </div>
+                      <button
+                        onClick={() => handleOpenEditModal(promo)}
+                        className="p-1.5 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/80 rounded-lg transition-colors"
+                        title="Edit promotion configuration"
+                      >
+                        <Edit3 size={15} />
+                      </button>
+                      {isDeletingId === promo.id ? (
+                        <div className="flex items-center gap-1 bg-red-500/12 dark:bg-red-950/80 border border-red-500/40 dark:border-red-800 rounded-lg p-1">
+                          <button
+                            onClick={() => handleDeletePromotion(promo)}
+                            className="text-[10px] text-red-700 dark:text-red-200 font-bold px-1.5 py-0.5 hover:bg-red-500/20 dark:hover:bg-red-900 rounded"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            onClick={() => setIsDeletingId(null)}
+                            className="text-[10px] text-zinc-400 hover:text-zinc-200 px-1"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          onClick={() => setIsDeletingId(promo.id)}
+                          className="p-1.5 text-zinc-400 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors"
+                          title="Delete promotion"
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -1115,6 +1129,7 @@ export function PromotionsManagement() {
                         <input
                           type="number"
                           min="0"
+                          step="0.01"
                           value={formData.maxDiscountCap || ''}
                           onChange={(e) => setFormData({ ...formData, maxDiscountCap: parseFloat(e.target.value) || 0 })}
                           placeholder="e.g. 20000 (0 = no cap)"
@@ -1204,6 +1219,7 @@ export function PromotionsManagement() {
                       <input
                         type="number"
                         min="0"
+                        step="0.01"
                         value={formData.minBookingAmount || ''}
                         onChange={(e) => setFormData({ ...formData, minBookingAmount: parseFloat(e.target.value) || 0 })}
                         placeholder="0 = No minimum"

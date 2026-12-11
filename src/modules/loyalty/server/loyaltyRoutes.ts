@@ -12,6 +12,7 @@ import crypto from 'crypto';
 import type express from 'express';
 import {
   callerBelongsToHotel,
+  callerHasAnyPermission,
   isSafeIdentifier,
   isSuperAdminCaller,
   type VerifiedCaller,
@@ -49,16 +50,25 @@ async function callerCanManageHotelLoyalty(
 ): Promise<boolean> {
   if (isSuperAdminCaller(caller)) return true;
   if (!callerBelongsToHotel(caller, hotelId)) return false;
-  const role = String(caller.profile?.role || '').trim();
-  if (role === 'hotelAdmin' || role === 'admin' || role === 'superAdmin') return true;
+
+  if (callerHasAnyPermission(caller, ['manage_loyalty'], hotelId)) {
+    return true;
+  }
 
   const customRoleId =
     typeof caller.profile?.customRoleId === 'string' ? caller.profile.customRoleId.trim() : '';
-  if (customRoleId && isSafeIdentifier(customRoleId)) {
+  if (
+    customRoleId &&
+    isSafeIdentifier(customRoleId) &&
+    !(Array.isArray(caller.customRoles) && caller.customRoles.some((r) => r?.id === customRoleId))
+  ) {
     try {
       const roleDoc = await fsReadDoc(`hotels/${hotelId}/customRoles/${customRoleId}`, caller.idToken);
-      const perms = Array.isArray(roleDoc?.permissions) ? roleDoc.permissions : [];
-      if (perms.includes('manage_loyalty')) return true;
+      if (roleDoc) {
+        return callerHasAnyPermission(caller, ['manage_loyalty'], hotelId, [
+          { id: customRoleId, ...roleDoc },
+        ]);
+      }
     } catch {
       return false;
     }

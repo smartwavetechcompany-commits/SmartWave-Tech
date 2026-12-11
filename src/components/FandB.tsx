@@ -22,6 +22,7 @@ import { printDocument, generatePdfExport } from '../utils/printUtils';
 import { getTransferInfoForReservation } from '../utils/fnbRoomTransferPresentation';
 import { RoomTransferActivityLogItem } from '../utils/receiptRoomTransferPresentation';
 import { resolveOrderFinancialPresentation } from '../utils/fnbOrderFinancialPresentation';
+import { round2 } from '../modules/shared/folioSummary';
 import { 
   ChefHat, 
   Clock, 
@@ -4541,6 +4542,8 @@ export function FandB() {
                       <div className="sm:col-span-1">
                         <input
                           type="number"
+                          min="0"
+                          step="0.01"
                           placeholder="Price"
                           value={customItem.price || ''}
                           onChange={(e) => setCustomItem({ ...customItem, price: Number(e.target.value) })}
@@ -4578,7 +4581,7 @@ export function FandB() {
                         <div key={item.id} className="flex items-center justify-between gap-3 bg-zinc-900/50 p-2 rounded-xl border border-zinc-800/50">
                           <div className="flex-1 min-w-0">
                             <div className="text-xs font-bold text-zinc-50 truncate">{item.name}</div>
-                            <div className="text-[10px] text-emerald-500 font-bold">{item.price.toLocaleString()}</div>
+                            <div className="text-[10px] text-emerald-500 font-bold">{formatCurrency(item.price, currency, exchangeRate)}</div>
                           </div>
                           <div className="flex items-center gap-2">
                             <button 
@@ -4888,6 +4891,8 @@ export function FandB() {
                               <label className="block text-[9px] font-semibold text-zinc-500 uppercase mb-1">Amount</label>
                               <input 
                                 type="number" 
+                                min="0"
+                                step="0.01"
                                 className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2 py-1 text-xs text-zinc-50 focus:border-emerald-500 outline-none"
                                 value={pay.amount || ''}
                                 onChange={(e) => {
@@ -5012,6 +5017,8 @@ export function FandB() {
                       <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">Discount</label>
                       <input
                         type="number"
+                        min="0"
+                        step="0.01"
                         value={newOrder.discount || ''}
                         onChange={(e) => setNewOrder({ ...newOrder, discount: Number(e.target.value) })}
                         className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-2 text-xs text-zinc-50 focus:outline-none focus:border-emerald-500/50"
@@ -5251,8 +5258,8 @@ export function FandB() {
                     <div className="relative">
                       <input
                         type="number"
-                        step="any"
-                        min="1"
+                        step="0.01"
+                        min="0.01"
                         max={remainingDue > 0 ? remainingDue : orderTotal}
                         required
                         value={settleAmount || ''}
@@ -5264,18 +5271,18 @@ export function FandB() {
                     <div className="flex items-center gap-2 mt-2">
                       <button
                         type="button"
-                        onClick={() => setSettleAmount(remainingDue)}
+                        onClick={() => setSettleAmount(round2(remainingDue))}
                         className="px-3 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs font-semibold transition-colors"
                       >
                         Full ({formatCurrency(remainingDue, currency, exchangeRate)})
                       </button>
-                      {remainingDue > 1 && (
+                      {remainingDue > 0.01 && (
                         <button
                           type="button"
-                          onClick={() => setSettleAmount(Math.round(remainingDue / 2))}
+                          onClick={() => setSettleAmount(round2(remainingDue / 2))}
                           className="px-3 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs font-semibold transition-colors"
                         >
-                          Half ({formatCurrency(Math.round(remainingDue / 2), currency, exchangeRate)})
+                          Half ({formatCurrency(round2(remainingDue / 2), currency, exchangeRate)})
                         </button>
                       )}
                     </div>
@@ -5584,6 +5591,8 @@ export function FandB() {
                       />
                       <input
                         type="number"
+                        min="0"
+                        step="0.01"
                         placeholder="Price"
                         value={customAddItem.price || ''}
                         onChange={(e) => setCustomAddItem({ ...customAddItem, price: Number(e.target.value) })}

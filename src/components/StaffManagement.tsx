@@ -5,7 +5,7 @@ import { database } from '../utils/database';
 import { ConfirmModal } from './ConfirmModal';
 import { useAuth } from '../contexts/AuthContext';
 import { UserProfile, StaffRole, OperationType, CustomRole, UserRole, Hotel } from '../types';
-import { hasPermission, BASE_ROLE_PERMISSIONS } from '../utils/permissions';
+import { hasPermission, hasAnyPermission, BASE_ROLE_PERMISSIONS, PERMISSION_GROUPS } from '../utils/permissions';
 import { RoleBuilderModal } from './RoleBuilderModal';
 import { ModuleAssignmentMatrix, PMS_MODULES, getAssignedModulesFromPermissions } from './ModuleAssignmentMatrix';
 import { SessionControlCenter } from './SessionControlCenter';
@@ -58,30 +58,7 @@ const BASE_ROLES: { id: StaffRole; label: string }[] = [
   { id: 'admin', label: 'Hotel Administrator' },
 ];
 
-const AVAILABLE_PERMISSIONS = [
-  { id: 'access_front_desk', label: 'Front Desk Access' },
-  { id: 'change_room_status', label: 'Change Room Status (Clean / Dirty / Maintenance)' },
-  { id: 'manage_rooms', label: 'Manage Rooms & Setup' },
-  { id: 'create_room_blocks', label: 'Block Rooms' },
-  { id: 'remove_room_blocks', label: 'Unblock Rooms' },
-  { id: 'edit_guest_profiles', label: 'Guest Management' },
-  { id: 'process_payments', label: 'Process Payments' },
-  { id: 'view_financial_records', label: 'Financial Records' },
-  { id: 'post_charges', label: 'Post Charges to Folio' },
-  { id: 'audit_ledger', label: 'Audit Ledger' },
-  { id: 'issue_refunds', label: 'Issue Refunds' },
-  { id: 'nightly_audit', label: 'Nightly Audit' },
-  { id: 'manage_kitchen', label: 'Kitchen & F&B' },
-  { id: 'manage_inventory', label: 'Inventory Access' },
-  { id: 'manage_maintenance', label: 'Maintenance Access' },
-  { id: 'manage_corporate', label: 'Corporate Accounts' },
-  { id: 'manage_staff', label: 'Staff Management' },
-  { id: 'manage_roles', label: 'Roles & Access Control' },
-  { id: 'view_reports', label: 'View Reports' },
-  { id: 'export_reports', label: 'Export Reports' },
-  { id: 'edit_hotel_settings', label: 'Hotel Settings' },
-  { id: 'view_activity_logs', label: 'Activity Logs' },
-];
+const AVAILABLE_PERMISSIONS = PERMISSION_GROUPS.flatMap(g => g.permissions);
 
 const DEPARTMENTS = [
   'Front Office',
@@ -185,12 +162,59 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
     };
   }, [hotelId, authHotel]);
 
-  // Role-based permission check for staff password reset
+  // Role & granular permission checks for staff security controls
   const canResetPasswords = profile && (
     profile.role === 'hotelAdmin' || 
     profile.role === 'superAdmin' || 
     hasPermission(profile, 'reset_passwords', customRoles) || 
     hasPermission(profile, 'manage_staff', customRoles)
+  );
+  const canAccessStaffScreen = profile && (
+    profile.role === 'hotelAdmin' ||
+    profile.role === 'superAdmin' ||
+    hasAnyPermission(
+      profile,
+      [
+        'manage_staff',
+        'view_users',
+        'create_users',
+        'edit_users',
+        'delete_users',
+        'suspend_users',
+        'reactivate_users',
+        'reset_passwords',
+        'assign_roles',
+        'manage_roles',
+        'manage_roles_admin',
+        'manage_users_admin',
+      ],
+      customRoles
+    )
+  );
+  const canCreateUsers = profile && (
+    profile.role === 'hotelAdmin' ||
+    profile.role === 'superAdmin' ||
+    hasAnyPermission(profile, ['create_users', 'manage_staff', 'manage_users_admin'], customRoles)
+  );
+  const canAssignOrEditUsers = profile && (
+    profile.role === 'hotelAdmin' ||
+    profile.role === 'superAdmin' ||
+    hasAnyPermission(profile, ['assign_roles', 'edit_users', 'manage_staff', 'manage_roles', 'manage_users_admin'], customRoles)
+  );
+  const canSuspendUsers = profile && (
+    profile.role === 'hotelAdmin' ||
+    profile.role === 'superAdmin' ||
+    hasAnyPermission(profile, ['suspend_users', 'reactivate_users', 'manage_staff', 'manage_users_admin'], customRoles)
+  );
+  const canDeleteUsers = profile && (
+    profile.role === 'hotelAdmin' ||
+    profile.role === 'superAdmin' ||
+    hasAnyPermission(profile, ['delete_users', 'manage_staff', 'manage_users_admin'], customRoles)
+  );
+  const canManageRoles = profile && (
+    profile.role === 'hotelAdmin' ||
+    profile.role === 'superAdmin' ||
+    hasAnyPermission(profile, ['manage_roles', 'manage_roles_admin'], customRoles)
   );
 
   // Real-time Staff Listener
@@ -361,7 +385,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
     e.preventDefault();
     if (!hotelId) return;
 
-    if (!hasPermission(profile, 'manage_staff', customRoles) && !hasPermission(profile, 'manage_roles', customRoles)) {
+    if (!canCreateUsers) {
       toast.error("You do not have permission to add staff members.");
       return;
     }
@@ -601,6 +625,10 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
   // Suspend / Reactivate staff member with instant real-time sync and session termination
   const handleToggleSuspend = async (member: UserProfile, willSuspend: boolean) => {
     if (!hotelId) return;
+    if (!canSuspendUsers) {
+      toast.error("You do not have permission to suspend or reactivate staff accounts.");
+      return;
+    }
 
     try {
       setActionLoadingMemberId(member.uid);
@@ -676,6 +704,10 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
   // Permanently remove staff user and purge all associated records (no orphaned data)
   const removeStaff = async (staffUid: string, staffEmail: string) => {
     if (!hotelId) return;
+    if (!canDeleteUsers) {
+      toast.error("You do not have permission to remove staff members.");
+      return;
+    }
     try {
       setActionLoadingMemberId(staffUid);
       toast.loading(`Permanently removing ${staffEmail} and deleting from Firebase Auth...`);
@@ -749,6 +781,10 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
   // Delete custom role
   const deleteCustomRole = async (roleId: string, roleName: string) => {
     if (!hotelId) return;
+    if (!canManageRoles) {
+      toast.error("You do not have permission to delete custom roles.");
+      return;
+    }
     try {
       await database.safeDelete(doc(db, 'hotels', hotelId, 'customRoles', roleId), {
         hotelId,
@@ -797,12 +833,12 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
     toast.success('Staff list exported successfully');
   };
 
-  if (profile?.role !== 'hotelAdmin' && profile?.role !== 'superAdmin') {
+  if (!canAccessStaffScreen) {
     return (
       <div className="p-8 flex flex-col items-center justify-center h-[60vh] text-center">
         <Lock size={48} className="text-zinc-700 mb-4" />
         <h2 className="text-xl font-bold text-zinc-50 mb-2">Access Restricted</h2>
-        <p className="text-zinc-400">Only hotel administrators can manage staff and security settings.</p>
+        <p className="text-zinc-400">You do not have permission to manage staff and security settings.</p>
       </div>
     );
   }
@@ -879,13 +915,15 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
             <Download size={15} />
             Export CSV
           </button>
-          <button 
-            onClick={() => setIsAddingStaff(true)}
-            className="bg-emerald-500 hover:bg-emerald-400 text-zinc-950 px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all shadow-lg shadow-emerald-500/20 active:scale-95"
-          >
-            <UserPlus size={16} />
-            Add Staff Member
-          </button>
+          {canCreateUsers && (
+            <button 
+              onClick={() => setIsAddingStaff(true)}
+              className="bg-emerald-500 hover:bg-emerald-400 text-zinc-950 px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all shadow-lg shadow-emerald-500/20 active:scale-95"
+            >
+              <UserPlus size={16} />
+              Add Staff Member
+            </button>
+          )}
         </div>
       </header>
 
@@ -1104,45 +1142,47 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                           <td className="py-3.5 px-4 text-right">
                             <div className="flex items-center justify-end gap-2">
                               {/* Manage Modules Button */}
-                              <button
-                                type="button"
-                                disabled={isPrimaryHotelAdmin}
-                                onClick={() => {
-                                  if (isPrimaryHotelAdmin) return;
-                                  const initialPerms = Array.isArray(member.permissions)
-                                    ? member.permissions
-                                    : Array.isArray(member.assignedModules) && member.assignedModules.length > 0
-                                      ? PMS_MODULES.filter(m => member.assignedModules?.includes(m.id)).flatMap(m => [...m.primaryPermissions, ...m.granularPermissions.map(p => p.id)])
-                                      : (BASE_ROLE_PERMISSIONS[member.staffRole || member.role] || []) as string[];
-                                  setEditingPermissions(member);
-                                  setEditingPermsList(initialPerms);
-                                  setEditingSelectedRoleId(member.customRoleId || '');
-                                  setEditingStaffRole((member.staffRole || member.role || 'frontDesk') as StaffRole);
-                                  setEditingDepartment(member.department || 'Front Office');
-                                }}
-                                className={cn(
-                                  "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all shadow-sm",
-                                  isPrimaryHotelAdmin
-                                    ? "bg-zinc-900/60 text-zinc-500 border-zinc-800 cursor-not-allowed opacity-50"
-                                    : "bg-zinc-800 hover:bg-emerald-500/20 text-zinc-200 hover:text-emerald-300 border-zinc-700/60"
-                                )}
-                                title={
-                                  isPrimaryHotelAdmin
-                                    ? "Manage Modules is disabled for the Hotel Admin registered on SuperAdmin"
-                                    : "Manage assigned modules and granular permissions for this staff member"
-                                }
-                              >
-                                <Shield size={13} className={isPrimaryHotelAdmin ? "text-zinc-500" : "text-emerald-400"} />
-                                <span>Manage Modules</span>
-                                <span className={cn(
-                                  "px-1.5 py-0.2 rounded-full text-[10px] border font-mono",
-                                  isPrimaryHotelAdmin
-                                    ? "bg-zinc-800/60 text-zinc-500 border-zinc-700/40"
-                                    : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
-                                )}>
-                                  {Array.isArray(member.assignedModules) ? member.assignedModules.length : (member.permissions?.length || 0)}
-                                </span>
-                              </button>
+                              {canAssignOrEditUsers && (
+                                <button
+                                  type="button"
+                                  disabled={isPrimaryHotelAdmin}
+                                  onClick={() => {
+                                    if (isPrimaryHotelAdmin) return;
+                                    const initialPerms = Array.isArray(member.permissions)
+                                      ? member.permissions
+                                      : Array.isArray(member.assignedModules) && member.assignedModules.length > 0
+                                        ? PMS_MODULES.filter(m => member.assignedModules?.includes(m.id)).flatMap(m => [...m.primaryPermissions, ...m.granularPermissions.map(p => p.id)])
+                                        : (BASE_ROLE_PERMISSIONS[member.staffRole || member.role] || []) as string[];
+                                    setEditingPermissions(member);
+                                    setEditingPermsList(initialPerms);
+                                    setEditingSelectedRoleId(member.customRoleId || '');
+                                    setEditingStaffRole((member.staffRole || member.role || 'frontDesk') as StaffRole);
+                                    setEditingDepartment(member.department || 'Front Office');
+                                  }}
+                                  className={cn(
+                                    "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all shadow-sm",
+                                    isPrimaryHotelAdmin
+                                      ? "bg-zinc-900/60 text-zinc-500 border-zinc-800 cursor-not-allowed opacity-50"
+                                      : "bg-zinc-800 hover:bg-emerald-500/20 text-zinc-200 hover:text-emerald-300 border-zinc-700/60"
+                                  )}
+                                  title={
+                                    isPrimaryHotelAdmin
+                                      ? "Manage Modules is disabled for the Hotel Admin registered on SuperAdmin"
+                                      : "Manage assigned modules and granular permissions for this staff member"
+                                  }
+                                >
+                                  <Shield size={13} className={isPrimaryHotelAdmin ? "text-zinc-500" : "text-emerald-400"} />
+                                  <span>Manage Modules</span>
+                                  <span className={cn(
+                                    "px-1.5 py-0.2 rounded-full text-[10px] border font-mono",
+                                    isPrimaryHotelAdmin
+                                      ? "bg-zinc-800/60 text-zinc-500 border-zinc-700/40"
+                                      : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                                  )}>
+                                    {Array.isArray(member.assignedModules) ? member.assignedModules.length : (member.permissions?.length || 0)}
+                                  </span>
+                                </button>
+                              )}
 
                               {actionLoadingMemberId === member.uid && (
                                 <Loader2 size={15} className="animate-spin text-emerald-400" />
@@ -1185,7 +1225,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                               )}
 
                               {/* Suspend / Reactivate */}
-                              {member.uid !== profile?.uid && member.role !== 'hotelAdmin' && (
+                              {canSuspendUsers && member.uid !== profile?.uid && member.role !== 'hotelAdmin' && (
                                 <button
                                   disabled={actionLoadingMemberId === member.uid}
                                   onClick={() => setShowConfirmSuspend({ member, willSuspend: !isSuspended })}
@@ -1201,7 +1241,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                               )}
 
                               {/* Remove */}
-                              {member.uid !== profile?.uid && member.role !== 'hotelAdmin' && (
+                              {canDeleteUsers && member.uid !== profile?.uid && member.role !== 'hotelAdmin' && (
                                 <button
                                   disabled={actionLoadingMemberId === member.uid}
                                   onClick={() => setShowConfirmRemove({ uid: member.uid, email: member.email })}
@@ -1260,13 +1300,15 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                 Define reusable property roles with granular permissions that update live across all staff sessions.
               </p>
             </div>
-            <button
-              onClick={() => setIsCreatingRole(true)}
-              className="bg-emerald-500 hover:bg-emerald-400 text-zinc-950 px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-lg shadow-emerald-500/20"
-            >
-              <Plus size={16} />
-              Create Custom Role
-            </button>
+            {canManageRoles && (
+              <button
+                onClick={() => setIsCreatingRole(true)}
+                className="bg-emerald-500 hover:bg-emerald-400 text-zinc-950 px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-lg shadow-emerald-500/20"
+              >
+                <Plus size={16} />
+                Create Custom Role
+              </button>
+            )}
           </div>
 
           {customRoles.length === 0 ? (
@@ -1280,13 +1322,15 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                   Custom roles allow you to bundle specific PMS modules (Front Desk, Rooms, Housekeeping, F&B, Finance, Night Audit) into reusable role templates for your staff.
                 </p>
               </div>
-              <button
-                onClick={() => setIsCreatingRole(true)}
-                className="bg-emerald-500 hover:bg-emerald-400 text-zinc-950 px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-all shadow-lg shadow-emerald-500/20"
-              >
-                <Plus size={15} />
-                Create First Custom Role
-              </button>
+              {canManageRoles && (
+                <button
+                  onClick={() => setIsCreatingRole(true)}
+                  className="bg-emerald-500 hover:bg-emerald-400 text-zinc-950 px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-all shadow-lg shadow-emerald-500/20"
+                >
+                  <Plus size={15} />
+                  Create First Custom Role
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-4">
@@ -1332,22 +1376,24 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                   )}
                 </div>
 
-                <div className="pt-2 border-t border-zinc-800 flex items-center justify-end gap-2">
-                  <button
-                    onClick={() => setEditingRole(role)}
-                    className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium flex items-center gap-1 transition-colors"
-                  >
-                    <Edit2 size={13} />
-                    Edit Role
-                  </button>
-                  <button
-                    onClick={() => deleteCustomRole(role.id, role.name)}
-                    className="p-1.5 rounded-lg text-zinc-400 hover:text-red-400 hover:bg-red-500/10 transition-colors"
-                    title="Delete Role"
-                  >
-                    <Trash2 size={15} />
-                  </button>
-                </div>
+                {canManageRoles && (
+                  <div className="pt-2 border-t border-zinc-800 flex items-center justify-end gap-2">
+                    <button
+                      onClick={() => setEditingRole(role)}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium flex items-center gap-1 transition-colors"
+                    >
+                      <Edit2 size={13} />
+                      Edit Role
+                    </button>
+                    <button
+                      onClick={() => deleteCustomRole(role.id, role.name)}
+                      className="p-1.5 rounded-lg text-zinc-400 hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                      title="Delete Role"
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>

@@ -26,6 +26,10 @@ import {
   validateAccountReceivableEligibility,
 } from './cityLedgerCore';
 import { notifyPlatformEvent } from './transactionalEmailClient';
+import { isSettledKobo, round2, toKobo } from '../modules/shared/folioSummary';
+
+const fmtNaira2 = (val: number) =>
+  round2(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 /**
  * Single source of truth for Debt / Accounts Receivable management.
@@ -56,7 +60,7 @@ export const recordOutstandingDebt = async (
     const existing = existingSnap.data() as OutstandingDebt;
     const updatedDebt: Partial<OutstandingDebt> = {
       outstandingAmount: roundedAmount,
-      status: roundedAmount <= 0.01 ? 'paid' : (reservation.paidAmount > 0 ? 'partially_paid' : 'outstanding'),
+      status: isSettledKobo(roundedAmount) ? 'paid' : (reservation.paidAmount > 0 ? 'partially_paid' : 'outstanding'),
       classification: options?.classification || existing.classification || 'receivable',
       updatedAt: now.toISOString()
     };
@@ -64,7 +68,7 @@ export const recordOutstandingDebt = async (
       hotelId,
       module: 'DebtLedger',
       action: 'UPDATE_DEBT',
-      details: `Updated outstanding debt to ₦${roundedAmount.toLocaleString()} for folio ${folioNum}`
+      details: `Updated outstanding debt to ₦${fmtNaira2(roundedAmount)} for folio ${folioNum}`
     });
     return { ...existing, ...updatedDebt } as OutstandingDebt;
   }
@@ -109,7 +113,7 @@ export const recordOutstandingDebt = async (
     hotelId,
     module: 'DebtLedger',
     action: 'CREATE_DEBT',
-    details: `Created outstanding debt of ₦${roundedAmount.toLocaleString()} for ${newDebt.guestName} (${folioNum})`
+    details: `Created outstanding debt of ₦${fmtNaira2(roundedAmount)} for ${newDebt.guestName} (${folioNum})`
   });
 
   return newDebt;
@@ -192,8 +196,8 @@ export const receiveDebtPayment = async (
 
   const debt = debtSnap.data() as OutstandingDebt;
   const prevBalance = debt.outstandingAmount;
-  const newBalance = Math.max(0, Number((prevBalance - amount).toFixed(2)));
-  const newStatus = newBalance <= 0.01 ? 'paid' : 'partially_paid';
+  const newBalance = round2(Math.max(0, prevBalance - amount));
+  const newStatus = isSettledKobo(newBalance) ? 'paid' : 'partially_paid';
 
   const now = new Date();
   const userName = profile?.displayName || profile?.name || profile?.email || 'Cashier';
@@ -222,7 +226,7 @@ export const receiveDebtPayment = async (
     hotelId,
     module: 'DebtLedger',
     action: 'RECEIVE_PAYMENT',
-    details: `Collected ₦${amount.toLocaleString()} payment for folio ${debt.folioNumber}`
+    details: `Collected ₦${fmtNaira2(amount)} payment for folio ${debt.folioNumber}`
   });
 
   // 2. Post actual credit payment to reservation folio
@@ -266,12 +270,12 @@ export const transferDebt = async (
 
   const debt = debtSnap.data() as OutstandingDebt;
   const prevBalance = debt.outstandingAmount;
-  if (amount > prevBalance + 0.01) {
-    throw new Error(`Cannot transfer ₦${amount.toLocaleString()} because remaining debt is ₦${prevBalance.toLocaleString()}`);
+  if (toKobo(amount) > toKobo(prevBalance)) {
+    throw new Error(`Cannot transfer ₦${fmtNaira2(amount)} because remaining debt is ₦${fmtNaira2(prevBalance)}`);
   }
 
-  const newBalance = Math.max(0, Number((prevBalance - amount).toFixed(2)));
-  const newStatus = newBalance <= 0.01 ? 'transferred' : debt.status;
+  const newBalance = round2(Math.max(0, prevBalance - amount));
+  const newStatus = isSettledKobo(newBalance) ? 'transferred' : debt.status;
   const now = new Date();
   const userName = profile?.displayName || profile?.name || profile?.email || 'Accounts';
 
@@ -286,7 +290,7 @@ export const transferDebt = async (
     amount: Number(amount.toFixed(2)),
     previousBalance: prevBalance,
     newBalance: newBalance,
-    details: `Transferred ₦${amount.toLocaleString()} to ${targetName} (${targetType.replace('_', ' ').toUpperCase()}). Reason: ${notes}`
+    details: `Transferred ₦${fmtNaira2(amount)} to ${targetName} (${targetType.replace('_', ' ').toUpperCase()}). Reason: ${notes}`
   };
 
   // If transferring to corporate account, verify account is approved/active and prevent duplicate transfer
@@ -322,7 +326,7 @@ export const transferDebt = async (
       hotelId,
       module: 'Corporate',
       action: 'DEBT_TRANSFER_IN',
-      details: `Received transferred debt of ₦${amount.toLocaleString()} from guest ${debt.guestName} (${debt.folioNumber})`
+      details: `Received transferred debt of ₦${fmtNaira2(amount)} from guest ${debt.guestName} (${debt.folioNumber})`
     });
 
     // Post to corporate ledger
@@ -401,7 +405,7 @@ export const transferDebt = async (
     hotelId,
     module: 'DebtLedger',
     action: 'TRANSFER_DEBT',
-    details: `Transferred ₦${amount.toLocaleString()} from folio ${debt.folioNumber} to ${targetName}`
+    details: `Transferred ₦${fmtNaira2(amount)} from folio ${debt.folioNumber} to ${targetName}`
   });
 
   // Additive: Notify guest that their outstanding balance was transferred
@@ -472,12 +476,12 @@ export const writeOffDebt = async (
 
   const debt = debtSnap.data() as OutstandingDebt;
   const prevBalance = debt.outstandingAmount;
-  if (amount > prevBalance + 0.01) {
-    throw new Error(`Cannot write off ₦${amount.toLocaleString()} because remaining debt is ₦${prevBalance.toLocaleString()}`);
+  if (toKobo(amount) > toKobo(prevBalance)) {
+    throw new Error(`Cannot write off ₦${fmtNaira2(amount)} because remaining debt is ₦${fmtNaira2(prevBalance)}`);
   }
 
-  const newBalance = Math.max(0, Number((prevBalance - amount).toFixed(2)));
-  const newStatus = newBalance <= 0.01 ? 'written_off' : debt.status;
+  const newBalance = round2(Math.max(0, prevBalance - amount));
+  const newStatus = isSettledKobo(newBalance) ? 'written_off' : debt.status;
   const now = new Date();
   const userName = profile?.displayName || profile?.name || profile?.email || 'Admin';
 
@@ -522,7 +526,7 @@ export const writeOffDebt = async (
     hotelId,
     module: 'DebtLedger',
     action: 'WRITE_OFF_DEBT',
-    details: `Wrote off ₦${amount.toLocaleString()} for folio ${debt.folioNumber}. Reason: ${reason} (Approved by ${approvedBy})`
+    details: `Wrote off ₦${fmtNaira2(amount)} for folio ${debt.folioNumber}. Reason: ${reason} (Approved by ${approvedBy})`
   });
 
   return { success: true };
@@ -568,8 +572,8 @@ export const adjustDebt = async (
   const debt = debtSnap.data() as OutstandingDebt;
   const prevBalance = debt.outstandingAmount;
   const delta = type === 'reduction' ? -amount : amount;
-  const newBalance = Math.max(0, Number((prevBalance + delta).toFixed(2)));
-  const newStatus = newBalance <= 0.01 ? 'paid' : (debt.status === 'written_off' ? 'written_off' : 'outstanding');
+  const newBalance = round2(Math.max(0, prevBalance + delta));
+  const newStatus = isSettledKobo(newBalance) ? 'paid' : (debt.status === 'written_off' ? 'written_off' : 'outstanding');
 
   const now = new Date();
   const userName = profile?.displayName || profile?.name || profile?.email || 'Admin';
@@ -617,7 +621,7 @@ export const adjustDebt = async (
     hotelId,
     module: 'DebtLedger',
     action: 'ADJUST_DEBT',
-    details: `Adjusted debt by ${type === 'reduction' ? '-' : '+'}₦${amount.toLocaleString()} for folio ${debt.folioNumber}`
+    details: `Adjusted debt by ${type === 'reduction' ? '-' : '+'}₦${fmtNaira2(amount)} for folio ${debt.folioNumber}`
   });
 
   return { success: true };
@@ -645,7 +649,7 @@ export const checkReturningGuestDebt = async (
   snap.forEach(d => {
     const data = d.data() as OutstandingDebt;
     if (data.status !== 'outstanding' && data.status !== 'partially_paid') return;
-    if (data.outstandingAmount <= 0.01) return;
+    if (isSettledKobo(data.outstandingAmount)) return;
 
     let isMatch = false;
     if (guestId && data.guestId && data.guestId === guestId) isMatch = true;
@@ -679,7 +683,7 @@ export const checkReturningGuestDebt = async (
       
       if (matches) {
         const bal = resData.ledgerBalance !== undefined ? resData.ledgerBalance : Math.max(0, (resData.totalAmount || 0) - (resData.paidAmount || 0));
-        if (bal > 0.01) {
+        if (toKobo(bal) > 0) {
           const folioNum = `FOL-${resData.id.slice(-6).toUpperCase()}`;
           let agingDays = 0;
           try {
@@ -712,11 +716,11 @@ export const checkReturningGuestDebt = async (
     });
   }
 
-  const totalDebt = matchingDebts.reduce((sum, d) => sum + d.outstandingAmount, 0);
+  const totalDebt = round2(matchingDebts.reduce((sum, d) => sum + d.outstandingAmount, 0));
   return {
-    hasDebt: matchingDebts.length > 0 && totalDebt > 0.01,
+    hasDebt: matchingDebts.length > 0 && toKobo(totalDebt) > 0,
     debts: matchingDebts,
-    totalDebt: Number(totalDebt.toFixed(2))
+    totalDebt
   };
 };
 
@@ -727,7 +731,7 @@ export const transferDebtToNewFolio = async (
   profile: any
 ): Promise<{ success: boolean }> => {
   const amount = previousDebt.outstandingAmount;
-  if (amount <= 0.01) return { success: true };
+  if (isSettledKobo(amount)) return { success: true };
 
   const now = new Date();
   const userName = profile?.displayName || profile?.name || profile?.email || 'Front Desk';
@@ -785,7 +789,7 @@ export const transferDebtToNewFolio = async (
     hotelId,
     module: 'DebtLedger',
     action: 'TRANSFER_TO_NEW_FOLIO',
-    details: `Transferred ₦${amount.toLocaleString()} from ${previousDebt.folioNumber} to new stay ${newFolioNum}`
+    details: `Transferred ₦${fmtNaira2(amount)} from ${previousDebt.folioNumber} to new stay ${newFolioNum}`
   });
 
   // Additive: Notify guest that their previous balance was carried forward to their new stay folio
@@ -909,7 +913,7 @@ export const syncOutstandingDebtWithReservation = async (
   if (!resSnap.exists()) {
     const resolvedStatus: OutstandingDebt['status'] =
       debt.status === 'written_off' || debt.status === 'transferred' ? debt.status : 'paid';
-    if ((debt.outstandingAmount || 0) > 0.01 || debt.status === 'outstanding' || debt.status === 'partially_paid') {
+    if (toKobo(debt.outstandingAmount || 0) > 0 || debt.status === 'outstanding' || debt.status === 'partially_paid') {
       const auditEntry: OutstandingDebtAuditEntry = {
         id: crypto.randomUUID ? crypto.randomUUID() : `audit-${Date.now()}`,
         action: 'adjustment',
@@ -947,9 +951,9 @@ export const syncOutstandingDebtWithReservation = async (
   const liveBalance = getReservationLiveBalance(res, hotel, validEntries);
   const isNoShowOrCancelled = res.status === 'cancelled' || res.status === 'no_show';
   const isInactiveStatus = isNoShowOrCancelled
-    ? liveBalance <= 0.01
+    ? isSettledKobo(liveBalance)
     : res.status !== 'checked_out';
-  const isSettled = liveBalance <= 0.01 || (!isNoShowOrCancelled && validEntries.length === 0 && (res.paymentStatus === 'paid' || res.financialStatus === 'SETTLED'));
+  const isSettled = isSettledKobo(liveBalance) || (!isNoShowOrCancelled && validEntries.length === 0 && (res.paymentStatus === 'paid' || res.financialStatus === 'SETTLED'));
 
   if (isInactiveStatus || isSettled) {
     const resolvedStatus: OutstandingDebt['status'] =
@@ -959,7 +963,7 @@ export const syncOutstandingDebtWithReservation = async (
         ? 'transferred'
         : (options?.statusHint || (res.corporateId ? 'transferred' : 'paid'));
 
-    if ((debt.outstandingAmount || 0) > 0.01 || debt.status !== resolvedStatus) {
+    if (toKobo(debt.outstandingAmount || 0) > 0 || debt.status !== resolvedStatus) {
       const reasonText =
         options?.reason ||
         (isInactiveStatus
@@ -995,13 +999,13 @@ export const syncOutstandingDebtWithReservation = async (
 
   // Reservation is checked_out with active live balance > 0.01
   if (debt.status !== 'written_off' && debt.status !== 'transferred') {
-    const roundedLive = Number(liveBalance.toFixed(2));
+    const roundedLive = round2(liveBalance);
     const newStatus: OutstandingDebt['status'] =
-      (res.paidAmount || 0) > 0 || roundedLive < (debt.originalDebt || 0) - 0.01
+      toKobo(res.paidAmount || 0) > 0 || toKobo(roundedLive) < toKobo(debt.originalDebt || 0)
         ? 'partially_paid'
         : 'outstanding';
 
-    if (Math.abs((debt.outstandingAmount || 0) - roundedLive) > 0.01 || debt.status !== newStatus) {
+    if (toKobo(debt.outstandingAmount || 0) !== toKobo(roundedLive) || debt.status !== newStatus) {
       await database.safeUpdate(debtRef, {
         outstandingAmount: roundedLive,
         status: newStatus,

@@ -731,7 +731,7 @@ export function extractRoomTransfersForReceipt(
               configuredNewRate !== undefined &&
               Math.abs(ledgerDerivedNewRate - configuredNewRate) > 1
             ) {
-              rateMismatchNote = `Ledger-derived rate displayed (configured room rate is ${configuredNewRate.toLocaleString('en-US')})`;
+              rateMismatchNote = `Ledger-derived rate displayed (configured room rate is ${round2(configuredNewRate).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`;
             }
           }
         }

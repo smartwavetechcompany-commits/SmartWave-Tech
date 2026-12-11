@@ -6,6 +6,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { CorporateAccount, CorporateRate, Room, OperationType, RoomType, Reservation, CityLedgerAccountType, CityLedgerAccountStatus } from '../types';
 import { printDocument } from '../utils/printUtils';
 import { notifyPlatformEvent } from '../services/transactionalEmailClient';
+import { round2 } from '../modules/shared/folioSummary';
 import { 
   Building2, 
   Plus, 
@@ -1140,6 +1141,8 @@ export function CorporateManagement() {
               <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest leading-none">Min Credit Limit Alert ({currency})</span>
               <input
                 type="number"
+                min="0"
+                step="0.01"
                 value={alertThreshold}
                 onChange={(e) => setAlertThreshold(Math.max(0, Number(e.target.value)))}
                 className="bg-transparent text-[10px] font-bold text-zinc-300 focus:outline-none w-16 text-center border-b border-zinc-800 focus:border-emerald-500"
@@ -1481,7 +1484,8 @@ export function CorporateManagement() {
                     <input
                       required
                       type="number"
-                      min="1"
+                      min="0.01"
+                      step="0.01"
                       value={adjustmentData.amount}
                       onChange={(e) => setAdjustmentData({ ...adjustmentData, amount: Number(e.target.value) })}
                       className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-2 text-zinc-50 focus:outline-none focus:border-emerald-500/50"
@@ -1724,6 +1728,7 @@ export function CorporateManagement() {
                                 type="number"
                                 required
                                 min="0"
+                                step="0.01"
                                 max={account.currentBalance}
                                 value={account.paymentAmount}
                                 onChange={(e) => {
@@ -1937,6 +1942,7 @@ export function CorporateManagement() {
                   <input
                     type="number"
                     min="0"
+                    step="0.01"
                     value={newAccount.creditLimit}
                     onChange={(e) => setNewAccount({ ...newAccount, creditLimit: Number(e.target.value) })}
                     className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-2 text-zinc-50 focus:outline-none focus:border-emerald-500/50"
@@ -2188,6 +2194,8 @@ export function CorporateManagement() {
                         <div className="flex gap-2">
                           <input
                             type="number"
+                            min="0"
+                            step="0.01"
                             value={newRate.discountValue}
                             onChange={(e) => setNewRate({ ...newRate, discountValue: Number(e.target.value) })}
                             className="flex-1 bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-sm text-zinc-50 focus:outline-none focus:border-emerald-500/50"
@@ -2207,7 +2215,7 @@ export function CorporateManagement() {
                               } else {
                                 calculatedRate = Math.max(0, selectedType.basePrice - newRate.discountValue);
                               }
-                              setNewRate({ ...newRate, rate: Math.round(calculatedRate) });
+                              setNewRate({ ...newRate, rate: round2(calculatedRate) });
                               toast.success('Discount applied to base price');
                             }}
                             className="px-3 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500 hover:text-black rounded-lg text-[10px] font-bold transition-all border border-emerald-500/20"
@@ -2224,6 +2232,8 @@ export function CorporateManagement() {
                         <input
                           required
                           type="number"
+                          min="0"
+                          step="0.01"
                           value={newRate.rate}
                           onChange={(e) => setNewRate({ ...newRate, rate: Number(e.target.value) })}
                           className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-sm text-zinc-50 focus:outline-none focus:border-emerald-500/50"

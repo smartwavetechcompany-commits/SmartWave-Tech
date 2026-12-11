@@ -3915,6 +3915,8 @@ export function Finance() {
                       <input
                         required
                         type="number"
+                        step="0.01"
+                        min="0"
                         value={currency === 'USD' ? (newRecord.amount / exchangeRate) || '' : newRecord.amount || ''}
                         onChange={(e) => {
                           const val = parseFloat(e.target.value);
@@ -4348,6 +4350,8 @@ export function Finance() {
                     <input
                       required
                       type="number"
+                      step="0.01"
+                      min="0"
                       value={currency === 'USD' ? (payData.amount / exchangeRate) || '' : payData.amount || ''}
                       onChange={(e) => {
                         const val = parseFloat(e.target.value);
@@ -4547,6 +4551,7 @@ export function Finance() {
                   <label className="text-xs font-bold text-zinc-500 uppercase">Initial Balance</label>
                   <input
                     type="number"
+                    step="0.01"
                     value={newAccount.balance}
                     onChange={(e) => setNewAccount({ ...newAccount, balance: parseFloat(e.target.value) })}
                     className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-2 text-zinc-50 focus:outline-none focus:border-emerald-500/50"
@@ -4685,6 +4690,7 @@ export function Finance() {
                             required
                             type="number"
                             min="0"
+                            step="0.01"
                             value={item.unitPrice}
                             onChange={(e) => {
                               const items = [...newPO.items];

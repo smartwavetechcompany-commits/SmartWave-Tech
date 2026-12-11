@@ -20,6 +20,7 @@ import { cn, formatCurrency } from '../utils';
 import {
   adjustGuestLoyaltyPoints,
   calculateRedemptionMonetaryValue,
+  canManageLoyalty,
   getLoyaltyPolicy,
   resolveMembershipLevel,
   validateManualPointsAdjustment,
@@ -30,6 +31,7 @@ interface ManageLoyaltyPointsModalProps {
   onClose: () => void;
   hotel: Hotel;
   profile: UserProfile;
+  customRoles?: any[];
   guests: Guest[];
   loyaltyAccountsMap: Record<string, LoyaltyAccount>;
   initialGuest?: Guest | null;
@@ -43,6 +45,7 @@ export function ManageLoyaltyPointsModal({
   onClose,
   hotel,
   profile,
+  customRoles = [],
   guests,
   loyaltyAccountsMap,
   initialGuest = null,
@@ -51,6 +54,7 @@ export function ManageLoyaltyPointsModal({
   exchangeRate,
 }: ManageLoyaltyPointsModalProps) {
   const policy = useMemo(() => getLoyaltyPolicy(hotel), [hotel]);
+  const canManage = useMemo(() => canManageLoyalty(profile, customRoles), [profile, customRoles]);
 
   const [step, setStep] = useState<'form' | 'confirm'>('form');
   const [guestSearch, setGuestSearch] = useState('');
@@ -144,6 +148,10 @@ export function ManageLoyaltyPointsModal({
 
   const handleProceedToConfirm = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManage) {
+      toast.error('Access Restricted: manage_loyalty permission is required.');
+      return;
+    }
     if (!selectedGuest) {
       toast.error('Please select an existing guest profile.');
       return;
@@ -159,6 +167,10 @@ export function ManageLoyaltyPointsModal({
   };
 
   const handleConfirmSubmit = async () => {
+    if (!canManage) {
+      toast.error('Access Restricted: manage_loyalty permission is required.');
+      return;
+    }
     if (!selectedGuest || isSubmitting) return;
     setIsSubmitting(true);
     try {
@@ -239,7 +251,28 @@ export function ManageLoyaltyPointsModal({
             </button>
           </div>
 
-          {!policy.enabled || !policy.allowManualAllocation ? (
+          {!canManage ? (
+            <div className="p-6 space-y-4">
+              <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-start gap-3">
+                <AlertTriangle size={18} className="text-rose-400 shrink-0 mt-0.5" />
+                <div className="text-xs text-rose-200 space-y-1">
+                  <p className="font-bold text-rose-300">Access Restricted</p>
+                  <p className="text-rose-200/80">
+                    You do not have permission (<span className="font-mono">manage_loyalty</span>) to allocate or deduct loyalty points.
+                  </p>
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-bold"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          ) : !policy.enabled || !policy.allowManualAllocation ? (
             <div className="p-6 space-y-4">
               <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-3">
                 <AlertTriangle size={18} className="text-amber-400 shrink-0 mt-0.5" />

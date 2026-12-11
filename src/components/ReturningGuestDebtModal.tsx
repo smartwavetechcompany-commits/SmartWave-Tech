@@ -306,7 +306,8 @@ export const ReturningGuestDebtModal: React.FC<ReturningGuestDebtModalProps> = (
                     value={paymentAmount}
                     onChange={(e) => setPaymentAmount(parseFloat(e.target.value) || 0)}
                     max={totalDebt}
-                    min={1}
+                    min={0.01}
+                    step="0.01"
                     className="w-full pl-8 pr-4 py-2 text-sm font-bold bg-zinc-900 border border-zinc-800 text-zinc-100 rounded-xl focus:outline-none focus:border-emerald-500/50"
                   />
                 </div>

@@ -15,6 +15,7 @@ import type {
   LoyaltyTransactionType,
   Reservation,
 } from '../../../types.ts';
+import { round2 } from '../../shared/folioSummary.ts';
 
 export const HARD_MIN_REDEMPTION_POINTS = 100;
 export const HARD_MAX_REDEMPTION_POINTS_PER_BOOKING = 5000;
@@ -654,7 +655,7 @@ export function validatePointsRedemptionCore(
         alreadyRedeemedForBooking,
         remainingBookingRedemptionCap,
         eligiblePayableAmount,
-        error: `Redemption value (${monetaryValue.toLocaleString()}) exceeds the booking's eligible payable balance (${eligiblePayableAmount.toLocaleString()}).`,
+        error: `Redemption value (${round2(monetaryValue).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) exceeds the booking's eligible payable balance (${round2(eligiblePayableAmount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}).`,
       };
     }
   }

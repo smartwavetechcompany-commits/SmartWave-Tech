@@ -7,6 +7,8 @@ import {
   computeFolioSummary,
   isRateAdjustmentEntry,
   isValidPostedLedgerEntry,
+  round2,
+  toKobo,
 } from '../modules/shared/folioSummary';
 import { withEffectiveReservationTaxes } from './taxSnapshot';
 
@@ -105,24 +107,24 @@ export function calculateReservationAccount(
       totalCredits = totalPayments;
     }
 
-    totalCharges = Number(totalCharges.toFixed(2));
-    totalServiceCharges = Number(totalServiceCharges.toFixed(2));
-    totalPayments = Number(totalPayments.toFixed(2));
-    totalDiscounts = Number(totalDiscounts.toFixed(2));
-    totalCredits = Number(totalCredits.toFixed(2));
-    totalRefunds = Number(totalRefunds.toFixed(2));
-    totalTransfers = Number(totalTransfers.toFixed(2));
+    totalCharges = round2(totalCharges);
+    totalServiceCharges = round2(totalServiceCharges);
+    totalPayments = round2(totalPayments);
+    totalDiscounts = round2(totalDiscounts);
+    totalCredits = round2(totalCredits);
+    totalRefunds = round2(totalRefunds);
+    totalTransfers = round2(totalTransfers);
 
     const netCredits = Math.max(0, totalCredits - totalRefunds);
     const rawBalance = totalCharges - netCredits;
-    const outstandingBalance = Number(rawBalance.toFixed(2));
+    const outstandingBalance = round2(rawBalance);
     const netAmountDue = Math.max(0, outstandingBalance);
     const creditBalance = Math.max(0, -outstandingBalance);
 
     let accountStatus: GuestAccountSummary['accountStatus'] = 'ZERO_BALANCE';
-    if (outstandingBalance > 0.01) {
+    if (toKobo(outstandingBalance) > 0) {
       accountStatus = 'OUTSTANDING';
-    } else if (outstandingBalance < -0.01) {
+    } else if (toKobo(outstandingBalance) < 0) {
       accountStatus = 'OVERPAID';
     } else {
       accountStatus = 'SETTLED';
@@ -420,7 +422,7 @@ export function calculateReservationAccount(
     totalCredits = directPayments + discountCredits;
 
     // If reservation already has an authoritative ledgerBalance recorded, ensure totalCharges matches to prevent flashing
-    if (res.ledgerBalance !== undefined && Math.abs(res.ledgerBalance) > 0.01) {
+    if (res.ledgerBalance !== undefined && Math.abs(toKobo(res.ledgerBalance)) > 0) {
       const stableTotal = directPayments + discountCredits + res.ledgerBalance;
       if (stableTotal > totalCharges) {
         totalCharges = stableTotal;
@@ -434,33 +436,33 @@ export function calculateReservationAccount(
   }
 
   // Round all values to 2 decimal places to prevent float precision drift
-  totalCharges = Number(totalCharges.toFixed(2));
-  totalRoomCharges = Number(totalRoomCharges.toFixed(2));
-  totalOverstayCharges = Number(totalOverstayCharges.toFixed(2));
-  totalServiceCharges = Number(totalServiceCharges.toFixed(2));
-  totalPayments = Number(totalPayments.toFixed(2));
-  totalDiscounts = Number(totalDiscounts.toFixed(2));
-  totalCredits = Number(totalCredits.toFixed(2));
-  totalRefunds = Number(totalRefunds.toFixed(2));
-  totalTransfers = Number(totalTransfers.toFixed(2));
+  totalCharges = round2(totalCharges);
+  totalRoomCharges = round2(totalRoomCharges);
+  totalOverstayCharges = round2(totalOverstayCharges);
+  totalServiceCharges = round2(totalServiceCharges);
+  totalPayments = round2(totalPayments);
+  totalDiscounts = round2(totalDiscounts);
+  totalCredits = round2(totalCredits);
+  totalRefunds = round2(totalRefunds);
+  totalTransfers = round2(totalTransfers);
 
   // Outstanding balance: Total Charges - Net Credits (Payments + Discounts + Transfers minus Refunds)
   const netCredits = Math.max(0, totalCredits - totalRefunds);
   const rawBalance = totalCharges - netCredits;
-  const outstandingBalance = Number(rawBalance.toFixed(2));
+  const outstandingBalance = round2(rawBalance);
   const netAmountDue = Math.max(0, outstandingBalance);
   const creditBalance = Math.max(0, -outstandingBalance);
 
   let accountStatus: GuestAccountSummary['accountStatus'] = 'ZERO_BALANCE';
-  if (outstandingBalance > 0.01) {
+  if (toKobo(outstandingBalance) > 0) {
     accountStatus = 'OUTSTANDING';
-  } else if (outstandingBalance < -0.01) {
+  } else if (toKobo(outstandingBalance) < 0) {
     accountStatus = 'OVERPAID';
   } else {
     accountStatus = 'SETTLED';
   }
 
-  const netCharges = Number((totalCharges - rateAdjustmentReductions - totalDiscounts).toFixed(2));
+  const netCharges = round2(totalCharges - rateAdjustmentReductions - totalDiscounts);
 
   return {
     totalCharges,
@@ -683,14 +685,14 @@ export function calculateGuestAccount(
 
     const netCredits = Math.max(0, totalCredits - totalRefunds);
     const rawBalance = totalCharges - netCredits;
-    const outstandingBalance = Number(rawBalance.toFixed(2));
+    const outstandingBalance = round2(rawBalance);
     const netAmountDue = Math.max(0, outstandingBalance);
     const creditBalance = Math.max(0, -outstandingBalance);
 
     let accountStatus: GuestAccountSummary['accountStatus'] = 'ZERO_BALANCE';
-    if (outstandingBalance > 0.01) {
+    if (toKobo(outstandingBalance) > 0) {
       accountStatus = 'OUTSTANDING';
-    } else if (outstandingBalance < -0.01) {
+    } else if (toKobo(outstandingBalance) < 0) {
       accountStatus = 'OVERPAID';
     } else {
       accountStatus = 'SETTLED';
@@ -767,13 +769,13 @@ export function calculateGuestAccount(
       discounts = Number(discounts.toFixed(2));
       const netCredits = Math.max(0, credits - refunds);
       const rawBal = debits - netCredits;
-      const outstandingBalance = Number(rawBal.toFixed(2));
+      const outstandingBalance = round2(rawBal);
       const netAmountDue = Math.max(0, outstandingBalance);
       const creditBalance = Math.max(0, -outstandingBalance);
 
       let accountStatus: GuestAccountSummary['accountStatus'] = 'ZERO_BALANCE';
-      if (outstandingBalance > 0.01) accountStatus = 'OUTSTANDING';
-      else if (outstandingBalance < -0.01) accountStatus = 'OVERPAID';
+      if (toKobo(outstandingBalance) > 0) accountStatus = 'OUTSTANDING';
+      else if (toKobo(outstandingBalance) < 0) accountStatus = 'OVERPAID';
       else accountStatus = 'SETTLED';
 
       return {
@@ -803,12 +805,12 @@ export function calculateGuestAccount(
   }
 
   // Fallback for static guest balance if no active reservations or ledger available
-  const fallbackBal = typeof guestOrId === 'object' && guestOrId !== null ? Number((guestOrId.ledgerBalance || 0).toFixed(2)) : 0;
+  const fallbackBal = typeof guestOrId === 'object' && guestOrId !== null ? round2(guestOrId.ledgerBalance || 0) : 0;
   const netAmountDue = Math.max(0, fallbackBal);
   const creditBalance = Math.max(0, -fallbackBal);
   let accountStatus: GuestAccountSummary['accountStatus'] = 'ZERO_BALANCE';
-  if (fallbackBal > 0.01) accountStatus = 'OUTSTANDING';
-  else if (fallbackBal < -0.01) accountStatus = 'OVERPAID';
+  if (toKobo(fallbackBal) > 0) accountStatus = 'OUTSTANDING';
+  else if (toKobo(fallbackBal) < 0) accountStatus = 'OVERPAID';
   else accountStatus = 'SETTLED';
 
   return {

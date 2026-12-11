@@ -3,6 +3,9 @@ export type Permission =
   | 'view_dashboard'
   | 'export_dashboard'
 
+  // --- OPERATIONS HUB ---
+  | 'view_operations'
+
   // --- RESERVATIONS ---
   | 'view_reservations'
   | 'create_reservations'
@@ -21,8 +24,9 @@ export type Permission =
   | 'view_loyalty'
   | 'manage_loyalty'
 
-  // --- ROOM MANAGEMENT ---
+  // --- ROOM MANAGEMENT & STATUS ---
   | 'view_rooms'
+  | 'view_room_status'
   | 'create_rooms'
   | 'edit_rooms'
   | 'delete_rooms'
@@ -36,12 +40,23 @@ export type Permission =
   | 'edit_housekeeping_tasks'
   | 'close_housekeeping_tasks'
 
-  // --- F&B ---
+  // --- F&B & BREAKFAST LIST ---
   | 'view_fb_orders'
   | 'create_fb_orders'
   | 'edit_fb_orders'
   | 'cancel_fb_orders'
   | 'delete_fb_orders'
+  | 'view_breakfast_list'
+  | 'serve_breakfast'
+  | 'manage_breakfast_list'
+  | 'export_breakfast_list'
+
+  // --- TASKS & WORKFLOWS ---
+  | 'view_tasks'
+  | 'create_tasks'
+  | 'edit_tasks'
+  | 'delete_tasks'
+  | 'manage_tasks'
 
   // --- ACCOUNTING & LEDGER ---
   | 'view_ledger'
@@ -52,10 +67,16 @@ export type Permission =
   | 'export_financial_data'
   | 'view_total_revenue_collected'
 
-  // --- REPORTS ---
+  // --- REPORTS & DSS ---
   | 'view_reports'
   | 'export_reports'
   | 'print_reports'
+  | 'view_dss_report'
+  | 'export_dss_report'
+
+  // --- PROMOTIONS & DISCOUNTS ---
+  | 'view_promotions'
+  | 'manage_promotions'
 
   // --- SETTINGS ---
   | 'view_settings'
@@ -167,6 +188,14 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
     ]
   },
   {
+    id: 'operations',
+    label: 'Operations Hub',
+    description: 'Unified property check-in/out, arrivals/departures, and floor operations view',
+    permissions: [
+      { id: 'view_operations', label: 'View Operations Hub', description: 'Access unified daily hotel operations center' },
+    ]
+  },
+  {
     id: 'reservations',
     label: 'Reservations & Front Desk',
     description: 'Booking operations, reservation edits, check-in, and check-out',
@@ -204,6 +233,7 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
     description: 'Room inventory, maintenance blocking, and status control',
     permissions: [
       { id: 'view_rooms', label: 'View Rooms', description: 'View room grid and status' },
+      { id: 'view_room_status', label: 'View Live Room Status Matrix', description: 'Access real-time room cleanliness and occupancy status board' },
       { id: 'change_room_status', label: 'Change Room Status', description: 'Change physical room status (Clean, Dirty, Maintenance, Out of Service)' },
       { id: 'create_rooms', label: 'Create Rooms', description: 'Add new rooms to property' },
       { id: 'edit_rooms', label: 'Edit Rooms', description: 'Change room numbers, types, or base rates' },
@@ -234,6 +264,29 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
       { id: 'edit_fb_orders', label: 'Edit F&B Orders', description: 'Modify line items and quantities' },
       { id: 'cancel_fb_orders', label: 'Cancel F&B Orders', description: 'Void or cancel kitchen orders' },
       { id: 'delete_fb_orders', label: 'Delete F&B Orders', description: 'Remove F&B order history' },
+    ]
+  },
+  {
+    id: 'breakfast_list',
+    label: 'Breakfast List & Meal Roster',
+    description: 'Daily guest breakfast entitlements, service tracking, and roster export',
+    permissions: [
+      { id: 'view_breakfast_list', label: 'View Breakfast List', description: 'View daily guest breakfast eligibility roster' },
+      { id: 'serve_breakfast', label: 'Serve / Mark Breakfast', description: 'Mark guest breakfast entitlements as served' },
+      { id: 'manage_breakfast_list', label: 'Manage Breakfast Plans & Overrides', description: 'Configure breakfast entitlements and meal plan notes' },
+      { id: 'export_breakfast_list', label: 'Export / Print Breakfast List', description: 'Download CSV or print daily breakfast roster' },
+    ]
+  },
+  {
+    id: 'tasks',
+    label: 'Tasks & Operational Assignments',
+    description: 'Cross-department property tasks, follow-ups, and shift checklists',
+    permissions: [
+      { id: 'view_tasks', label: 'View Tasks Board', description: 'Browse hotel tasks and operational follow-ups' },
+      { id: 'create_tasks', label: 'Create Tasks', description: 'Add and assign new operational tasks' },
+      { id: 'edit_tasks', label: 'Edit / Update Tasks', description: 'Update task statuses, due dates, and notes' },
+      { id: 'delete_tasks', label: 'Delete Tasks', description: 'Remove tasks from the property board' },
+      { id: 'manage_tasks', label: 'Manage All Property Tasks', description: 'Full administrative control over all department task queues' },
     ]
   },
   {
@@ -318,11 +371,22 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   {
     id: 'reports',
     label: 'Reports & Business Intelligence',
-    description: 'Managerial, occupancy, financial, and tax reports',
+    description: 'Managerial, occupancy, financial, tax, and DSS compliance reports',
     permissions: [
       { id: 'view_reports', label: 'View Reports', description: 'Access PMS reports repository' },
       { id: 'export_reports', label: 'Export Reports', description: 'Download report files in CSV / Excel' },
       { id: 'print_reports', label: 'Print Reports', description: 'Print shift and operational reports' },
+      { id: 'view_dss_report', label: 'View DSS Guest Report', description: 'Access Nigerian Immigration / DSS daily guest security report' },
+      { id: 'export_dss_report', label: 'Export / Print DSS Report', description: 'Export or print official DSS guest submission records' },
+    ]
+  },
+  {
+    id: 'promotions',
+    label: 'Discounts & Promotional Campaigns',
+    description: 'Promo codes, seasonal discounts, and promotional campaign management',
+    permissions: [
+      { id: 'view_promotions', label: 'View Promotions & Discounts', description: 'Browse active discount codes and promotional campaigns' },
+      { id: 'manage_promotions', label: 'Manage Promotions & Discounts', description: 'Create, edit, activate, and deactivate discount campaigns' },
     ]
   },
   {
@@ -371,9 +435,10 @@ export const SYSTEM_ROLE_TEMPLATES: Record<string, { name: string; description: 
     name: 'Front Desk Agent',
     description: 'Check-in, check-out, bookings, and guest folio billing',
     permissions: [
-      'view_dashboard', 'view_reservations', 'create_reservations', 'edit_reservations',
+      'view_dashboard', 'view_operations', 'view_reservations', 'create_reservations', 'edit_reservations',
       'check_in_guests', 'check_out_guests', 'extend_stay', 'view_guests', 'add_guests',
-      'edit_guests', 'view_rooms', 'view_housekeeping', 'view_fb_orders', 'create_fb_orders',
+      'edit_guests', 'view_rooms', 'view_room_status', 'view_housekeeping', 'view_fb_orders', 'create_fb_orders',
+      'view_breakfast_list', 'serve_breakfast', 'view_tasks', 'create_tasks', 'edit_tasks', 'view_dss_report',
       'view_ledger', 'post_charges', 'receive_payments', 'receive_payment',
       // Legacy aliases
       'access_front_desk', 'edit_guest_profiles', 'process_payments'
@@ -383,12 +448,15 @@ export const SYSTEM_ROLE_TEMPLATES: Record<string, { name: string; description: 
     name: 'Front Desk Supervisor',
     description: 'Front desk operations plus voids, room blocks, cancellations, and night audit',
     permissions: [
-      'view_dashboard', 'export_dashboard', 'view_reservations', 'create_reservations',
+      'view_dashboard', 'export_dashboard', 'view_operations', 'view_reservations', 'create_reservations',
       'edit_reservations', 'cancel_reservations', 'check_in_guests', 'check_out_guests',
       'override_checkout', 'extend_stay', 'view_guests', 'add_guests', 'edit_guests',
-      'view_rooms', 'block_rooms', 'unblock_rooms', 'view_housekeeping', 'view_fb_orders',
-      'create_fb_orders', 'view_ledger', 'post_charges', 'receive_payments', 'receive_payment',
-      'void_transaction', 'run_night_audit', 'view_reports', 'export_reports', 'print_reports',
+      'view_rooms', 'view_room_status', 'change_room_status', 'block_rooms', 'unblock_rooms', 'view_housekeeping', 'view_fb_orders',
+      'create_fb_orders', 'view_breakfast_list', 'serve_breakfast', 'manage_breakfast_list', 'export_breakfast_list',
+      'view_tasks', 'create_tasks', 'edit_tasks', 'manage_tasks',
+      'view_ledger', 'post_charges', 'receive_payments', 'receive_payment',
+      'void_transaction', 'run_night_audit', 'view_reports', 'export_reports', 'print_reports', 'view_dss_report', 'export_dss_report',
+      'view_promotions',
       // Legacy aliases
       'access_front_desk', 'manage_rooms', 'create_room_blocks', 'remove_room_blocks',
       'edit_guest_profiles', 'process_payments', 'nightly_audit', 'view_reports'
@@ -405,7 +473,8 @@ export const SYSTEM_ROLE_TEMPLATES: Record<string, { name: string; description: 
       'create_ledger_entries', 'approve_ledger_transactions', 'reverse_ledger_transactions',
       'view_house_accounts', 'create_house_accounts', 'edit_house_accounts',
       'receive_payment', 'reverse_payment', 'approve_refund', 'void_transaction',
-      'view_reports', 'export_reports', 'print_reports',
+      'view_reports', 'export_reports', 'print_reports', 'view_dss_report', 'export_dss_report',
+      'view_promotions',
       // Legacy aliases
       'view_financial_records', 'process_payments', 'process_refunds', 'view_reports', 'export_reports'
     ]
@@ -414,7 +483,8 @@ export const SYSTEM_ROLE_TEMPLATES: Record<string, { name: string; description: 
     name: 'Night Auditor',
     description: 'End-of-day financial reconciliation, room charge posting, and date rollover',
     permissions: [
-      'view_dashboard', 'export_dashboard', 'view_reservations', 'view_rooms',
+      'view_dashboard', 'export_dashboard', 'view_operations', 'view_reservations', 'view_rooms', 'view_room_status',
+      'view_breakfast_list', 'view_tasks', 'view_dss_report', 'export_dss_report',
       'view_ledger', 'post_charges', 'receive_payments', 'run_night_audit',
       'approve_night_audit', 'reopen_audit', 'view_reports', 'export_reports', 'print_reports',
       // Legacy aliases
@@ -425,9 +495,10 @@ export const SYSTEM_ROLE_TEMPLATES: Record<string, { name: string; description: 
     name: 'Housekeeping Manager',
     description: 'Room cleanliness, cleaning task assignments, inspection, and linen inventory',
     permissions: [
-      'view_dashboard', 'view_rooms', 'change_room_status', 'block_rooms', 'unblock_rooms',
+      'view_dashboard', 'view_rooms', 'view_room_status', 'change_room_status', 'block_rooms', 'unblock_rooms',
       'view_housekeeping', 'assign_housekeeping_tasks', 'edit_housekeeping_tasks',
-      'close_housekeeping_tasks', 'view_inventory', 'edit_inventory',
+      'close_housekeeping_tasks', 'view_tasks', 'create_tasks', 'edit_tasks', 'manage_tasks',
+      'view_inventory', 'edit_inventory',
       // Legacy aliases
       'manage_rooms', 'manage_inventory'
     ]
@@ -438,7 +509,8 @@ export const SYSTEM_ROLE_TEMPLATES: Record<string, { name: string; description: 
     permissions: [
       'view_dashboard', 'export_dashboard', 'view_reservations', 'view_rooms',
       'block_rooms', 'unblock_rooms', 'view_rates', 'create_rates', 'edit_rates', 'delete_rates',
-      'view_reports', 'export_reports', 'print_reports',
+      'view_promotions', 'manage_promotions',
+      'view_reports', 'export_reports', 'print_reports', 'view_dss_report', 'export_dss_report',
       // Legacy aliases
       'manage_rooms', 'view_reports', 'export_reports', 'manage_corporate'
     ]
@@ -479,8 +551,11 @@ export const BASE_ROLE_PERMISSIONS: Record<string, Permission[]> = {
   receptionist: SYSTEM_ROLE_TEMPLATES.frontDeskAgent.permissions,
   accountant: SYSTEM_ROLE_TEMPLATES.accountant.permissions,
   housekeeper: SYSTEM_ROLE_TEMPLATES.housekeepingManager.permissions,
-  maintenance: ['view_rooms', 'block_rooms', 'unblock_rooms', 'view_inventory', 'manage_maintenance', 'manage_rooms'],
-  kitchen: SYSTEM_ROLE_TEMPLATES.frontDeskAgent.permissions.filter(p => p.includes('fb') || p === 'manage_kitchen'),
+  maintenance: ['view_rooms', 'view_room_status', 'block_rooms', 'unblock_rooms', 'view_inventory', 'manage_maintenance', 'manage_rooms', 'view_tasks', 'create_tasks', 'edit_tasks'],
+  kitchen: [
+    ...SYSTEM_ROLE_TEMPLATES.frontDeskAgent.permissions.filter(p => p.includes('fb') || p === 'manage_kitchen'),
+    'view_breakfast_list', 'serve_breakfast', 'manage_breakfast_list', 'export_breakfast_list', 'view_tasks'
+  ],
   corporate: ['view_reservations', 'view_ledger', 'manage_corporate'],
   staff: ['view_dashboard', 'view_reservations', 'view_rooms']
 };
@@ -540,8 +615,9 @@ const PERMISSION_FIELD_PATH_MAP: Record<string, { modules: string[]; actions: st
 
   // Rooms
   view_rooms: { modules: ['rooms'], actions: ['view', 'viewRooms', 'read'] },
-  change_room_status: { modules: ['rooms', 'housekeeping'], actions: ['changeStatus', 'change_room_status', 'updateStatus', 'status'] },
-  manage_rooms: { modules: ['rooms'], actions: ['manage', 'manageRooms', 'edit'] },
+  view_room_status: { modules: ['rooms', 'room_status'], actions: ['viewRoomStatus', 'view_room_status', 'view', 'read'] },
+  change_room_status: { modules: ['rooms', 'room_status', 'housekeeping'], actions: ['changeStatus', 'change_room_status', 'updateStatus', 'status'] },
+  manage_rooms: { modules: ['rooms', 'room_status'], actions: ['manage', 'manageRooms', 'edit'] },
   create_rooms: { modules: ['rooms'], actions: ['create', 'createRooms'] },
   edit_rooms: { modules: ['rooms'], actions: ['edit', 'editRooms'] },
   delete_rooms: { modules: ['rooms'], actions: ['delete', 'deleteRooms'] },
@@ -565,18 +641,33 @@ const PERMISSION_FIELD_PATH_MAP: Record<string, { modules: string[]; actions: st
   edit_housekeeping_tasks: { modules: ['housekeeping'], actions: ['edit', 'editTasks'] },
   close_housekeeping_tasks: { modules: ['housekeeping'], actions: ['close', 'closeTasks'] },
 
-  // Kitchen / F&B
+  // Kitchen / F&B & Breakfast List
   view_fb_orders: { modules: ['kitchen', 'fandb'], actions: ['view', 'viewOrders', 'read'] },
   create_fb_orders: { modules: ['kitchen', 'fandb'], actions: ['create', 'createOrders'] },
   edit_fb_orders: { modules: ['kitchen', 'fandb'], actions: ['edit', 'editOrders'] },
   cancel_fb_orders: { modules: ['kitchen', 'fandb'], actions: ['cancel', 'cancelOrders'] },
   delete_fb_orders: { modules: ['kitchen', 'fandb'], actions: ['delete', 'deleteOrders'] },
   manage_kitchen: { modules: ['kitchen', 'fandb'], actions: ['manage', 'manageKitchen'] },
+  view_breakfast_list: { modules: ['breakfast_list', 'breakfastList'], actions: ['view', 'viewBreakfastList', 'read'] },
+  serve_breakfast: { modules: ['breakfast_list', 'breakfastList'], actions: ['serve', 'serveBreakfast'] },
+  manage_breakfast_list: { modules: ['breakfast_list', 'breakfastList'], actions: ['manage', 'manageBreakfastList', 'edit'] },
+  export_breakfast_list: { modules: ['breakfast_list', 'breakfastList'], actions: ['export', 'print', 'exportBreakfastList'] },
 
-  // Inventory
+  // Tasks
+  view_tasks: { modules: ['tasks'], actions: ['view', 'viewTasks', 'read'] },
+  create_tasks: { modules: ['tasks'], actions: ['create', 'add', 'createTasks'] },
+  edit_tasks: { modules: ['tasks'], actions: ['edit', 'update', 'editTasks'] },
+  delete_tasks: { modules: ['tasks'], actions: ['delete', 'deleteTasks'] },
+  manage_tasks: { modules: ['tasks'], actions: ['manage', 'manageTasks'] },
+
+  // Inventory & Rates
   view_inventory: { modules: ['inventory'], actions: ['view', 'viewInventory', 'read'] },
   manage_inventory: { modules: ['inventory'], actions: ['manage', 'manageInventory'] },
   edit_inventory: { modules: ['inventory'], actions: ['edit', 'editInventory'] },
+  view_rates: { modules: ['rates'], actions: ['view', 'viewRates', 'read'] },
+  create_rates: { modules: ['rates'], actions: ['create', 'createRates'] },
+  edit_rates: { modules: ['rates'], actions: ['edit', 'editRates'] },
+  delete_rates: { modules: ['rates'], actions: ['delete', 'deleteRates'] },
 
   // Maintenance
   manage_maintenance: { modules: ['maintenance'], actions: ['manage', 'view'] },
@@ -584,19 +675,32 @@ const PERMISSION_FIELD_PATH_MAP: Record<string, { modules: string[]; actions: st
   // Corporate
   manage_corporate: { modules: ['corporate'], actions: ['manage'] },
 
-  // Finance
+  // Finance, Debt Ledger & House Accounts
   view_financial_records: { modules: ['finance'], actions: ['view', 'viewRecords', 'read'] },
   view_ledger: { modules: ['finance'], actions: ['viewLedger', 'ledger'] },
+  create_ledger_entries: { modules: ['finance'], actions: ['createLedgerEntries', 'create_ledger_entries'] },
+  approve_ledger_transactions: { modules: ['finance'], actions: ['approveLedgerTransactions', 'approve_ledger_transactions'] },
+  reverse_ledger_transactions: { modules: ['finance'], actions: ['reverseLedgerTransactions', 'reverse_ledger_transactions'] },
   process_payments: { modules: ['finance'], actions: ['payments', 'processPayments'] },
   receive_payment: { modules: ['finance'], actions: ['payments', 'receivePayment', 'receivePayments'] },
   receive_payments: { modules: ['finance'], actions: ['payments', 'receivePayment', 'receivePayments'] },
+  reverse_payment: { modules: ['finance'], actions: ['reversePayment', 'reverse_payment'] },
   post_charges: { modules: ['finance'], actions: ['postCharges', 'charges'] },
   process_refunds: { modules: ['finance'], actions: ['refunds', 'processRefunds'] },
+  approve_refund: { modules: ['finance'], actions: ['approveRefund', 'approve_refund'] },
+  reverse_transactions: { modules: ['finance'], actions: ['reverseTransactions', 'reverse_transactions'] },
   void_transaction: { modules: ['finance'], actions: ['void', 'voidTransaction'] },
   export_financial_data: { modules: ['finance'], actions: ['export', 'exportFinancial'] },
   view_total_revenue_collected: { modules: ['finance', 'dashboard'], actions: ['viewTotalRevenueCollected', 'view_total_revenue_collected'] },
-  view_debt_ledger: { modules: ['finance'], actions: ['viewDebtLedger', 'debtLedger'] },
-  view_city_ledger: { modules: ['finance'], actions: ['viewCityLedger', 'cityLedger'] },
+  view_debt_ledger: { modules: ['finance', 'debt_ledger'], actions: ['viewDebtLedger', 'debtLedger', 'view'] },
+  transfer_debt: { modules: ['finance', 'debt_ledger'], actions: ['transferDebt', 'transfer_debt', 'transfer'] },
+  adjust_debt: { modules: ['finance', 'debt_ledger'], actions: ['adjustDebt', 'adjust_debt', 'adjust'] },
+  write_off_debt: { modules: ['finance', 'debt_ledger'], actions: ['writeOffDebt', 'write_off_debt', 'writeOff'] },
+  view_city_ledger: { modules: ['finance', 'corporate'], actions: ['viewCityLedger', 'cityLedger'] },
+  view_house_accounts: { modules: ['finance', 'house_accounts'], actions: ['viewHouseAccounts', 'view_house_accounts', 'view'] },
+  create_house_accounts: { modules: ['finance', 'house_accounts'], actions: ['createHouseAccounts', 'create_house_accounts', 'create'] },
+  edit_house_accounts: { modules: ['finance', 'house_accounts'], actions: ['editHouseAccounts', 'edit_house_accounts', 'edit'] },
+  close_house_accounts: { modules: ['finance', 'house_accounts'], actions: ['closeHouseAccounts', 'close_house_accounts', 'close'] },
 
   // Audits
   nightly_audit: { modules: ['audits'], actions: ['view', 'run', 'audit'] },
@@ -604,13 +708,20 @@ const PERMISSION_FIELD_PATH_MAP: Record<string, { modules: string[]; actions: st
   approve_night_audit: { modules: ['audits'], actions: ['approve', 'approveNightAudit'] },
   reopen_audit: { modules: ['audits'], actions: ['reopen', 'reopenAudit'] },
 
-  // Reports
+  // Reports & DSS
   view_reports: { modules: ['reports'], actions: ['view', 'viewReports', 'read'] },
   export_reports: { modules: ['reports'], actions: ['export', 'exportReports'] },
   print_reports: { modules: ['reports'], actions: ['print', 'printReports'] },
+  view_dss_report: { modules: ['dss_report', 'reports'], actions: ['viewDssReport', 'view_dss_report', 'view', 'read'] },
+  export_dss_report: { modules: ['dss_report', 'reports'], actions: ['exportDssReport', 'export_dss_report', 'export', 'print'] },
 
-  // Staff
+  // Promotions
+  view_promotions: { modules: ['promotions'], actions: ['view', 'viewPromotions', 'read'] },
+  manage_promotions: { modules: ['promotions'], actions: ['manage', 'managePromotions', 'edit', 'create'] },
+
+  // Staff & Activity Logs
   manage_staff: { modules: ['staff'], actions: ['manage', 'manageStaff'] },
+  manage_users_admin: { modules: ['staff'], actions: ['manageUsersAdmin', 'manage'] },
   view_users: { modules: ['staff'], actions: ['view', 'viewUsers', 'read'] },
   create_users: { modules: ['staff'], actions: ['create', 'createUsers'] },
   edit_users: { modules: ['staff'], actions: ['edit', 'editUsers'] },
@@ -619,21 +730,25 @@ const PERMISSION_FIELD_PATH_MAP: Record<string, { modules: string[]; actions: st
   suspend_users: { modules: ['staff'], actions: ['suspend', 'suspendUsers'] },
   reactivate_users: { modules: ['staff'], actions: ['reactivate', 'reactivateUsers'] },
   reset_passwords: { modules: ['staff'], actions: ['resetPasswords'] },
-  view_activity_logs: { modules: ['staff'], actions: ['viewActivityLogs', 'logs'] },
+  view_activity_logs: { modules: ['staff', 'activity_logs'], actions: ['viewActivityLogs', 'logs', 'view'] },
 
   // Settings
   view_settings: { modules: ['settings'], actions: ['view', 'viewSettings', 'read'] },
   edit_settings: { modules: ['settings'], actions: ['edit', 'editSettings'] },
   edit_hotel_settings: { modules: ['settings'], actions: ['editHotelSettings', 'edit'] },
+  manage_hotels: { modules: ['settings'], actions: ['manageHotels', 'manage_hotels'] },
   manage_roles: { modules: ['settings'], actions: ['manageRoles', 'roles'] },
+  manage_roles_admin: { modules: ['settings'], actions: ['manageRolesAdmin', 'manage_roles_admin', 'roles'] },
+  manage_permissions_admin: { modules: ['settings'], actions: ['managePermissionsAdmin', 'manage_permissions_admin'] },
 
   // Email Templates & Branding
   view_email_templates: { modules: ['email_templates', 'emailTemplates'], actions: ['view', 'read', 'viewEmailTemplates'] },
   manage_email_templates: { modules: ['email_templates', 'emailTemplates'], actions: ['manage', 'edit', 'publish', 'manageEmailTemplates'] },
 
-  // Dashboard
+  // Dashboard & Operations
   view_dashboard: { modules: ['dashboard'], actions: ['view', 'viewDashboard', 'read'] },
-  export_dashboard: { modules: ['dashboard'], actions: ['export', 'exportDashboard'] }
+  export_dashboard: { modules: ['dashboard'], actions: ['export', 'exportDashboard'] },
+  view_operations: { modules: ['operations'], actions: ['view', 'viewOperations', 'read'] }
 };
 
 /**
@@ -767,8 +882,9 @@ export const hasPermission = (
  * Used to determine Module Visibility:
  * If a user has ANY permission in a module, that module is visible to them.
  */
-const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
+export const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
   dashboard: ['view_dashboard', 'export_dashboard'],
+  operations: ['view_operations'],
   reservations: [
     'view_reservations', 
     'access_front_desk', 
@@ -800,7 +916,9 @@ const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
     'edit_guests', 
     'delete_guests', 
     'export_guests',
-    'deposit_guest_account',
+    'deposit_guest_account'
+  ],
+  loyalty: [
     'view_loyalty',
     'manage_loyalty'
   ],
@@ -811,10 +929,17 @@ const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
     'edit_rooms', 
     'block_rooms', 
     'unblock_rooms', 
-    'delete_rooms'
+    'delete_rooms',
+    'change_room_status'
+  ],
+  room_status: [
+    'view_room_status',
+    'change_room_status',
+    'manage_rooms'
   ],
   housekeeping: [
     'view_housekeeping', 
+    'change_room_status',
     'assign_housekeeping_tasks', 
     'edit_housekeeping_tasks', 
     'close_housekeeping_tasks'
@@ -827,13 +952,34 @@ const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
     'delete_fb_orders', 
     'manage_kitchen'
   ],
+  breakfast_list: [
+    'view_breakfast_list',
+    'serve_breakfast',
+    'manage_breakfast_list',
+    'export_breakfast_list'
+  ],
+  tasks: [
+    'view_tasks',
+    'create_tasks',
+    'edit_tasks',
+    'delete_tasks',
+    'manage_tasks'
+  ],
   inventory: [
     'view_inventory', 
     'manage_inventory', 
     'edit_inventory'
   ],
+  rates: [
+    'view_rates',
+    'create_rates',
+    'edit_rates',
+    'delete_rates'
+  ],
   maintenance: [
-    'manage_maintenance'
+    'manage_maintenance',
+    'block_rooms',
+    'unblock_rooms'
   ],
   corporate: [
     'manage_corporate', 
@@ -842,14 +988,33 @@ const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
   finance: [
     'view_financial_records', 
     'view_ledger', 
+    'create_ledger_entries',
+    'approve_ledger_transactions',
+    'reverse_ledger_transactions',
     'process_payments', 
     'receive_payments', 
+    'receive_payment',
+    'reverse_payment',
     'post_charges', 
-    'view_debt_ledger', 
-    'view_city_ledger', 
     'process_refunds', 
+    'approve_refund',
+    'reverse_transactions',
     'void_transaction', 
-    'export_financial_data'
+    'export_financial_data',
+    'view_total_revenue_collected',
+    'view_city_ledger'
+  ],
+  debt_ledger: [
+    'view_debt_ledger',
+    'transfer_debt',
+    'adjust_debt',
+    'write_off_debt'
+  ],
+  house_accounts: [
+    'view_house_accounts',
+    'create_house_accounts',
+    'edit_house_accounts',
+    'close_house_accounts'
   ],
   audits: [
     'nightly_audit', 
@@ -862,23 +1027,36 @@ const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
     'export_reports', 
     'print_reports'
   ],
+  dss_report: [
+    'view_dss_report',
+    'export_dss_report'
+  ],
+  promotions: [
+    'view_promotions',
+    'manage_promotions'
+  ],
   staff: [
     'manage_staff', 
     'view_users', 
-    'view_activity_logs', 
     'create_users', 
     'edit_users', 
     'delete_users', 
     'assign_roles', 
     'suspend_users', 
-    'reactivate_users', 
+    'reactivate_users',
     'reset_passwords'
+  ],
+  activity_logs: [
+    'view_activity_logs'
   ],
   settings: [
     'view_settings', 
     'edit_settings', 
     'edit_hotel_settings', 
-    'manage_roles'
+    'manage_hotels',
+    'manage_roles',
+    'manage_roles_admin',
+    'manage_permissions_admin'
   ],
   email_templates: [
     'view_email_templates',
@@ -886,27 +1064,29 @@ const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
   ]
 };
 
+export const MODULE_PERMISSION_MAP: Record<string, Permission[]> = MODULE_ACTION_PERMISSIONS;
+
 const DEPARTMENT_ALLOWED_MODULES: Record<string, string[]> = {
-  'front office': ['dashboard', 'reservations', 'frontDesk', 'rooms', 'guests', 'corporate'],
-  'front desk': ['dashboard', 'reservations', 'frontDesk', 'rooms', 'guests', 'corporate'],
-  'reception': ['dashboard', 'reservations', 'frontDesk', 'rooms', 'guests', 'corporate'],
-  'housekeeping': ['housekeeping'],
-  'food & beverage': ['kitchen', 'inventory'],
-  'f&b': ['kitchen', 'inventory'],
-  'f & b': ['kitchen', 'inventory'],
-  'kitchen': ['kitchen', 'inventory'],
-  'restaurant': ['kitchen', 'inventory'],
-  'maintenance / engineering': ['maintenance'],
-  'maintenance': ['maintenance'],
-  'engineering': ['maintenance'],
-  'finance & accounting': ['dashboard', 'finance', 'reports', 'audits', 'corporate'],
-  'finance': ['dashboard', 'finance', 'reports', 'audits', 'corporate'],
-  'accounting': ['dashboard', 'finance', 'reports', 'audits', 'corporate'],
-  'sales & marketing': ['dashboard', 'reservations', 'guests', 'corporate', 'reports'],
-  'sales': ['dashboard', 'reservations', 'guests', 'corporate', 'reports'],
-  'human resources': ['dashboard', 'staff'],
-  'hr': ['dashboard', 'staff'],
-  'security': ['dashboard', 'rooms', 'guests', 'reports'],
+  'front office': ['dashboard', 'operations', 'reservations', 'frontDesk', 'rooms', 'room_status', 'guests', 'loyalty', 'breakfast_list', 'tasks', 'dss_report', 'corporate'],
+  'front desk': ['dashboard', 'operations', 'reservations', 'frontDesk', 'rooms', 'room_status', 'guests', 'loyalty', 'breakfast_list', 'tasks', 'dss_report', 'corporate'],
+  'reception': ['dashboard', 'operations', 'reservations', 'frontDesk', 'rooms', 'room_status', 'guests', 'loyalty', 'breakfast_list', 'tasks', 'dss_report', 'corporate'],
+  'housekeeping': ['housekeeping', 'room_status', 'tasks'],
+  'food & beverage': ['kitchen', 'breakfast_list', 'inventory', 'tasks'],
+  'f&b': ['kitchen', 'breakfast_list', 'inventory', 'tasks'],
+  'f & b': ['kitchen', 'breakfast_list', 'inventory', 'tasks'],
+  'kitchen': ['kitchen', 'breakfast_list', 'inventory', 'tasks'],
+  'restaurant': ['kitchen', 'breakfast_list', 'inventory', 'tasks'],
+  'maintenance / engineering': ['maintenance', 'room_status', 'tasks'],
+  'maintenance': ['maintenance', 'room_status', 'tasks'],
+  'engineering': ['maintenance', 'room_status', 'tasks'],
+  'finance & accounting': ['dashboard', 'finance', 'debt_ledger', 'house_accounts', 'reports', 'dss_report', 'audits', 'corporate', 'rates', 'activity_logs'],
+  'finance': ['dashboard', 'finance', 'debt_ledger', 'house_accounts', 'reports', 'dss_report', 'audits', 'corporate', 'rates', 'activity_logs'],
+  'accounting': ['dashboard', 'finance', 'debt_ledger', 'house_accounts', 'reports', 'dss_report', 'audits', 'corporate', 'rates', 'activity_logs'],
+  'sales & marketing': ['dashboard', 'reservations', 'guests', 'loyalty', 'promotions', 'rates', 'corporate', 'reports', 'dss_report'],
+  'sales': ['dashboard', 'reservations', 'guests', 'loyalty', 'promotions', 'rates', 'corporate', 'reports', 'dss_report'],
+  'human resources': ['dashboard', 'staff', 'activity_logs', 'tasks'],
+  'hr': ['dashboard', 'staff', 'activity_logs', 'tasks'],
+  'security': ['dashboard', 'operations', 'rooms', 'room_status', 'guests', 'reports', 'dss_report', 'activity_logs'],
 };
 
 /**

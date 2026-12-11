@@ -3,6 +3,7 @@ import { collection, onSnapshot, query } from 'firebase/firestore';
 import { db, handleFirestoreError } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { Reservation, Guest, OperationType } from '../types';
+import { hasPermission } from '../utils/permissions';
 import { printDocument } from '../utils/printUtils';
 import { 
   FileText, 
@@ -53,7 +54,9 @@ export interface DSSGuestRecord {
 }
 
 export function DSSGuestReport() {
-  const { hotel } = useAuth();
+  const { hotel, profile, customRoles } = useAuth();
+  const canViewDss = hasPermission(profile, 'view_dss_report', customRoles) || hasPermission(profile, 'export_dss_report', customRoles);
+  const canExportDss = hasPermission(profile, 'export_dss_report', customRoles);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [guests, setGuests] = useState<Guest[]>([]);
   const [loading, setLoading] = useState(true);
@@ -75,7 +78,10 @@ export function DSSGuestReport() {
 
   // Live listener for reservations
   useEffect(() => {
-    if (!hotel?.id) return;
+    if (!hotel?.id || !canViewDss) {
+      setLoading(false);
+      return;
+    }
     const resRef = collection(db, 'hotels', hotel.id, 'reservations');
 
     const unsub = onSnapshot(resRef, (snap) => {
@@ -88,11 +94,11 @@ export function DSSGuestReport() {
     });
 
     return () => unsub();
-  }, [hotel?.id]);
+  }, [hotel?.id, canViewDss]);
 
   // Live listener for guests
   useEffect(() => {
-    if (!hotel?.id) return;
+    if (!hotel?.id || !canViewDss) return;
     const guestsRef = collection(db, 'hotels', hotel.id, 'guests');
 
     const unsub = onSnapshot(guestsRef, (snap) => {
@@ -103,7 +109,7 @@ export function DSSGuestReport() {
     });
 
     return () => unsub();
-  }, [hotel?.id]);
+  }, [hotel?.id, canViewDss]);
 
   // Quick guest profile lookup map by ID or Phone
   const guestMap = useMemo(() => {
@@ -227,6 +233,10 @@ export function DSSGuestReport() {
 
   // PDF Export
   const handleExportPDF = () => {
+    if (!canExportDss) {
+      toast.error('You do not have permission (export_dss_report) to export DSS reports.');
+      return;
+    }
     const doc = new jsPDF('landscape');
     const hotelName = hotel?.name || 'Hotel Property';
     const title = `${hotelName} - DSS / Daily Summary Statement (Guest Register)`;
@@ -275,6 +285,10 @@ export function DSSGuestReport() {
 
   // Excel Export
   const handleExportExcel = () => {
+    if (!canExportDss) {
+      toast.error('You do not have permission (export_dss_report) to export DSS reports.');
+      return;
+    }
     const cleanHotel = (hotel?.name || 'Hotel').replace(/[^a-zA-Z0-9]/g, '_');
     const data = filteredRecords.map(r => ({
       'Guest Name': r.guestName,
@@ -295,6 +309,10 @@ export function DSSGuestReport() {
 
   // Print
   const handlePrint = () => {
+    if (!canExportDss) {
+      toast.error('You do not have permission (export_dss_report) to print DSS reports.');
+      return;
+    }
     printDocument(document.getElementById('dss-guest-report-print-container'), {
       title: `${hotel?.name || 'Hotel'}_DSS_Guest_Register_${activeInterval.label}`,
       pageSize: 'A4 landscape',
@@ -302,6 +320,14 @@ export function DSSGuestReport() {
       landscape: true
     });
   };
+
+  if (!canViewDss) {
+    return (
+      <div className="p-8 text-center text-zinc-400">
+        Access Restricted: You do not have permission (view_dss_report) to view the DSS Guest Register.
+      </div>
+    );
+  }
 
   const hotelDisplayName = hotel?.name || 'Hotel Property';
 
@@ -401,29 +427,31 @@ export function DSSGuestReport() {
         </div>
 
         {/* Actions */}
-        <div className="flex items-center gap-2">
-          <button
-            onClick={handlePrint}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-semibold transition-all"
-          >
-            <Printer size={14} />
-            <span>Print</span>
-          </button>
-          <button
-            onClick={handleExportPDF}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-semibold transition-all"
-          >
-            <Download size={14} />
-            <span>PDF</span>
-          </button>
-          <button
-            onClick={handleExportExcel}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 text-xs font-semibold transition-all"
-          >
-            <FileSpreadsheet size={14} />
-            <span>Excel</span>
-          </button>
-        </div>
+        {canExportDss && (
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handlePrint}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-semibold transition-all"
+            >
+              <Printer size={14} />
+              <span>Print</span>
+            </button>
+            <button
+              onClick={handleExportPDF}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-semibold transition-all"
+            >
+              <Download size={14} />
+              <span>PDF</span>
+            </button>
+            <button
+              onClick={handleExportExcel}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 text-xs font-semibold transition-all"
+            >
+              <FileSpreadsheet size={14} />
+              <span>Excel</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Time Range Selector Bar */}

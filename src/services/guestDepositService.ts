@@ -16,6 +16,7 @@ import {
 import { getReservationLiveBalance } from '../utils/billingEngine';
 import { hasPermission } from '../utils/permissions';
 import { notifyPlatformEvent, notifyReservationEmailEvent } from './transactionalEmailClient';
+import { round2, toKobo } from '../modules/shared/folioSummary';
 
 export const GUEST_DEPOSIT_PERMISSION_DENIED_MESSAGE =
   'Unauthorized: You do not have the "Deposit Money to Guest Account" permission.';
@@ -56,17 +57,17 @@ export function validateDepositApplication(
   if (req <= 0) {
     return { isValid: false, error: 'Amount must be greater than zero.', appliedAmount: 0 };
   }
-  if (avail <= 0.009) {
+  if (toKobo(avail) <= 0) {
     return {
       isValid: false,
       error: 'This guest has no available deposit balance in their account.',
       appliedAmount: 0,
     };
   }
-  if (req > avail + 0.01) {
+  if (toKobo(req) > toKobo(avail)) {
     return {
       isValid: false,
-      error: `Requested amount (${req.toLocaleString()}) exceeds guest's available deposit balance (${avail.toLocaleString()}).`,
+      error: `Requested amount (${round2(req).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) exceeds guest's available deposit balance (${round2(avail).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}).`,
       appliedAmount: 0,
     };
   }
@@ -557,11 +558,11 @@ export async function applyGuestDepositToGroup(
   let latestBalanceAfter = Math.max(0, roundMoney(guestData.depositBalance || 0));
 
   for (const res of targets) {
-    if (remaining <= 0.01) break;
+    if (toKobo(remaining) <= 0) break;
     const owed = Math.max(0, getReservationLiveBalance(res, hotel));
-    if (owed <= 0.01) continue;
+    if (toKobo(owed) <= 0) continue;
     const alloc = roundMoney(Math.min(remaining, owed));
-    if (alloc <= 0.01) continue;
+    if (toKobo(alloc) <= 0) continue;
 
     const isChild = res.id !== masterReservation.id;
     const result = await applyGuestDepositToReservation(hotelId, guestId, res.id, alloc, userContext, {
@@ -577,7 +578,7 @@ export async function applyGuestDepositToGroup(
     remaining = roundMoney(remaining - alloc);
   }
 
-  if (remaining > 0.01) {
+  if (toKobo(remaining) > 0) {
     const result = await applyGuestDepositToReservation(
       hotelId,
       guestId,

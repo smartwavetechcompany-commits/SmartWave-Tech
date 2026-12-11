@@ -21,6 +21,7 @@ import {
 import { DEFAULT_SETTINGS } from '../constants';
 import { hasPermission } from '../utils/permissions';
 import { notifyPlatformEvent } from './transactionalEmailClient';
+import { round2 } from '../modules/shared/folioSummary';
 import {
   HARD_MIN_REDEMPTION_POINTS,
   HARD_MAX_REDEMPTION_POINTS_PER_BOOKING,
@@ -1029,7 +1030,7 @@ export async function redeemGuestLoyaltyPoints(
           guestName: guest.name,
           transactionType: 'Points Redemption',
           pointsFormatted: `-${tx.points.toLocaleString()} pts`,
-          monetaryValueFormatted: `${symbol}${(tx.monetaryValue || 0).toLocaleString()}`,
+          monetaryValueFormatted: `${symbol}${round2(tx.monetaryValue || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
           updatedBalanceFormatted: `${acc.availablePoints.toLocaleString()} pts`,
           membershipLevel: acc.membershipLevelName,
           transactionDate: formatReadableDate(tx.timestamp),

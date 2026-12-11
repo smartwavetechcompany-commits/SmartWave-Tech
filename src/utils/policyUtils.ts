@@ -2,6 +2,7 @@ import { Hotel, UserProfile, Reservation, Room, LedgerEntry, Guest } from '../ty
 import { hasPermission } from './permissions';
 import { differenceInDays } from 'date-fns';
 import { getReservationLiveBalance } from './billingEngine';
+import { formatPMSCurrency, isSettledKobo, round2, toKobo } from '../modules/shared/folioSummary';
 
 import { validateGuestAccount } from '../services/financialService';
 
@@ -42,8 +43,7 @@ const POLICY_CURRENCY_SYMBOLS: Record<string, string> = {
 
 function formatPolicyCurrency(amount: number, hotel?: Hotel | null): string {
   const code = String(hotel?.defaultCurrency || 'NGN').toUpperCase();
-  const sym = POLICY_CURRENCY_SYMBOLS[code] || `${code} `;
-  return `${sym}${Math.round(Number(amount) || 0).toLocaleString()}`;
+  return formatPMSCurrency(round2(Number(amount) || 0), code);
 }
 
 export function buildPolicyBlockResult(
@@ -127,7 +127,7 @@ export const canCheckout = (
   const outstandingBalance = getReservationLiveBalance(reservation, hotel, ledgerEntries);
 
   // Scenario 1: Guest Has Fully Paid
-  if (outstandingBalance <= 0.01) {
+  if (isSettledKobo(outstandingBalance)) {
     return { allowed: true };
   }
 
@@ -205,7 +205,7 @@ export const validateCheckoutPartialPayment = (
   if (!settings || settings.allowPartialPaymentCheckout !== false || !isCheckoutSettlement) {
     return { allowed: true };
   }
-  if (outstandingBalance > 0.01 && paymentAmount + 0.01 < outstandingBalance) {
+  if (toKobo(outstandingBalance) > 0 && toKobo(paymentAmount) < toKobo(outstandingBalance)) {
     return buildPolicyBlockResult({
       policyName: 'Allow Partial Payment Checkout',
       policyCategory: 'Checkout Policies',
@@ -400,7 +400,7 @@ export const canCheckIn = (
   const paidAmount = (reservation.paidAmount || 0) + (reservation.totalDiscount || 0);
   if (settings?.requirePaymentBeforeCheckIn) {
     if (settings.allowCheckInPendingBalance === false) {
-      if (paidAmount + 0.01 < totalAmount) {
+      if (toKobo(paidAmount) < toKobo(totalAmount)) {
         return buildPolicyBlockResult({
           policyName: 'Pre-payment Requirement + Disallow Pending Balance Check-In',
           policyCategory: 'Check-In Protocols',
@@ -410,7 +410,7 @@ export const canCheckIn = (
           suggestedAction: 'Collect the remaining balance in Guest Folio before checking the guest in, or ask a Hotel Administrator to adjust Check-In Protocols.',
         });
       }
-    } else if (totalAmount > 0.01 && paidAmount <= 0.01) {
+    } else if (toKobo(totalAmount) > 0 && toKobo(paidAmount) <= 0) {
       return buildPolicyBlockResult({
         policyName: 'Pre-payment Requirement',
         policyCategory: 'Check-In Protocols',
@@ -420,7 +420,7 @@ export const canCheckIn = (
         suggestedAction: 'Record a deposit or upfront payment on the reservation before completing check-in, or ask a Hotel Administrator to review Pre-payment Requirement.',
       });
     }
-  } else if (settings?.allowCheckInPendingBalance === false && totalAmount > 0.01 && paidAmount <= 0.01) {
+  } else if (settings?.allowCheckInPendingBalance === false && toKobo(totalAmount) > 0 && toKobo(paidAmount) <= 0) {
     return buildPolicyBlockResult({
       policyName: 'Allow Pending Balance Check-In',
       policyCategory: 'Check-In Protocols',

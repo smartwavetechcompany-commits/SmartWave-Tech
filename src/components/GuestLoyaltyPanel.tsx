@@ -24,12 +24,14 @@ import {
   UserProfile,
 } from '../types';
 import { cn, formatCurrency } from '../utils';
+import { hasPermission } from '../utils/permissions';
 import { safeFormatDate } from '../utils/dateUtils';
 import {
   activateGuestLoyaltyAccount,
   awardAutomaticStayPoints,
   calculateRedemptionMonetaryValue,
   canManageLoyalty,
+  canViewLoyalty,
   evaluateLoyaltyPointsExpiry,
   evaluateStayEligibilityForAutoEarn,
   getLoyaltyPolicy,
@@ -111,6 +113,10 @@ export function GuestLoyaltyPanel({
 }: GuestLoyaltyPanelProps) {
   const policy = useMemo(() => getLoyaltyPolicy(hotel), [hotel]);
   const isManager = useMemo(() => canManageLoyalty(profile, customRoles), [profile, customRoles]);
+  const canView = useMemo(
+    () => canViewLoyalty(profile, customRoles) || hasPermission(profile, 'view_loyalty', customRoles),
+    [profile, customRoles]
+  );
 
   const [isActivating, setIsActivating] = useState(false);
   const [isSyncingStays, setIsSyncingStays] = useState(false);
@@ -359,6 +365,14 @@ export function GuestLoyaltyPanel({
       setIsRedeeming(false);
     }
   };
+
+  if (!canView) {
+    return (
+      <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6 text-center text-xs text-zinc-400">
+        Access Restricted: Loyalty permission (<span className="font-mono text-zinc-300">view_loyalty</span>) is required to view guest loyalty details.
+      </div>
+    );
+  }
 
   return (
     <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 sm:p-6 shadow-md space-y-5">

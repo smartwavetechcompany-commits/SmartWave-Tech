@@ -1165,7 +1165,7 @@ export function Dashboard() {
                     </defs>
                     <CartesianGrid strokeDasharray="3 3" stroke={isLight ? "#dce2eb" : "#27272a"} vertical={false} />
                     <XAxis dataKey="name" stroke={isLight ? "#64748b" : "#71717a"} fontSize={9} tickLine={false} axisLine={false} />
-                    <YAxis stroke={isLight ? "#64748b" : "#71717a"} fontSize={9} tickLine={false} axisLine={false} tickFormatter={(value) => currency === 'USD' ? `$${(value/exchangeRate).toFixed(0)}` : `₦${value.toLocaleString()}`} />
+                    <YAxis stroke={isLight ? "#64748b" : "#71717a"} fontSize={9} tickLine={false} axisLine={false} tickFormatter={(value) => currency === 'USD' ? `$${(value/exchangeRate).toFixed(2)}` : `₦${Number(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`} />
                     <Tooltip 
                       contentStyle={isLight
                         ? { backgroundColor: '#f8f9fb', border: '1px solid #cbd5e1', borderRadius: '8px', fontSize: '10px', color: '#0f172a', boxShadow: '0 8px 20px rgba(15,23,42,0.08)' }

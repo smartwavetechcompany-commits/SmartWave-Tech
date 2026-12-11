@@ -17,6 +17,7 @@ import type {
   Reservation,
 } from '../types';
 import { hasPermission } from '../utils/permissions';
+import { isSettledKobo, round2, toKobo } from '../modules/shared/folioSummary';
 
 export const CITY_LEDGER_ACCOUNT_TYPE_LABELS: Record<CityLedgerAccountType, string> = {
   corporate: 'Corporate Organisation',
@@ -69,8 +70,7 @@ export type CityLedgerAction =
   | 'export_reports';
 
 export const roundMoney = (val: number): number => {
-  if (!Number.isFinite(val)) return 0;
-  return Number(val.toFixed(2));
+  return round2(val);
 };
 
 export const parseDateSafe = (value?: string | Date | null): Date | null => {
@@ -212,7 +212,7 @@ export const validateCreditLimitHeadroom = (
   const add = Math.max(0, Number(additionalAmount) || 0);
   const projectedBalance = roundMoney(currentBalance + add);
   const availableCredit = roundMoney(Math.max(0, creditLimit - Math.max(0, currentBalance)));
-  const exceedsLimit = creditLimit > 0 && projectedBalance > creditLimit + 0.01;
+  const exceedsLimit = creditLimit > 0 && toKobo(projectedBalance) > toKobo(creditLimit);
   const excessAmount = exceedsLimit ? roundMoney(projectedBalance - creditLimit) : 0;
   return {
     creditLimit,
@@ -383,7 +383,7 @@ export const isDuplicateCityLedgerTransfer = (
       e.type === 'debit' &&
       e.reservationId === normalizedResId &&
       e.corporateId === normalizedCorpId &&
-      Math.abs((Number(e.amount) || 0) - roundedAmt) < 0.01
+      toKobo(Number(e.amount) || 0) === toKobo(roundedAmt)
     ) {
       const hasReversal = existingEntries.some(
         rev =>
@@ -391,7 +391,7 @@ export const isDuplicateCityLedgerTransfer = (
           rev.reservationId === normalizedResId &&
           rev.corporateId === normalizedCorpId &&
           (rev.description || '').toLowerCase().includes('reversal') &&
-          Math.abs((Number(rev.amount) || 0) - roundedAmt) < 0.01
+          toKobo(Number(rev.amount) || 0) === toKobo(roundedAmt)
       );
       if (!hasReversal) {
         return {
@@ -424,7 +424,7 @@ export const computeCityLedgerInvoiceStatus = (
       : Math.max(0, effectiveTotal - paid)
   );
 
-  if (outstanding <= 0.01) {
+  if (isSettledKobo(outstanding)) {
     return 'paid';
   }
 
@@ -438,7 +438,7 @@ export const computeCityLedgerInvoiceStatus = (
     }
   }
 
-  if (paid > 0.01) {
+  if (toKobo(paid) > 0) {
     return 'partially_paid';
   }
 
@@ -500,11 +500,11 @@ export const applyPaymentToCityLedgerInvoice = (
   const currentPaid = roundMoney(Math.max(0, Number(invoice.amountPaid) || 0));
   const currentOutstanding = roundMoney(Math.max(0, effectiveTotal - currentPaid));
 
-  if (currentOutstanding <= 0.01) {
+  if (isSettledKobo(currentOutstanding)) {
     throw new Error(`Invoice ${invoice.invoiceNumber} is already fully paid.`);
   }
 
-  if (amount > currentOutstanding + 0.01) {
+  if (toKobo(amount) > toKobo(currentOutstanding)) {
     throw new Error(
       `Payment amount (${amount.toFixed(2)}) exceeds remaining invoice balance (${currentOutstanding.toFixed(2)}).`
     );
@@ -530,7 +530,7 @@ export const applyPaymentToCityLedgerInvoice = (
 
   const nextStatus = computeCityLedgerInvoiceStatus(
     {
-      status: newOutstanding <= 0.01 ? 'paid' : 'partially_paid',
+      status: isSettledKobo(newOutstanding) ? 'paid' : 'partially_paid',
       originalAmount: invoice.originalAmount,
       amountPaid: newAmountPaid,
       adjustmentsNet: invoice.adjustmentsNet,
@@ -594,7 +594,7 @@ export const applyAdjustmentToCityLedgerInvoice = (
   const previousOutstanding = roundMoney(Math.max(0, Number(invoice.outstandingAmount) || 0));
 
   const signedDelta = input.type === 'debit_adjustment' ? amount : -amount;
-  if (signedDelta < 0 && amount > previousOutstanding + 0.01) {
+  if (signedDelta < 0 && toKobo(amount) > toKobo(previousOutstanding)) {
     throw new Error(
       `Credit adjustment (${amount.toFixed(2)}) cannot exceed remaining invoice outstanding balance (${previousOutstanding.toFixed(2)}).`
     );
@@ -622,7 +622,7 @@ export const applyAdjustmentToCityLedgerInvoice = (
 
   const nextStatus = computeCityLedgerInvoiceStatus(
     {
-      status: invoice.status === 'draft' ? 'draft' : (newOutstanding <= 0.01 ? 'paid' : 'issued'),
+      status: invoice.status === 'draft' ? 'draft' : (isSettledKobo(newOutstanding) ? 'paid' : 'issued'),
       originalAmount: invoice.originalAmount,
       amountPaid: invoice.amountPaid,
       adjustmentsNet: newAdjNet,
@@ -892,7 +892,7 @@ export const buildCityLedgerAgeingReport = (
 
     const effectiveTotal = roundMoney(Math.max(0, (Number(inv.originalAmount) || 0) + (Number(inv.adjustmentsNet) || 0)));
     const outstanding = roundMoney(Math.max(0, effectiveTotal - (Number(inv.amountPaid) || 0)));
-    if (outstanding <= 0.01) continue;
+    if (isSettledKobo(outstanding)) continue;
 
     const issueParsed = parseDateSafe(inv.issueDate || inv.createdAt);
     const issueMs = issueParsed ? issueParsed.getTime() : asOfMidnight;
@@ -941,7 +941,7 @@ export const buildCityLedgerAgeingReport = (
     const accountBal = roundMoney(Math.max(0, Number(acc.currentBalance) || 0));
     const alreadyInvoiced = invoicedOutstandingByAccount.get(acc.id) || 0;
     const uninvoicedRemainder = roundMoney(accountBal - alreadyInvoiced);
-    if (uninvoicedRemainder <= 0.01) continue;
+    if (toKobo(uninvoicedRemainder) <= 0) continue;
 
     // Determine oldest open corporate debit date from ledger (fallback to account.createdAt)
     const corpDebits = ledgerEntries
@@ -988,7 +988,7 @@ export const buildCityLedgerAgeingReport = (
   ageingInvoices.forEach(item => addInvoiceToBuckets(summary, item));
 
   const accountRows = Array.from(rowMap.values())
-    .filter(r => r.totalOutstanding > 0.01 || Boolean(options.accountId))
+    .filter(r => toKobo(r.totalOutstanding) > 0 || Boolean(options.accountId))
     .sort((a, b) => b.totalOutstanding - a.totalOutstanding);
 
   ageingInvoices.sort((a, b) => b.daysPastDue - a.daysPastDue || b.outstandingAmount - a.outstandingAmount);
@@ -1080,7 +1080,7 @@ export const buildCityLedgerReconciliation = (params: {
       .filter(inv => inv.status !== 'cancelled' && inv.status !== 'draft' && inv.status !== 'paid')
       .reduce((sum, inv) => {
         const eff = Math.max(0, (Number(inv.originalAmount) || 0) + (Number(inv.adjustmentsNet) || 0) - (Number(inv.amountPaid) || 0));
-        return sum + (eff > 0.01 ? eff : 0);
+        return sum + (toKobo(eff) > 0 ? eff : 0);
       }, 0)
   );
 

@@ -3,7 +3,10 @@ import { collection, getDocs, query, where } from 'firebase/firestore';
 import { LedgerEntry, Guest, Reservation, Hotel, FinanceRecord } from '../types';
 import { calculateStayDuration } from '../utils/dateUtils';
 import { calculateReservationAccount } from '../utils/financialUtils';
-import { isRateAdjustmentEntry, isValidPostedLedgerEntry } from '../modules/shared/folioSummary';
+import { isRateAdjustmentEntry, isValidPostedLedgerEntry, round2, toKobo } from '../modules/shared/folioSummary';
+
+const fmtNaira2 = (val: number) =>
+  round2(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export interface GuestAccountSummary {
   totalCharges: number;
@@ -309,14 +312,14 @@ export function calculateGuestFinancialPosition(
   // Outstanding balance: Total Charges - Net Credits (Payments + Discounts + Transfers minus Refunds)
   const netCredits = Math.max(0, totalCredits - totalRefunds);
   const rawBalance = totalCharges - netCredits;
-  const outstandingBalance = Number(rawBalance.toFixed(2));
+  const outstandingBalance = round2(rawBalance);
   const netAmountDue = Math.max(0, outstandingBalance);
   const creditBalance = Math.max(0, -outstandingBalance);
 
   let accountStatus: GuestAccountSummary['accountStatus'] = 'ZERO_BALANCE';
-  if (outstandingBalance > 0.01) {
+  if (toKobo(outstandingBalance) > 0) {
     accountStatus = 'OUTSTANDING';
-  } else if (outstandingBalance < -0.01) {
+  } else if (toKobo(outstandingBalance) < 0) {
     accountStatus = 'OVERPAID';
   } else {
     accountStatus = 'SETTLED';
@@ -384,25 +387,25 @@ export function validateGuestAccount(
   const violations: string[] = [];
 
   // Check A: Multi-point Balance Consistency (Ledger == Folio == Checkout == Profile)
-  if (Math.abs(ledgerBalance - profileBalance) > 0.5) {
-    violations.push(`PROFILE DISCREPANCY: Stored Guest Profile balance (₦${profileBalance.toLocaleString()}) does not match Ledger balance (₦${ledgerBalance.toLocaleString()}).`);
+  if (Math.abs(toKobo(ledgerBalance) - toKobo(profileBalance)) > 0) {
+    violations.push(`PROFILE DISCREPANCY: Stored Guest Profile balance (₦${fmtNaira2(profileBalance)}) does not match Ledger balance (₦${fmtNaira2(ledgerBalance)}).`);
   }
 
-  if (folioBalance !== undefined && Math.abs(ledgerBalance - currentFolioBalance) > 0.5) {
-    violations.push(`FOLIO DISCREPANCY: Folio view balance (₦${currentFolioBalance.toLocaleString()}) does not match Ledger balance (₦${ledgerBalance.toLocaleString()}).`);
+  if (folioBalance !== undefined && Math.abs(toKobo(ledgerBalance) - toKobo(currentFolioBalance)) > 0) {
+    violations.push(`FOLIO DISCREPANCY: Folio view balance (₦${fmtNaira2(currentFolioBalance)}) does not match Ledger balance (₦${fmtNaira2(ledgerBalance)}).`);
   }
 
-  if (checkoutBalance !== undefined && Math.abs(ledgerBalance - currentCheckoutBalance) > 0.5) {
-    violations.push(`CHECKOUT DISCREPANCY: Checkout total balance (₦${currentCheckoutBalance.toLocaleString()}) does not match Ledger balance (₦${ledgerBalance.toLocaleString()}).`);
+  if (checkoutBalance !== undefined && Math.abs(toKobo(ledgerBalance) - toKobo(currentCheckoutBalance)) > 0) {
+    violations.push(`CHECKOUT DISCREPANCY: Checkout total balance (₦${fmtNaira2(currentCheckoutBalance)}) does not match Ledger balance (₦${fmtNaira2(ledgerBalance)}).`);
   }
 
   // Check B: Contradictory Financial States
-  if (summary.outstandingBalance > 0.01 && summary.accountStatus === 'SETTLED') {
-    violations.push(`CRITICAL: Guest owes ₦${summary.outstandingBalance.toLocaleString()} but account is marked SETTLED.`);
+  if (toKobo(summary.outstandingBalance) > 0 && summary.accountStatus === 'SETTLED') {
+    violations.push(`CRITICAL: Guest owes ₦${fmtNaira2(summary.outstandingBalance)} but account is marked SETTLED.`);
   }
 
-  if (summary.creditBalance > 0.01 && summary.netAmountDue > 0.01) {
-    violations.push(`CRITICAL: Simultaneous Credit Balance (₦${summary.creditBalance.toLocaleString()}) and Debt (₦${summary.netAmountDue.toLocaleString()}).`);
+  if (toKobo(summary.creditBalance) > 0 && toKobo(summary.netAmountDue) > 0) {
+    violations.push(`CRITICAL: Simultaneous Credit Balance (₦${fmtNaira2(summary.creditBalance)}) and Debt (₦${fmtNaira2(summary.netAmountDue)}).`);
   }
 
   // Check C: Unverified/Corrupted Ledger Entries (from prohibited projection/forecast sources)

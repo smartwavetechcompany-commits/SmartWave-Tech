@@ -24,7 +24,17 @@ import {
   Layers,
   Check,
   Mail,
-  Lock
+  Lock,
+  Activity,
+  Award,
+  Coffee,
+  FileCheck,
+  Percent,
+  Tag,
+  Wallet,
+  CreditCard,
+  Compass,
+  Grid
 } from 'lucide-react';
 import { CustomRole } from '../types';
 import { Permission, SYSTEM_ROLE_TEMPLATES, BASE_ROLE_PERMISSIONS } from '../utils/permissions';
@@ -50,7 +60,7 @@ export interface ModuleDefinition {
 export const PMS_MODULES: ModuleDefinition[] = [
   {
     id: 'dashboard',
-    name: 'Dashboard & Operations',
+    name: 'Dashboard & Analytics',
     description: 'Property performance overview, live KPI metrics, action stream, and data export',
     icon: LayoutDashboard,
     color: 'emerald',
@@ -58,6 +68,17 @@ export const PMS_MODULES: ModuleDefinition[] = [
     granularPermissions: [
       { id: 'view_dashboard', name: 'View Dashboard', description: 'Access live occupancy, ADR, RevPAR, and action stream' },
       { id: 'export_dashboard', name: 'Export Dashboard Data', description: 'Download CSV and operational metrics' },
+    ]
+  },
+  {
+    id: 'operations',
+    name: 'Operations Hub',
+    description: 'Unified arrivals, departures, in-house status, and rapid floor check-in workspace',
+    icon: Compass,
+    color: 'teal',
+    primaryPermissions: ['view_operations'],
+    granularPermissions: [
+      { id: 'view_operations', name: 'View Operations Hub', description: 'Access unified daily hotel operations center and shift overview' },
     ]
   },
   {
@@ -92,7 +113,7 @@ export const PMS_MODULES: ModuleDefinition[] = [
   {
     id: 'guests',
     name: 'Guest Management (CRM)',
-    description: 'Guest customer profiles, identification records, stay histories, preferences, and blacklist',
+    description: 'Guest customer profiles, identification records, stay histories, preferences, and deposits',
     icon: Users,
     color: 'indigo',
     primaryPermissions: ['edit_guest_profiles', 'view_guests', 'add_guests', 'edit_guests'],
@@ -107,9 +128,21 @@ export const PMS_MODULES: ModuleDefinition[] = [
     ]
   },
   {
+    id: 'loyalty',
+    name: 'Guest Loyalty & Rewards',
+    description: 'Loyalty programme membership tiers, points balances, awards, deductions, and redemptions',
+    icon: Award,
+    color: 'amber',
+    primaryPermissions: ['view_loyalty'],
+    granularPermissions: [
+      { id: 'view_loyalty', name: 'View Guest Loyalty & Rewards', description: 'View guest loyalty points balances, tiers, and transaction history' },
+      { id: 'manage_loyalty', name: 'Manage Loyalty Points & Programme', description: 'Award, deduct, redeem loyalty points, and configure loyalty programme' },
+    ]
+  },
+  {
     id: 'rooms',
-    name: 'Rooms & Room Status',
-    description: 'Property room inventory, live room status matrix, maintenance blocking, and room setup',
+    name: 'Rooms & Inventory Setup',
+    description: 'Property room units, room types, maintenance blocking, and room configuration',
     icon: Bed,
     color: 'violet',
     primaryPermissions: ['view_rooms'],
@@ -122,6 +155,19 @@ export const PMS_MODULES: ModuleDefinition[] = [
       { id: 'block_rooms', name: 'Block Rooms (OOO)', description: 'Put rooms out of order for repairs or deep cleaning' },
       { id: 'unblock_rooms', name: 'Release Room Blocks', description: 'Return blocked rooms to sellable inventory' },
       { id: 'delete_rooms', name: 'Delete Rooms', description: 'Remove room units permanently' },
+    ]
+  },
+  {
+    id: 'room_status',
+    name: 'Live Room Status Matrix',
+    description: 'Real-time floor occupancy, housekeeping readiness board, and rapid room status updates',
+    icon: Grid,
+    color: 'purple',
+    primaryPermissions: ['view_room_status'],
+    granularPermissions: [
+      { id: 'view_room_status', name: 'View Room Status Board', description: 'Access live room status matrix and readiness indicators' },
+      { id: 'change_room_status', name: 'Update Room Status', description: 'Mark rooms Clean, Dirty, Maintenance, or Out of Service' },
+      { id: 'manage_rooms', name: 'Manage Room Status Board', description: 'Full control over room status transitions and readiness overrides' },
     ]
   },
   {
@@ -147,17 +193,31 @@ export const PMS_MODULES: ModuleDefinition[] = [
   {
     id: 'kitchen',
     name: 'Food & Beverage / POS',
-    description: 'Restaurant dining orders, kitchen display system, breakfast list, and room service billing',
+    description: 'Restaurant dining orders, kitchen display system, bar sales, and room service billing',
     icon: ChefHat,
     color: 'amber',
     primaryPermissions: ['manage_kitchen', 'view_fb_orders', 'create_fb_orders', 'edit_fb_orders'],
     granularPermissions: [
-      { id: 'manage_kitchen', name: 'Access F&B & Kitchen', description: 'Open restaurant order terminal and breakfast roster' },
-      { id: 'view_fb_orders', name: 'View Orders', description: 'Inspect dining, breakfast, and room service orders' },
+      { id: 'manage_kitchen', name: 'Access F&B & Kitchen', description: 'Open restaurant order terminal and POS outlets' },
+      { id: 'view_fb_orders', name: 'View Orders', description: 'Inspect dining, bar, and room service orders' },
       { id: 'create_fb_orders', name: 'Create Orders', description: 'Post new restaurant food & beverage tickets' },
       { id: 'edit_fb_orders', name: 'Modify Orders', description: 'Update ticket quantities, instructions, and items' },
       { id: 'cancel_fb_orders', name: 'Cancel / Void Orders', description: 'Void restaurant tickets with mandatory audit' },
       { id: 'delete_fb_orders', name: 'Delete Orders', description: 'Remove historical F&B orders' },
+    ]
+  },
+  {
+    id: 'breakfast_list',
+    name: 'Breakfast List & Meal Roster',
+    description: 'Daily guest breakfast entitlements, complimentary/paid meal tracking, and roster exports',
+    icon: Coffee,
+    color: 'orange',
+    primaryPermissions: ['view_breakfast_list', 'serve_breakfast'],
+    granularPermissions: [
+      { id: 'view_breakfast_list', name: 'View Breakfast List', description: 'View daily guest breakfast eligibility roster' },
+      { id: 'serve_breakfast', name: 'Serve / Mark Breakfast', description: 'Mark guest breakfast entitlements as served' },
+      { id: 'manage_breakfast_list', name: 'Manage Breakfast Plans & Overrides', description: 'Configure breakfast entitlements and meal plan notes' },
+      { id: 'export_breakfast_list', name: 'Export / Print Breakfast List', description: 'Download CSV or print daily breakfast roster' },
     ]
   },
   {
@@ -174,6 +234,20 @@ export const PMS_MODULES: ModuleDefinition[] = [
     ]
   },
   {
+    id: 'rates',
+    name: 'Room Rates & Pricing Tiers',
+    description: 'Room tariffs, seasonal rate plans, corporate rate agreements, and yield pricing rules',
+    icon: Tag,
+    color: 'sky',
+    primaryPermissions: ['view_rates'],
+    granularPermissions: [
+      { id: 'view_rates', name: 'View Room Rates', description: 'Inspect room rate tiers and seasonal tariffs' },
+      { id: 'create_rates', name: 'Create Rate Plans', description: 'Configure new room tariffs and package rates' },
+      { id: 'edit_rates', name: 'Edit Room Rates', description: 'Update existing room rate amounts and rules' },
+      { id: 'delete_rates', name: 'Delete Rate Plans', description: 'Remove inactive rate configurations' },
+    ]
+  },
+  {
     id: 'maintenance',
     name: 'Maintenance & Work Orders',
     description: 'Facility repair tickets, equipment servicing, out-of-order rooms, and inspections',
@@ -184,6 +258,21 @@ export const PMS_MODULES: ModuleDefinition[] = [
       { id: 'manage_maintenance', name: 'Access Maintenance', description: 'View and create facility work orders' },
       { id: 'block_rooms', name: 'Place Maintenance Block', description: 'Lock rooms for urgent plumbing, electrical or repairs' },
       { id: 'unblock_rooms', name: 'Clear Maintenance Block', description: 'Sign off on repairs and restore room to service' },
+    ]
+  },
+  {
+    id: 'tasks',
+    name: 'Tasks & Operational Assignments',
+    description: 'Cross-department property tasks, shift checklists, follow-ups, and team assignments',
+    icon: CheckSquare,
+    color: 'emerald',
+    primaryPermissions: ['view_tasks', 'create_tasks', 'edit_tasks'],
+    granularPermissions: [
+      { id: 'view_tasks', name: 'View Tasks Board', description: 'Browse operational tasks and assigned checklists' },
+      { id: 'create_tasks', name: 'Create Tasks', description: 'Create and assign new operational tasks' },
+      { id: 'edit_tasks', name: 'Edit / Update Tasks', description: 'Update task progress, priorities, and completion notes' },
+      { id: 'delete_tasks', name: 'Delete Tasks', description: 'Remove obsolete or completed tasks' },
+      { id: 'manage_tasks', name: 'Manage All Team Tasks', description: 'Administrative oversight of all department task queues' },
     ]
   },
   {
@@ -201,7 +290,7 @@ export const PMS_MODULES: ModuleDefinition[] = [
   {
     id: 'finance',
     name: 'Finance, Ledgers & Cashiering',
-    description: 'Financial ledger, payment processing, charge postings, refunds, void transactions, and Debt Ledger (AR)',
+    description: 'Financial ledger, payment processing, charge postings, refunds, and void transactions',
     icon: DollarSign,
     color: 'emerald',
     primaryPermissions: [
@@ -212,24 +301,52 @@ export const PMS_MODULES: ModuleDefinition[] = [
       'receive_payments', 
       'receive_payment', 
       'export_financial_data', 
-      'view_city_ledger', 
-      'view_debt_ledger'
+      'view_city_ledger'
     ],
     granularPermissions: [
       { id: 'view_financial_records', name: 'View Financial Records', description: 'Open financial summaries, cash drawer, and balances' },
-      { id: 'view_ledger', name: 'View Folios & Ledgers', description: 'Inspect guest, group, and house account folios' },
+      { id: 'view_ledger', name: 'View Folios & Ledgers', description: 'Inspect guest, group, and company folios' },
+      { id: 'create_ledger_entries', name: 'Create Ledger Entries', description: 'Post manual ledger journal adjustments' },
+      { id: 'approve_ledger_transactions', name: 'Approve Ledger Transactions', description: 'Authorize high-value ledger postings and journals' },
+      { id: 'reverse_ledger_transactions', name: 'Reverse Ledger Transactions', description: 'Rollback erroneous posted ledger journals' },
       { id: 'post_charges', name: 'Post Charges', description: 'Debit rooms with extra charges, amenities, or services' },
+      { id: 'receive_payment', name: 'Record Desk Payments', description: 'Record cash, POS, and transfer payments' },
       { id: 'receive_payments', name: 'Receive Payments', description: 'Process cash, card, and electronic payment receipts' },
+      { id: 'reverse_payment', name: 'Reverse Payment', description: 'Reverse a settled payment receipt' },
       { id: 'process_refunds', name: 'Process Refunds', description: 'Issue refunds to guests upon checkout or dispute' },
       { id: 'approve_refund', name: 'Approve High-Value Refunds', description: 'Authorize refunds exceeding managerial limit' },
       { id: 'void_transaction', name: 'Void Transactions', description: 'Void incorrect postings with audit trail justification' },
       { id: 'reverse_transactions', name: 'Reverse Transactions', description: 'Reverse settled ledger transactions' },
-      { id: 'view_debt_ledger', name: 'Outstanding Debt (AR)', description: 'Manage accounts receivable, unpaid folios, and debtor aging' },
-      { id: 'transfer_debt', name: 'Transfer Debt', description: 'Transfer balances to Corporate, City Ledger, or House folios' },
-      { id: 'adjust_debt', name: 'Adjust Debt', description: 'Post approved balance adjustments and credit notes' },
-      { id: 'write_off_debt', name: 'Write-Off Bad Debt', description: 'Authorize debt write-offs with mandatory reason' },
       { id: 'export_financial_data', name: 'Export Financial Data', description: 'Download CSV and Excel files of accounting ledgers' },
       { id: 'view_total_revenue_collected', name: 'View Total Revenue Collected', description: 'Authorize staff (e.g., Finance) to view the hotel Total Collected revenue amount' },
+    ]
+  },
+  {
+    id: 'debt_ledger',
+    name: 'Debt Ledger (Accounts Receivable)',
+    description: 'Outstanding guest receivables, debtor aging, corporate balance transfers, and debt write-offs',
+    icon: CreditCard,
+    color: 'rose',
+    primaryPermissions: ['view_debt_ledger'],
+    granularPermissions: [
+      { id: 'view_debt_ledger', name: 'View Debt Ledger (AR)', description: 'Access unpaid guest folios, debtor lists, and aging reports' },
+      { id: 'transfer_debt', name: 'Transfer Debt', description: 'Transfer guest balances to Corporate, City Ledger, or House accounts' },
+      { id: 'adjust_debt', name: 'Adjust Debt', description: 'Post approved balance adjustments and credit notes' },
+      { id: 'write_off_debt', name: 'Write-Off Bad Debt', description: 'Authorize bad debt write-offs with mandatory reason' },
+    ]
+  },
+  {
+    id: 'house_accounts',
+    name: 'House Accounts & Internal Billing',
+    description: 'Internal hotel operational folios, management expense accounts, and house settlements',
+    icon: Wallet,
+    color: 'teal',
+    primaryPermissions: ['view_house_accounts'],
+    granularPermissions: [
+      { id: 'view_house_accounts', name: 'View House Accounts', description: 'Inspect internal hotel operational accounts and balances' },
+      { id: 'create_house_accounts', name: 'Create House Accounts', description: 'Open new internal billing accounts' },
+      { id: 'edit_house_accounts', name: 'Edit House Accounts', description: 'Modify house account limits and charges' },
+      { id: 'close_house_accounts', name: 'Close House Accounts', description: 'Settle and archive house account balances' },
     ]
   },
   {
@@ -249,7 +366,7 @@ export const PMS_MODULES: ModuleDefinition[] = [
   {
     id: 'reports',
     name: 'Reports & Business Intelligence',
-    description: 'Daily summary sheets (DSS), managerial reports, occupancy statistics, tax reports, and exports',
+    description: 'Managerial reports, occupancy statistics, financial summaries, tax reports, and exports',
     icon: BarChart3,
     color: 'purple',
     primaryPermissions: ['view_reports', 'export_reports', 'print_reports'],
@@ -260,12 +377,24 @@ export const PMS_MODULES: ModuleDefinition[] = [
     ]
   },
   {
+    id: 'dss_report',
+    name: 'DSS Guest Security Report',
+    description: 'Daily Summary Sheet / Nigerian DSS compliance guest manifest, ID verification, and export',
+    icon: FileCheck,
+    color: 'indigo',
+    primaryPermissions: ['view_dss_report', 'export_dss_report'],
+    granularPermissions: [
+      { id: 'view_dss_report', name: 'View DSS Guest Report', description: 'Inspect daily security & immigration guest manifest' },
+      { id: 'export_dss_report', name: 'Export / Print DSS Report', description: 'Download or print official DSS guest submission records' },
+    ]
+  },
+  {
     id: 'staff',
     name: 'Staff Management & Security',
     description: 'Staff directory, role assignments, password resets, activation emails, and session termination',
     icon: UserCog,
     color: 'rose',
-    primaryPermissions: ['manage_staff', 'view_users', 'view_activity_logs'],
+    primaryPermissions: ['manage_staff', 'view_users'],
     granularPermissions: [
       { id: 'manage_staff', name: 'Manage Staff', description: 'Full oversight of hotel personnel and access rights' },
       { id: 'view_users', name: 'View Staff Roster', description: 'Browse employee list and active statuses' },
@@ -275,7 +404,30 @@ export const PMS_MODULES: ModuleDefinition[] = [
       { id: 'reset_passwords', name: 'Reset Passwords', description: 'Dispatch secure activation/reset emails to staff' },
       { id: 'assign_roles', name: 'Assign Roles & Permissions', description: 'Change user roles and custom permissions' },
       { id: 'suspend_users', name: 'Suspend & Force-Logout', description: 'Instantly revoke access and terminate live sessions' },
-      { id: 'view_activity_logs', name: 'View Activity Logs', description: 'Inspect audit trail of staff actions and edits' },
+      { id: 'reactivate_users', name: 'Reactivate Suspended Users', description: 'Unlock suspended staff accounts' },
+    ]
+  },
+  {
+    id: 'activity_logs',
+    name: 'Audit & Activity Logs',
+    description: 'System-wide forensic audit trail of staff actions, financial edits, and security events',
+    icon: Activity,
+    color: 'zinc',
+    primaryPermissions: ['view_activity_logs'],
+    granularPermissions: [
+      { id: 'view_activity_logs', name: 'View Activity Logs', description: 'Inspect forensic audit trail of staff actions and edits' },
+    ]
+  },
+  {
+    id: 'promotions',
+    name: 'Discounts & Promo Codes',
+    description: 'Promotional discount codes, seasonal campaigns, corporate offers, and usage limits',
+    icon: Percent,
+    color: 'emerald',
+    primaryPermissions: ['view_promotions'],
+    granularPermissions: [
+      { id: 'view_promotions', name: 'View Promotions & Discounts', description: 'Browse active discount codes and promotional campaigns' },
+      { id: 'manage_promotions', name: 'Manage Promotions & Discounts', description: 'Create, edit, activate, and deactivate discount campaigns' },
     ]
   },
   {
@@ -289,7 +441,10 @@ export const PMS_MODULES: ModuleDefinition[] = [
       { id: 'edit_hotel_settings', name: 'Manage Hotel Settings', description: 'Update property contact, branding, and rules' },
       { id: 'view_settings', name: 'View Settings', description: 'Inspect system settings and policy configurations' },
       { id: 'edit_settings', name: 'Edit Operational Policies', description: 'Configure room block policies, refunds, and taxes' },
+      { id: 'manage_hotels', name: 'Manage Hotel Organization', description: 'Update property organization profile and multi-branch branding' },
       { id: 'manage_roles', name: 'Manage Custom Roles', description: 'Create, modify, and delete custom RBAC roles' },
+      { id: 'manage_roles_admin', name: 'Build & Manage Custom Roles (Admin)', description: 'Administrative role builder access' },
+      { id: 'manage_permissions_admin', name: 'Manage Granular Permissions', description: 'Configure system-wide permission templates' },
     ]
   },
   {
@@ -407,51 +562,68 @@ export function ModuleAssignmentMatrix({
     switch (presetName) {
       case 'frontDesk':
         targetPerms = [
+          ...PMS_MODULES.find(m => m.id === 'operations')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'reservations')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'guests')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'rooms')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'room_status')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'breakfast_list')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'tasks')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'dss_report')?.primaryPermissions || [],
         ];
         break;
 
       case 'housekeeping':
         targetPerms = [
           ...PMS_MODULES.find(m => m.id === 'housekeeping')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'room_status')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'tasks')?.primaryPermissions || [],
         ];
         break;
 
       case 'kitchen':
         targetPerms = [
           ...PMS_MODULES.find(m => m.id === 'kitchen')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'breakfast_list')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'tasks')?.primaryPermissions || [],
         ];
         break;
 
       case 'maintenance':
         targetPerms = [
           ...PMS_MODULES.find(m => m.id === 'maintenance')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'room_status')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'tasks')?.primaryPermissions || [],
         ];
         break;
 
       case 'accountant':
         targetPerms = [
           ...PMS_MODULES.find(m => m.id === 'finance')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'debt_ledger')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'house_accounts')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'audits')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'reports')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'dss_report')?.primaryPermissions || [],
         ];
         break;
 
       case 'nightAuditor':
         targetPerms = [
+          ...PMS_MODULES.find(m => m.id === 'operations')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'reservations')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'rooms')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'room_status')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'finance')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'audits')?.primaryPermissions || [],
           ...PMS_MODULES.find(m => m.id === 'reports')?.primaryPermissions || [],
+          ...PMS_MODULES.find(m => m.id === 'dss_report')?.primaryPermissions || [],
         ];
         break;
 
       case 'manager':
         targetPerms = PMS_MODULES
-          .filter(m => m.id !== 'settings' && m.id !== 'email_templates')
+          .filter(m => m.id !== 'settings' && m.id !== 'email_templates' && m.id !== 'loyalty')
           .flatMap(m => [...m.primaryPermissions, ...m.granularPermissions.map(p => p.id)])
           .filter(p => p !== 'view_total_revenue_collected');
         break;

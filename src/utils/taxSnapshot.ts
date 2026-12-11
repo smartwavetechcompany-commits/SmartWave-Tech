@@ -35,8 +35,10 @@ export interface ComputedStayTaxResult {
   taxDetails: ComputedStayTaxDetail[];
 }
 
+import { round2 } from '../modules/shared/folioSummary.ts';
+
 function roundMoney2(n: number): number {
-  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+  return round2(n);
 }
 
 function normalizeCategory(cat: any): Tax['category'] {

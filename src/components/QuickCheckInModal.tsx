@@ -1449,6 +1449,7 @@ export function QuickCheckInModal({
                     <input
                       type="number"
                       min={0}
+                      step="0.01"
                       value={customRate !== '' ? customRate : (selectedRoom?.price || 0)}
                       onChange={(e) => setCustomRate(e.target.value ? Number(e.target.value) : '')}
                       className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-emerald-500 font-mono min-h-[44px]"
@@ -1522,6 +1523,7 @@ export function QuickCheckInModal({
                       <input
                         type="number"
                         min={0}
+                        step="0.01"
                         max={walkInTotalAmount || undefined}
                         value={paymentAmount}
                         onChange={(e) => {

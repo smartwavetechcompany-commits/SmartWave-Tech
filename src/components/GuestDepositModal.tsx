@@ -14,6 +14,7 @@ import {
 import { getReservationLiveBalance } from '../utils/billingEngine';
 import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import { cn, downloadCsvContent, escapeCsvCell, formatCurrency } from '../utils';
+import { toKobo } from '../modules/shared/folioSummary';
 import { safeFormatDate } from '../utils/dateUtils';
 import { generatePdfExport, printDocument } from '../utils/printUtils';
 import { Pagination } from './Pagination';
@@ -53,7 +54,7 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
   const [loading, setLoading] = useState(true);
 
   const [activeAction, setActiveAction] = useState<'none' | 'deposit' | 'apply' | 'refund'>(
-    defaultReservationId && (guest.depositBalance || 0) > 0.01 ? 'apply' : 'none'
+    defaultReservationId && toKobo(guest.depositBalance || 0) > 0 ? 'apply' : 'none'
   );
   const [isSaving, setIsSaving] = useState(false);
 
@@ -156,7 +157,7 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
           : getReservationLiveBalance(res, null, resEntries);
         return { res, owed: Math.max(0, Number(liveBalance.toFixed(2))) };
       })
-      .filter((item) => item.owed > 0.01);
+      .filter((item) => toKobo(item.owed) > 0);
   }, [guestReservations, guestLedgerEntries, hotel]);
 
   useEffect(() => {
@@ -439,7 +440,7 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
 
             <button
               type="button"
-              disabled={availableBalance <= 0.01 || owingReservations.length === 0}
+              disabled={toKobo(availableBalance) <= 0 || owingReservations.length === 0}
               onClick={() => setActiveAction(activeAction === 'apply' ? 'none' : 'apply')}
               className={cn(
                 'px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed',
@@ -456,7 +457,7 @@ export function GuestDepositModal({ guest, onClose, defaultReservationId }: Gues
 
             <button
               type="button"
-              disabled={availableBalance <= 0.01}
+              disabled={toKobo(availableBalance) <= 0}
               onClick={() => setActiveAction(activeAction === 'refund' ? 'none' : 'refund')}
               className={cn(
                 'px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed',

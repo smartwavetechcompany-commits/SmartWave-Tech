@@ -114,18 +114,64 @@ export interface ComputeFolioSummaryOptions {
   reservationStatus?: string | null;
 }
 
-function round2(n: number): number {
-  const rounded = Number(n.toFixed(2));
-  return Math.abs(rounded) < 0.005 ? 0 : rounded;
+export function roundHalfUp(n: number, decimals: number = 2): number {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num === 0) return 0;
+  const safeDecimals = Math.max(0, Math.min(8, Math.floor(Number(decimals) || 0)));
+  const sign = num < 0 ? -1 : 1;
+  const abs = Math.abs(num);
+  if (abs < 1e-12) return 0;
+  const str = abs.toString();
+  let scaled: number;
+  if (str.includes('e') || str.includes('E')) {
+    const [coeff, expStr] = str.toLowerCase().split('e');
+    scaled = Number(`${coeff}e${Number(expStr) + safeDecimals}`);
+  } else {
+    scaled = Number(`${str}e+${safeDecimals}`);
+  }
+  const factor = Math.pow(10, safeDecimals);
+  const roundedInt = Math.round(scaled);
+  return roundedInt === 0 ? 0 : (sign * roundedInt) / factor;
 }
 
-function toKobo(n: number): number {
-  const val = Number(n);
-  return Number.isFinite(val) ? Math.round(val * 100) : 0;
+export function toKobo(n: number): number {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num === 0) return 0;
+  const sign = num < 0 ? -1 : 1;
+  const abs = Math.abs(num);
+  if (abs < 1e-12) return 0;
+  const str = abs.toString();
+  let scaled: number;
+  if (str.includes('e') || str.includes('E')) {
+    const [coeff, expStr] = str.toLowerCase().split('e');
+    scaled = Number(`${coeff}e${Number(expStr) + 2}`);
+  } else {
+    scaled = Number(`${str}e+2`);
+  }
+  const kobo = Math.round(scaled);
+  return kobo === 0 ? 0 : sign * kobo;
 }
 
-function fromKobo(k: number): number {
-  return round2(k / 100);
+export function round2(n: number): number {
+  const k = toKobo(n);
+  return k === 0 ? 0 : k / 100;
+}
+
+export function fromKobo(k: number): number {
+  const rounded = Math.round(Number(k) || 0);
+  return rounded === 0 ? 0 : rounded / 100;
+}
+
+export function sumKobo(amounts: number[]): number {
+  let total = 0;
+  for (const amt of amounts) {
+    total += toKobo(amt);
+  }
+  return fromKobo(total);
+}
+
+export function isSettledKobo(balance: number): boolean {
+  return Math.abs(toKobo(balance)) === 0;
 }
 
 function toSafeStr(val: unknown, fallback = ""): string {
@@ -172,14 +218,13 @@ export function formatPMSCurrency(
     value = value / safeRate;
   }
 
-  const isNegative = value < -0.004;
-  const absVal = Math.abs(value);
-  const rounded = Math.round(absVal * 100) / 100;
-  const hasDecimals = Math.abs(rounded - Math.round(rounded)) >= 0.005;
+  const roundedSigned = round2(value);
+  const isNegative = roundedSigned < 0;
+  const rounded = Math.abs(roundedSigned);
 
   const formattedNum = rounded.toLocaleString("en-US", {
-    minimumFractionDigits: hasDecimals ? 2 : 0,
-    maximumFractionDigits: hasDecimals ? 2 : 0,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
   });
 
   const symbol = CURRENCY_SYMBOLS[code] || `${code} `;

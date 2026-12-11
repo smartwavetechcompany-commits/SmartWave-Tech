@@ -24,7 +24,8 @@ import {
   callerCan,
   callerHasAnyPermission,
 } from "./src/utils/serverSecurity.ts";
-import { formatPMSCurrency } from "./src/modules/shared/folioSummary.ts";
+import { formatPMSCurrency, round2, roundHalfUp, toKobo, fromKobo, sumKobo } from "./src/modules/shared/folioSummary.ts";
+import { MODULE_PERMISSION_MAP } from "./src/utils/permissions.ts";
 import { resolveEffectiveReservationTaxes } from "./src/utils/taxSnapshot.ts";
 import {
   sendEmailWithResend,
@@ -610,12 +611,12 @@ async function startServer() {
         }
 
         const baseAmount = numPrice * numQty;
-        const amountAfterDiscountKobo = Math.round(
-          (discountType === 'fixed'
+        const amountAfterDiscountKobo = toKobo(
+          discountType === 'fixed'
             ? Math.max(0, baseAmount - numDiscount)
-            : Math.max(0, baseAmount * (1 - numDiscount / 100))) * 100
+            : Math.max(0, baseAmount * (1 - numDiscount / 100))
         );
-        const amountAfterDiscount = amountAfterDiscountKobo / 100;
+        const amountAfterDiscount = fromKobo(amountAfterDiscountKobo);
 
         const mainEntry: Record<string, any> = {
           amount: amountAfterDiscount,
@@ -683,9 +684,9 @@ async function startServer() {
             const pct = Number(tax.percentage) || 0;
             totalTaxRatePct += pct;
             const taxAmountKobo = tax.isInclusive
-              ? amountAfterDiscountKobo - Math.round(amountAfterDiscountKobo / (1 + pct / 100))
-              : Math.round((amountAfterDiscountKobo * pct) / 100);
-            const taxAmount = taxAmountKobo / 100;
+              ? amountAfterDiscountKobo - roundHalfUp(amountAfterDiscountKobo / (1 + pct / 100), 0)
+              : roundHalfUp((amountAfterDiscountKobo * pct) / 100, 0);
+            const taxAmount = fromKobo(taxAmountKobo);
 
             const taxEntry = {
               timestamp,
@@ -731,52 +732,66 @@ async function startServer() {
       }
 
       // 4. Update balances and write documents
-      let guestBalanceAdj = 0;
-      let corpBalanceAdj = 0;
+      let guestBalanceAdjKobo = 0;
+      let corpBalanceAdjKobo = 0;
       let roomDebitCount = 0;
-      let totalPaidAdj = 0;
-      let projectedTotalAdj = 0;
+      let totalPaidAdjKobo = 0;
+      let projectedTotalAdjKobo = 0;
 
       const nonTotalDebits = ['room', 'payment', 'refund', 'transfer', 'city_ledger'];
 
       finalEntriesToPost.forEach(e => {
+        const entryAmount = round2(e.amount);
+        e.amount = entryAmount;
+        const entryAmountKobo = toKobo(entryAmount);
+
         const newDocRef = doc(collection(db, 'hotels', hotelId, 'ledger'));
         batch.set(newDocRef, {
           ...e,
+          amount: entryAmount,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp()
         });
 
         const isCorp = !!e.corporateId;
-        const change = e.type === 'debit' ? e.amount : -e.amount;
+        const changeKobo = e.type === 'debit' ? entryAmountKobo : -entryAmountKobo;
 
         if (isCorp) {
-          corpBalanceAdj += change;
+          corpBalanceAdjKobo += changeKobo;
         } else {
-          guestBalanceAdj += change;
+          guestBalanceAdjKobo += changeKobo;
           if (e.type === 'debit' && e.category === 'room') {
             roomDebitCount++;
           }
         }
 
         if (e.type === 'credit') {
-          totalPaidAdj += e.amount;
+          totalPaidAdjKobo += entryAmountKobo;
         } else if (e.type === 'debit' && e.category === 'refund') {
-          totalPaidAdj -= e.amount;
+          totalPaidAdjKobo -= entryAmountKobo;
         }
 
         if (e.type === 'debit' && !nonTotalDebits.includes(e.category)) {
-          projectedTotalAdj += e.amount;
+          projectedTotalAdjKobo += entryAmountKobo;
         }
       });
 
+      const guestBalanceAdj = fromKobo(guestBalanceAdjKobo);
+      const corpBalanceAdj = fromKobo(corpBalanceAdjKobo);
+      const totalPaidAdj = fromKobo(totalPaidAdjKobo);
+      const projectedTotalAdj = fromKobo(projectedTotalAdjKobo);
+
       // Update Guest balance
       const guestRef = doc(db, 'hotels', hotelId, 'guests', guestId);
-      const spentCredit = finalEntriesToPost.filter(e => !e.corporateId && e.type === 'credit' && e.category === 'payment').reduce((acc, e) => acc + e.amount, 0);
-      const spentRefund = finalEntriesToPost.filter(e => !e.corporateId && e.type === 'debit' && e.category === 'refund').reduce((acc, e) => acc + e.amount, 0);
-      const spentAdj = spentCredit - spentRefund;
+      const spentCreditKobo = finalEntriesToPost
+        .filter(e => !e.corporateId && e.type === 'credit' && e.category === 'payment')
+        .reduce((acc, e) => acc + toKobo(e.amount), 0);
+      const spentRefundKobo = finalEntriesToPost
+        .filter(e => !e.corporateId && e.type === 'debit' && e.category === 'refund')
+        .reduce((acc, e) => acc + toKobo(e.amount), 0);
+      const spentAdj = fromKobo(spentCreditKobo - spentRefundKobo);
 
-      if (guestBalanceAdj !== 0 || roomDebitCount > 0) {
+      if (guestBalanceAdjKobo !== 0 || roomDebitCount > 0) {
         batch.update(guestRef, {
           ledgerBalance: increment(guestBalanceAdj),
           totalSpent: increment(spentAdj),
@@ -785,37 +800,41 @@ async function startServer() {
       }
 
       // Update Corporate balance
-      const corpDebits = finalEntriesToPost.filter(e => e.corporateId && e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
-      const corpCredits = finalEntriesToPost.filter(e => e.corporateId && e.type === 'credit').reduce((acc, e) => acc + e.amount, 0);
+      const corpDebitsKobo = finalEntriesToPost
+        .filter(e => e.corporateId && e.type === 'debit')
+        .reduce((acc, e) => acc + toKobo(e.amount), 0);
+      const corpCreditsKobo = finalEntriesToPost
+        .filter(e => e.corporateId && e.type === 'credit')
+        .reduce((acc, e) => acc + toKobo(e.amount), 0);
 
-      if (finalCorporateId && (corpBalanceAdj !== 0 || corpDebits > 0 || corpCredits > 0)) {
+      if (finalCorporateId && (corpBalanceAdjKobo !== 0 || corpDebitsKobo > 0 || corpCreditsKobo > 0)) {
         const corpRef = doc(db, 'hotels', hotelId, 'corporate_accounts', finalCorporateId);
         batch.set(corpRef, {
           currentBalance: increment(corpBalanceAdj),
-          totalDebits: increment(corpDebits),
-          totalCredits: increment(corpCredits)
+          totalDebits: increment(fromKobo(corpDebitsKobo)),
+          totalCredits: increment(fromKobo(corpCreditsKobo))
         }, { merge: true });
       }
 
       // Update reservation total invoice and payment records
       const resUpdates: any = {};
-      if (projectedTotalAdj !== 0) resUpdates.totalAmount = increment(projectedTotalAdj);
-      if (totalPaidAdj !== 0) resUpdates.paidAmount = increment(totalPaidAdj);
+      if (projectedTotalAdjKobo !== 0) resUpdates.totalAmount = increment(projectedTotalAdj);
+      if (totalPaidAdjKobo !== 0) resUpdates.paidAmount = increment(totalPaidAdj);
 
-      const totalBalanceAdj = guestBalanceAdj + corpBalanceAdj;
-      if (totalBalanceAdj !== 0) resUpdates.ledgerBalance = increment(totalBalanceAdj);
+      const totalBalanceAdjKobo = guestBalanceAdjKobo + corpBalanceAdjKobo;
+      if (totalBalanceAdjKobo !== 0) resUpdates.ledgerBalance = increment(fromKobo(totalBalanceAdjKobo));
 
-      const freshTotalAmount = (resData.totalAmount || 0) + projectedTotalAdj;
-      const freshPaidAmount = (resData.paidAmount || 0) + totalPaidAdj;
+      const freshTotalAmountKobo = toKobo(resData.totalAmount || 0) + projectedTotalAdjKobo;
+      const freshPaidAmountKobo = toKobo(resData.paidAmount || 0) + totalPaidAdjKobo;
 
       let newPaymentStatus = 'unpaid';
-      if (freshTotalAmount > 0) {
-        if (freshPaidAmount >= freshTotalAmount - 0.01) {
+      if (freshTotalAmountKobo > 0) {
+        if (freshPaidAmountKobo >= freshTotalAmountKobo) {
           newPaymentStatus = 'paid';
-        } else if (freshPaidAmount > 0) {
+        } else if (freshPaidAmountKobo > 0) {
           newPaymentStatus = 'partial';
         }
-      } else if (freshPaidAmount > 0) {
+      } else if (freshPaidAmountKobo > 0) {
         newPaymentStatus = 'paid';
       }
       resUpdates.paymentStatus = newPaymentStatus;
@@ -829,7 +848,7 @@ async function startServer() {
         const financeDocRef = doc(financeRef);
         batch.set(financeDocRef, {
           type: p.type === 'credit' ? 'income' : 'expense',
-          amount: p.amount,
+          amount: round2(p.amount),
           category: p.category === 'payment' ? 'Room Revenue' : 'Other',
           description: p.description,
           timestamp,
@@ -1626,29 +1645,11 @@ async function startServer() {
       const assignedUserRole = req.body.assignedUserRole || (roleType === 'base' && baseRole === 'admin' ? 'hotelAdmin' : 'staff');
       const isHotelAdminRole = assignedUserRole === 'hotelAdmin';
 
-      const moduleMap: Record<string, string[]> = {
-        dashboard: ['view_dashboard', 'export_dashboard'],
-        reservations: ['access_front_desk', 'view_reservations', 'create_reservations', 'check_in_guests', 'check_out_guests'],
-        frontDesk: ['access_front_desk', 'view_reservations', 'create_reservations'],
-        guests: ['edit_guest_profiles', 'view_guests', 'add_guests', 'edit_guests'],
-        rooms: ['manage_rooms', 'view_rooms', 'create_rooms', 'edit_rooms', 'block_rooms'],
-        housekeeping: ['view_housekeeping', 'assign_housekeeping_tasks', 'edit_housekeeping_tasks', 'close_housekeeping_tasks'],
-        kitchen: ['manage_kitchen', 'view_fb_orders', 'create_fb_orders', 'edit_fb_orders'],
-        inventory: ['manage_inventory', 'view_inventory', 'edit_inventory'],
-        maintenance: ['manage_maintenance'],
-        corporate: ['manage_corporate'],
-        finance: ['view_financial_records', 'view_ledger', 'process_payments', 'view_debt_ledger', 'receive_payment', 'receive_payments'],
-        audits: ['nightly_audit', 'run_night_audit', 'approve_night_audit'],
-        reports: ['view_reports', 'export_reports', 'print_reports'],
-        staff: ['manage_staff', 'view_users', 'view_activity_logs'],
-        settings: ['edit_hotel_settings', 'view_settings', 'edit_settings', 'manage_roles']
-      };
-
       const resolvedAssignedModules = (Array.isArray(assignedModules) && assignedModules.length > 0)
         ? assignedModules
         : (Array.isArray(permissions) && permissions.length > 0
-            ? Object.keys(moduleMap).filter(modId => moduleMap[modId].some(p => permissions.includes(p)))
-            : (isHotelAdminRole ? Object.keys(moduleMap) : []));
+            ? Object.keys(MODULE_PERMISSION_MAP).filter(modId => MODULE_PERMISSION_MAP[modId].some(p => permissions.includes(p)))
+            : (isHotelAdminRole ? Object.keys(MODULE_PERMISSION_MAP) : []));
 
       const sanitizedPermissions = Array.isArray(permissions)
         ? (isSuperAdminCaller(caller) ? permissions : permissions.filter((p: any) => p !== 'access_super_admin'))
@@ -2708,25 +2709,6 @@ async function startServer() {
         );
       }
 
-      const moduleMap: Record<string, string[]> = {
-        dashboard: ['view_dashboard', 'export_dashboard'],
-        reservations: ['access_front_desk', 'view_reservations', 'create_reservations', 'check_in_guests', 'check_out_guests'],
-        frontDesk: ['access_front_desk', 'view_reservations', 'create_reservations'],
-        guests: ['edit_guest_profiles', 'view_guests', 'add_guests', 'edit_guests'],
-        rooms: ['manage_rooms', 'view_rooms', 'create_rooms', 'edit_rooms', 'block_rooms'],
-        housekeeping: ['view_housekeeping', 'assign_housekeeping_tasks', 'edit_housekeeping_tasks', 'close_housekeeping_tasks'],
-        kitchen: ['manage_kitchen', 'view_fb_orders', 'create_fb_orders', 'edit_fb_orders'],
-        inventory: ['manage_inventory', 'view_inventory', 'edit_inventory'],
-        maintenance: ['manage_maintenance'],
-        corporate: ['manage_corporate'],
-        finance: ['view_financial_records', 'view_ledger', 'process_payments', 'view_debt_ledger', 'receive_payment', 'receive_payments'],
-        audits: ['nightly_audit', 'run_night_audit', 'approve_night_audit'],
-        reports: ['view_reports', 'export_reports', 'print_reports'],
-        staff: ['manage_staff', 'view_users', 'view_activity_logs'],
-        settings: ['edit_hotel_settings', 'view_settings', 'edit_settings', 'manage_roles'],
-        email_templates: ['view_email_templates', 'manage_email_templates']
-      };
-
       const sanitizedAssignedModules = Array.isArray(assignedModules)
         ? assignedModules.filter((m: any) => {
             if (m !== 'email_templates') return true;
@@ -2737,7 +2719,7 @@ async function startServer() {
       const resolvedAssignedModules = (sanitizedAssignedModules.length > 0)
         ? sanitizedAssignedModules
         : (sanitizedPermissions.length > 0
-            ? Object.keys(moduleMap).filter(modId => moduleMap[modId].some(p => sanitizedPermissions.includes(p)))
+            ? Object.keys(MODULE_PERMISSION_MAP).filter(modId => MODULE_PERMISSION_MAP[modId].some(p => sanitizedPermissions.includes(p)))
             : []);
 
       const now = new Date().toISOString();
@@ -6678,6 +6660,19 @@ async function startServer() {
       });
     }
 
+    if (
+      !isSuperAdminCaller(caller) &&
+      !callerHasAnyPermission(
+        caller,
+        ["view_activity_logs", "view_email_templates", "manage_email_templates", "edit_hotel_settings", "edit_settings"],
+        targetHotelId
+      )
+    ) {
+      return res.status(403).json({
+        error: "Forbidden: Missing permission to view hotel email delivery logs.",
+      });
+    }
+
     const limitParam = Number(req.query.limit || 50);
     const logs = getTenantEmailLogs(
       targetHotelId,
@@ -6776,7 +6771,7 @@ async function startServer() {
           value: `-${Number(tx.points || 0).toLocaleString()} pts`,
         },
         ...(params.eventType === "loyalty.points_redeemed" && typeof tx.monetaryValue === "number"
-          ? [{ label: "Redemption Value", value: `${symbol}${Number(tx.monetaryValue).toLocaleString()}` }]
+          ? [{ label: "Redemption Value", value: `${symbol}${round2(Number(tx.monetaryValue)).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` }]
           : []),
         { label: "Membership Level", value: String(acc?.membershipLevelName || "Standard") },
         ...(tierSummary.currentTierBenefitsText

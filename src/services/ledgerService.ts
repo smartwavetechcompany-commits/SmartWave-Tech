@@ -7,7 +7,7 @@ import { parseLocalDateTime, BillingService, BillingEngine, getReservationLiveBa
 import { calculateStayDuration, getGracePeriodInfo } from '../utils/dateUtils';
 import { getNightlyRateForStayIndex, computeOverstayNightAmount, hasReservationRoomTransfer } from '../utils/rateSnapshot';
 import { calculateCorporateUnpostedStayCharge } from '../utils/financialUtils';
-import { isRateAdjustmentEntry, computeReconciledLedgerTotals } from '../modules/shared/folioSummary';
+import { isRateAdjustmentEntry, computeReconciledLedgerTotals, round2, toKobo, fromKobo, sumKobo, isSettledKobo } from '../modules/shared/folioSummary';
 import { resolveEffectiveReservationTaxes } from '../utils/taxSnapshot';
 
 import { validateLedgerTransaction, calculateGuestFinancialPosition } from './financialService';
@@ -451,17 +451,19 @@ export const postToLedger = async (
   const guestEntries = entries.filter(e => !e.corporateId);
   const corpEntries = entries.filter(e => !!e.corporateId);
 
-  const guestBalanceAdj = guestEntries.reduce((acc, e) => acc + (e.type === 'debit' ? e.amount : -e.amount), 0);
-  const corpDebits = corpEntries.filter(e => e.type === 'debit').reduce((acc, e) => acc + e.amount, 0);
-  const corpCredits = corpEntries.filter(e => e.type === 'credit').reduce((acc, e) => acc + e.amount, 0);
-  const corpBalanceAdj = corpDebits - corpCredits;
+  const guestBalanceAdj = fromKobo(
+    guestEntries.reduce((acc, e) => acc + (e.type === 'debit' ? toKobo(e.amount) : -toKobo(e.amount)), 0)
+  );
+  const corpDebits = sumKobo(corpEntries.filter(e => e.type === 'debit').map(e => e.amount));
+  const corpCredits = sumKobo(corpEntries.filter(e => e.type === 'credit').map(e => e.amount));
+  const corpBalanceAdj = fromKobo(toKobo(corpDebits) - toKobo(corpCredits));
 
   const nightCountAdj = guestEntries.filter(e => e.type === 'debit' && e.category === 'room').length;
 
   if (guestBalanceAdj !== 0 || nightCountAdj > 0) {
-    const spentCredit = guestEntries.filter(e => e.type === 'credit' && e.category === 'payment').reduce((acc, e) => acc + e.amount, 0);
-    const spentRefund = guestEntries.filter(e => e.type === 'debit' && e.category === 'refund').reduce((acc, e) => acc + e.amount, 0);
-    const spentAdj = spentCredit - spentRefund;
+    const spentCredit = sumKobo(guestEntries.filter(e => e.type === 'credit' && e.category === 'payment').map(e => e.amount));
+    const spentRefund = sumKobo(guestEntries.filter(e => e.type === 'debit' && e.category === 'refund').map(e => e.amount));
+    const spentAdj = fromKobo(toKobo(spentCredit) - toKobo(spentRefund));
 
     batch.set(guestRef, {
       ledgerBalance: increment(guestBalanceAdj),
@@ -486,26 +488,34 @@ export const postToLedger = async (
     
     // Real cash/transfer payments: Credit payment entries increase paidAmount,
     // debit payment/refund entries decrease paidAmount
-    const creditsSum = entries
-      .filter(e => e.type === 'credit' && e.category === 'payment')
-      .reduce((acc, e) => acc + e.amount, 0);
+    const creditsSum = sumKobo(
+      entries
+        .filter(e => e.type === 'credit' && e.category === 'payment')
+        .map(e => e.amount)
+    );
 
-    const debitsSum = entries
-      .filter(e => e.type === 'debit' && (e.category === 'payment' || e.category === 'refund'))
-      .reduce((acc, e) => acc + e.amount, 0);
+    const debitsSum = sumKobo(
+      entries
+        .filter(e => e.type === 'debit' && (e.category === 'payment' || e.category === 'refund'))
+        .map(e => e.amount)
+    );
 
-    const totalPaidAmountAdj = creditsSum - debitsSum;
+    const totalPaidAmountAdj = fromKobo(toKobo(creditsSum) - toKobo(debitsSum));
 
     // Track discounts (credit adjustments of category discount or service, minus debit adjustments of the same)
-    const discountCreditsSum = entries
-      .filter(e => e.type === 'credit' && (e.category === 'discount' || e.category === 'service'))
-      .reduce((acc, e) => acc + e.amount, 0);
+    const discountCreditsSum = sumKobo(
+      entries
+        .filter(e => e.type === 'credit' && (e.category === 'discount' || e.category === 'service'))
+        .map(e => e.amount)
+    );
 
-    const discountDebitsSum = entries
-      .filter(e => e.type === 'debit' && (e.category === 'discount' || e.category === 'service'))
-      .reduce((acc, e) => acc + e.amount, 0);
+    const discountDebitsSum = sumKobo(
+      entries
+        .filter(e => e.type === 'debit' && (e.category === 'discount' || e.category === 'service'))
+        .map(e => e.amount)
+    );
 
-    const totalDiscountAdj = discountCreditsSum - discountDebitsSum;
+    const totalDiscountAdj = fromKobo(toKobo(discountCreditsSum) - toKobo(discountDebitsSum));
 
     // Debit charges that are room, payment, refund, transfer, or policy penalties should NOT mutate the reservation's original booking totalAmount.
     // Additionally, if the main posted charge is room-related or non-total, any automatic taxes generated for it should also not increase totalAmount.
@@ -513,30 +523,32 @@ export const postToLedger = async (
     const isMainEntryNonTotal = nonTotalDebits.includes(entry.category);
     const projectedTotalAdj = isMainEntryNonTotal
       ? 0
-      : entries
-          .filter(e => e.type === 'debit' && !nonTotalDebits.includes(e.category))
-          .reduce((acc, e) => acc + e.amount, 0);
+      : sumKobo(
+          entries
+            .filter(e => e.type === 'debit' && !nonTotalDebits.includes(e.category))
+            .map(e => e.amount)
+        );
 
     if (projectedTotalAdj !== 0) resUpdates.totalAmount = increment(projectedTotalAdj);
     if (totalPaidAmountAdj !== 0) resUpdates.paidAmount = increment(totalPaidAmountAdj);
     if (totalDiscountAdj !== 0) resUpdates.totalDiscount = increment(totalDiscountAdj);
     
-    const totalBalanceAdj = guestBalanceAdj + corpBalanceAdj;
+    const totalBalanceAdj = fromKobo(toKobo(guestBalanceAdj) + toKobo(corpBalanceAdj));
     if (totalBalanceAdj !== 0) resUpdates.ledgerBalance = increment(totalBalanceAdj);
 
     // Calculate new status
-    const freshTotalAmount = (resData.totalAmount || 0) + projectedTotalAdj;
-    const freshPaidAmount = (resData.paidAmount || 0) + totalPaidAmountAdj;
-    const freshDiscountAmount = (resData.totalDiscount || 0) + totalDiscountAdj;
+    const freshTotalAmount = round2((resData.totalAmount || 0) + projectedTotalAdj);
+    const freshPaidAmount = round2((resData.paidAmount || 0) + totalPaidAmountAdj);
+    const freshDiscountAmount = round2((resData.totalDiscount || 0) + totalDiscountAdj);
 
     let newPaymentStatus: Reservation['paymentStatus'] = 'unpaid';
-    if (freshTotalAmount > 0) {
-      if (freshPaidAmount + freshDiscountAmount >= freshTotalAmount - 0.01) {
+    if (toKobo(freshTotalAmount) > 0) {
+      if (toKobo(freshPaidAmount) + toKobo(freshDiscountAmount) >= toKobo(freshTotalAmount)) {
         newPaymentStatus = 'paid';
-      } else if (freshPaidAmount + freshDiscountAmount > 0) {
+      } else if (toKobo(freshPaidAmount) + toKobo(freshDiscountAmount) > 0) {
         newPaymentStatus = 'partial';
       }
-    } else if (freshPaidAmount + freshDiscountAmount > 0) {
+    } else if (toKobo(freshPaidAmount) + toKobo(freshDiscountAmount) > 0) {
       newPaymentStatus = 'paid';
     }
 
@@ -901,20 +913,20 @@ export const recalculateReservationAccountFromLedger = async (
         : (resData.totalAmount || 0);
 
     let paymentStatus: Reservation['paymentStatus'] = 'unpaid';
-    if (ledgerBalance <= 0.01 && (totalPaid > 0 || totalCredits > 0 || totalDebits > 0)) {
+    if (isSettledKobo(ledgerBalance) && (totalPaid > 0 || totalCredits > 0 || totalDebits > 0)) {
       paymentStatus = 'paid';
-    } else if (totalPaid > 0) {
+    } else if (toKobo(totalPaid) > 0) {
       paymentStatus = 'partial';
     } else {
       paymentStatus = 'unpaid';
     }
 
     const financialStatus =
-      ledgerBalance <= 0.01
+      isSettledKobo(ledgerBalance)
         ? 'SETTLED'
         : resData.status === 'checked_out'
         ? 'DEBTOR'
-        : totalPaid > 0
+        : toKobo(totalPaid) > 0
         ? 'PARTIALLY_PAID'
         : 'OUTSTANDING';
 
@@ -1077,11 +1089,11 @@ export const syncKitchenOrdersForReservation = async (
     koSnapRoom.docs.forEach((d: any) => koDocsMap.set(d.id, d));
     const koDocs = Array.from(koDocsMap.values());
 
-    const isFullySettledRes = (resData?.ledgerBalance || 0) <= 0.01;
-    let remainingAllocation = amount !== undefined ? amount : (isFullySettledRes ? 999999999 : 0);
+    const isFullySettledRes = isSettledKobo(resData?.ledgerBalance || 0);
+    let remainingAllocation = amount !== undefined ? round2(amount) : (isFullySettledRes ? 999999999 : 0);
 
     for (const kDoc of koDocs) {
-      if (remainingAllocation <= 0.001) break;
+      if (toKobo(remainingAllocation) <= 0) break;
       const kData = kDoc.data() as any;
       
       // Determine what portion of this order was charged to the room
@@ -1116,10 +1128,10 @@ export const syncKitchenOrdersForReservation = async (
         continue;
       }
 
-      const allocatedToThisOrder = Math.min(remainingAllocation, roomStillOwed);
-      remainingAllocation -= allocatedToThisOrder;
+      const allocatedToThisOrder = round2(Math.min(remainingAllocation, roomStillOwed));
+      remainingAllocation = round2(remainingAllocation - allocatedToThisOrder);
 
-      const isFullySettledNow = (alreadySettledAtFrontDesk + allocatedToThisOrder) >= roomTarget - 0.01;
+      const isFullySettledNow = (toKobo(alreadySettledAtFrontDesk) + toKobo(allocatedToThisOrder)) >= toKobo(roomTarget);
 
       existingPayments.push({
         amount: allocatedToThisOrder,
@@ -1301,10 +1313,10 @@ export const validateRefundRequest = (
   if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
     return { isValid: false, error: 'Refund amount must be greater than zero.' };
   }
-  if (typeof availableCredit !== 'number' || !Number.isFinite(availableCredit) || availableCredit <= 0.01) {
+  if (typeof availableCredit !== 'number' || !Number.isFinite(availableCredit) || toKobo(availableCredit) <= 0) {
     return { isValid: false, error: 'No refundable credit balance is available on this account.' };
   }
-  if (amount > Number(availableCredit.toFixed(2)) + 0.01) {
+  if (toKobo(amount) > toKobo(availableCredit)) {
     return {
       isValid: false,
       error: `Refund amount (${amount.toFixed(2)}) cannot exceed available refundable credit (${availableCredit.toFixed(2)}).`
@@ -1895,8 +1907,8 @@ export const reconcileAndRepairReservationFinancials = async (
     nightlyRate,
     nights: bookedNights,
     overstayNights,
-    paymentStatus: expectedBalance <= 0.01 && (totalPayments > 0 || totalCredits > 0 || totalCharges > 0) ? 'paid' : (totalPayments > 0 ? 'partial' : 'unpaid'),
-    financialStatus: expectedBalance > 0.01 ? (totalPayments > 0 ? 'PARTIALLY_PAID' : 'OUTSTANDING') : 'SETTLED'
+    paymentStatus: toKobo(expectedBalance) <= 0 && (totalPayments > 0 || totalCredits > 0 || totalCharges > 0) ? 'paid' : (toKobo(totalPayments) > 0 ? 'partial' : 'unpaid'),
+    financialStatus: toKobo(expectedBalance) > 0 ? (toKobo(totalPayments) > 0 ? 'PARTIALLY_PAID' : 'OUTSTANDING') : 'SETTLED'
   }, {
     hotelId,
     module: 'Reconciliation',
@@ -2618,7 +2630,7 @@ export const reconcileCorporateAccountBalance = async (
       const rData = { ...(resDoc.data() as Reservation), id: resDoc.id };
       const resEntries = entriesByResAfterAllocation.get(resDoc.id) || [];
       const rBalance = getReservationLiveBalance(rData, hotelDataForCalc, resEntries);
-      if (rBalance <= 0.01 && (rData.paidAmount || 0) > 0) {
+      if (toKobo(rBalance) <= 0 && toKobo(rData.paidAmount || 0) > 0) {
         await syncKitchenOrdersForReservation(hotelId, resDoc.id);
       }
     }
@@ -3005,8 +3017,8 @@ export const repairMissingCheckedOutOverstayPokk4e = async (
       }
 
       // Preserve debt in Accounts Receivable (without touching payments or deposit wallet)
-      const finalBalance = Number((freshRes.ledgerBalance ?? reconciled.expectedBalance ?? 0).toFixed(2));
-      if (finalBalance > 0.01) {
+      const finalBalance = round2(freshRes.ledgerBalance ?? reconciled.expectedBalance ?? 0);
+      if (toKobo(finalBalance) > 0) {
         const { recordOutstandingDebt } = await import('./debtService');
         await recordOutstandingDebt(
           hotelId,

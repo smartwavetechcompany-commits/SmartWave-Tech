@@ -3494,7 +3494,7 @@ export function GuestManagement() {
         </SafeModalBoundary>
       )}
 
-      {hotel && profile && manageLoyaltyModal.isOpen && (
+      {hotel && profile && manageLoyaltyModal.isOpen && userCanManageLoyalty && (
         <SafeModalBoundary
           onClose={() =>
             setManageLoyaltyModal({ isOpen: false, guest: null, action: 'manual_award' })
@@ -3507,6 +3507,7 @@ export function GuestManagement() {
             }
             hotel={hotel}
             profile={profile}
+            customRoles={customRoles}
             guests={guests}
             loyaltyAccountsMap={loyaltyAccountsMap}
             initialGuest={manageLoyaltyModal.guest}

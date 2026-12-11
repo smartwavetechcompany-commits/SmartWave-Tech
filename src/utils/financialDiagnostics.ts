@@ -1,5 +1,9 @@
 import { Guest, Reservation, Hotel, LedgerEntry } from '../types';
 import { calculateGuestAccount, calculateReservationAccount, GuestAccountSummary } from './financialUtils';
+import { round2, toKobo } from '../modules/shared/folioSummary';
+
+const fmt2 = (val: number) =>
+  round2(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export interface AuditMismatchReport {
   guestId: string;
@@ -23,9 +27,9 @@ export function auditGuestAccount(
   const discrepancies: string[] = [];
 
   const storedBalance = guest.ledgerBalance || 0;
-  if (Math.abs(account.outstandingBalance - storedBalance) > 0.01) {
+  if (Math.abs(toKobo(account.outstandingBalance) - toKobo(storedBalance)) > 0) {
     discrepancies.push(
-      `Guest Card stored balance (₦${storedBalance.toLocaleString()}) does not match transaction engine calculated balance (₦${account.outstandingBalance.toLocaleString()})`
+      `Guest Card stored balance (₦${fmt2(storedBalance)}) does not match transaction engine calculated balance (₦${fmt2(account.outstandingBalance)})`
     );
   }
 
@@ -33,9 +37,9 @@ export function auditGuestAccount(
   const matchingRes = reservations.filter(r => r.guestId === guest.id && r.status !== 'cancelled');
   matchingRes.forEach(r => {
     const resAcc = calculateReservationAccount(r, hotel, ledgerEntries);
-    if (r.ledgerBalance !== undefined && Math.abs(r.ledgerBalance - resAcc.outstandingBalance) > 0.01) {
+    if (r.ledgerBalance !== undefined && Math.abs(toKobo(r.ledgerBalance) - toKobo(resAcc.outstandingBalance)) > 0) {
       discrepancies.push(
-        `Reservation #${r.id.slice(-6).toUpperCase()} stored ledgerBalance (₦${(r.ledgerBalance || 0).toLocaleString()}) does not match engine balance (₦${resAcc.outstandingBalance.toLocaleString()})`
+        `Reservation #${r.id.slice(-6).toUpperCase()} stored ledgerBalance (₦${fmt2(r.ledgerBalance || 0)}) does not match engine balance (₦${fmt2(resAcc.outstandingBalance)})`
       );
     }
   });

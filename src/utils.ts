@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
+import { round2 } from './modules/shared/folioSummary';
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -172,13 +173,14 @@ export function safeStringify(obj: any): string {
 export function formatCurrency(amount: number, currency: 'NGN' | 'USD' = 'NGN', exchangeRate: number = 1500) {
   const safeAmount = typeof amount === 'number' && !isNaN(amount) && isFinite(amount) ? amount : 0;
   const safeRate = typeof exchangeRate === 'number' && !isNaN(exchangeRate) && exchangeRate > 0 ? exchangeRate : 1500;
-  const value = currency === 'USD' ? safeAmount / safeRate : safeAmount;
-  
+  const rawValue = currency === 'USD' ? safeAmount / safeRate : safeAmount;
+  const value = round2(rawValue);
+
   if (currency === 'NGN') {
-    const isNeg = value < -0.004;
+    const isNeg = value < 0;
     const formatted = new Intl.NumberFormat('en-NG', {
-      minimumFractionDigits: 0,
-      maximumFractionDigits: 0,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
     }).format(Math.abs(value));
     return `${isNeg ? '-' : ''}₦${formatted}`;
   }
@@ -186,8 +188,8 @@ export function formatCurrency(amount: number, currency: 'NGN' | 'USD' = 'NGN', 
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: 'USD',
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
   }).format(value);
 }
 

@@ -18,6 +18,7 @@ import { getUnpostedDueStayCharges } from '../utils/receiptStayReconciliation';
 import { parseTimestampToDate } from '../utils/dateUtils';
 import { format, differenceInDays, startOfDay } from 'date-fns';
 import { toast } from 'sonner';
+import { round2 } from '../modules/shared/folioSummary';
 
 export interface GroupChargeBreakdown {
   id: string;
@@ -864,7 +865,7 @@ export const principalRoomService = {
       });
       if (unpostedCheck.hasUnpostedCharges) {
         throw new Error(
-          `Checkout blocked for Room ${freshRes.roomNumber}: ${unpostedCheck.totalUnpostedAmount.toLocaleString()} in accrued room/overstay charges could not be posted to the ledger.`
+          `Checkout blocked for Room ${freshRes.roomNumber}: ${round2(unpostedCheck.totalUnpostedAmount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} in accrued room/overstay charges could not be posted to the ledger.`
         );
       }
       freshTargets.push(freshRes);

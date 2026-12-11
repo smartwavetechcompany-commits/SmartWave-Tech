@@ -16,6 +16,7 @@ import { database } from '../utils/database';
 import { Promotion, PromotionRedemption, PromotionStatus, UserProfile } from '../types';
 import { differenceInDays, parseISO, format } from 'date-fns';
 import { hasPermission } from '../utils/permissions';
+import { round2 } from '../modules/shared/folioSummary';
 
 /**
  * Validates whether a user has authority to manage promotions
@@ -24,10 +25,7 @@ export function canManagePromotions(profile: UserProfile | null, customRoles: an
   if (!profile) return false;
   if (profile.status === 'suspended' || profile.status === 'inactive') return false;
   if (profile.role === 'superAdmin' || profile.role === 'hotelAdmin' || (profile.role as string) === 'hotel_admin') return true;
-  return (
-    hasPermission(profile, 'edit_hotel_settings', customRoles) ||
-    hasPermission(profile, 'edit_settings', customRoles)
-  );
+  return hasPermission(profile, 'manage_promotions', customRoles);
 }
 
 /**
@@ -255,9 +253,10 @@ export async function validatePromotion(
 
   // 5. Minimum Booking Amount Check
   if (promo.minBookingAmount && promo.minBookingAmount > 0 && context.subtotal < promo.minBookingAmount) {
-    const minFormatted = promo.currency === 'USD' 
-      ? `$${promo.minBookingAmount.toLocaleString()}` 
-      : `₦${promo.minBookingAmount.toLocaleString()}`;
+    const minFmtNum = round2(promo.minBookingAmount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const minFormatted = promo.currency === 'USD'
+      ? `$${minFmtNum}`
+      : `₦${minFmtNum}`;
     return {
       isValid: false,
       errorReason: `Promotion requires a minimum booking subtotal of ${minFormatted}.`,
@@ -418,10 +417,11 @@ export async function validatePromotion(
 export async function createPromotion(
   hotelId: string, 
   data: Omit<Promotion, 'id' | 'hotelId' | 'usedCount' | 'redemptions' | 'createdAt' | 'createdBy'>, 
-  profile: UserProfile
+  profile: UserProfile,
+  customRoles: any[] = []
 ): Promise<Promotion> {
-  if (!canManagePromotions(profile)) {
-    throw new Error('Access denied: Only Hotel Administrators can create promotion codes.');
+  if (!canManagePromotions(profile, customRoles)) {
+    throw new Error('Access denied: manage_promotions permission is required to create promotion codes.');
   }
 
   const cleanCode = data.code.trim().toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
@@ -500,10 +500,11 @@ export async function updatePromotion(
   hotelId: string, 
   promoId: string, 
   updates: Partial<Promotion>, 
-  profile: UserProfile
+  profile: UserProfile,
+  customRoles: any[] = []
 ): Promise<void> {
-  if (!canManagePromotions(profile)) {
-    throw new Error('Access denied: Only Hotel Administrators can update promotions.');
+  if (!canManagePromotions(profile, customRoles)) {
+    throw new Error('Access denied: manage_promotions permission is required to update promotions.');
   }
 
   const docRef = doc(db, 'hotels', hotelId, 'promotions', promoId);
@@ -550,10 +551,11 @@ export async function togglePromotionStatus(
   hotelId: string, 
   promoId: string, 
   currentStatus: PromotionStatus, 
-  profile: UserProfile
+  profile: UserProfile,
+  customRoles: any[] = []
 ): Promise<void> {
-  if (!canManagePromotions(profile)) {
-    throw new Error('Access denied: Only Hotel Administrators can change promotion status.');
+  if (!canManagePromotions(profile, customRoles)) {
+    throw new Error('Access denied: manage_promotions permission is required to change promotion status.');
   }
 
   const newStatus: PromotionStatus = currentStatus === 'active' ? 'paused' : 'active';
@@ -577,10 +579,11 @@ export async function togglePromotionStatus(
 export async function deletePromotion(
   hotelId: string, 
   promoId: string, 
-  profile: UserProfile
+  profile: UserProfile,
+  customRoles: any[] = []
 ): Promise<void> {
-  if (!canManagePromotions(profile)) {
-    throw new Error('Access denied: Only Hotel Administrators can delete promotions.');
+  if (!canManagePromotions(profile, customRoles)) {
+    throw new Error('Access denied: manage_promotions permission is required to delete promotions.');
   }
 
   const docRef = doc(db, 'hotels', hotelId, 'promotions', promoId);

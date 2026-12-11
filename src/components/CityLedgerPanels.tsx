@@ -822,7 +822,7 @@ export function CorporateFolioInvoicesPanel({
                 </button>
                 <button
                   type="submit"
-                  disabled={busy || payForm.amount <= 0 || payForm.amount > paymentModalInv.outstandingAmount + 0.01}
+                  disabled={busy || payForm.amount <= 0 || Math.round(payForm.amount * 100) > Math.round(paymentModalInv.outstandingAmount * 100)}
                   className="flex-1 py-2.5 bg-emerald-500 text-black rounded-xl text-xs font-bold hover:bg-emerald-400 disabled:opacity-50"
                 >
                   {busy ? 'Recording...' : 'Record Payment'}

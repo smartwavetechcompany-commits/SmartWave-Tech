@@ -3491,6 +3491,8 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                         <label className="text-xs font-bold text-zinc-500 uppercase">Unit Price ({currency})</label>
                         <input
                           type="number"
+                          min="0"
+                          step="0.01"
                           value={currency === 'USD' ? (chargeDetails.price / exchangeRate) || '' : chargeDetails.price || ''}
                           onChange={(e) => {
                             const val = parseFloat(e.target.value) || 0;
@@ -3567,6 +3569,7 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                         <input
                           type="number"
                           min="0"
+                          step="0.01"
                           max={chargeDetails.discountType === 'percentage' ? "100" : undefined}
                           value={chargeDetails.discountType === 'fixed' && currency === 'USD' ? (chargeDetails.discount / exchangeRate) || '' : chargeDetails.discount || ''}
                           onChange={(e) => {
@@ -4658,6 +4661,8 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                 </div>
                 <input 
                   type="number"
+                  min="0"
+                  step="0.01"
                   value={discountData.type === 'fixed' && currency === 'USD' ? (discountData.amount / exchangeRate) || '' : discountData.amount || ''}
                   onChange={(e) => {
                     const rawVal = parseFloat(e.target.value) || 0;

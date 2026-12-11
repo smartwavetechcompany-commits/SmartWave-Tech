@@ -1178,7 +1178,8 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
                   value={paymentAmount}
                   onChange={(e) => setPaymentAmount(parseFloat(e.target.value) || 0)}
                   max={activePaymentDebt.outstandingAmount}
-                  min={1}
+                  min={0.01}
+                  step="0.01"
                   className="w-full px-3 py-2 text-sm font-bold bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl focus:outline-none focus:border-emerald-500/50"
                 />
               </div>
@@ -1344,7 +1345,8 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
                   value={transferAmount}
                   onChange={(e) => setTransferAmount(parseFloat(e.target.value) || 0)}
                   max={activeTransferDebt.outstandingAmount}
-                  min={1}
+                  min={0.01}
+                  step="0.01"
                   className="w-full px-3 py-2 text-sm font-bold bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl focus:outline-none focus:border-emerald-500/50"
                 />
               </div>
@@ -1447,7 +1449,8 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
                   value={writeOffAmount}
                   onChange={(e) => setWriteOffAmount(parseFloat(e.target.value) || 0)}
                   max={activeWriteOffDebt.outstandingAmount}
-                  min={1}
+                  min={0.01}
+                  step="0.01"
                   className="w-full px-3 py-2 text-sm font-bold bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl focus:outline-none focus:border-emerald-500/50"
                 />
               </div>

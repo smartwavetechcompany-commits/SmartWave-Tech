@@ -4,6 +4,7 @@ import { db, handleFirestoreError } from '../firebase';
 import { database } from '../utils/database';
 import { useAuth } from '../contexts/AuthContext';
 import { Task, OperationType, UserProfile } from '../types';
+import { hasPermission } from '../utils/permissions';
 import { 
   CheckCircle2, 
   Circle, 
@@ -35,7 +36,12 @@ import { ConfirmModal } from './ConfirmModal';
 import { Pagination } from './Pagination';
 
 export function Tasks() {
-  const { hotel, profile } = useAuth();
+  const { hotel, profile, customRoles } = useAuth();
+  const canManageTasks = hasPermission(profile, 'manage_tasks', customRoles);
+  const canViewTasks = hasPermission(profile, 'view_tasks', customRoles) || canManageTasks;
+  const canCreateTasks = hasPermission(profile, 'create_tasks', customRoles) || canManageTasks;
+  const canEditTasks = hasPermission(profile, 'edit_tasks', customRoles) || canManageTasks;
+  const canDeleteTasks = hasPermission(profile, 'delete_tasks', customRoles) || canManageTasks;
   const [tasks, setTasks] = useState<Task[]>([]);
   const [staff, setStaff] = useState<UserProfile[]>([]);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -95,7 +101,10 @@ export function Tasks() {
   }, [tasks]);
 
   useEffect(() => {
-    if (!hotel?.id || !profile) return;
+    if (!hotel?.id || !profile || !canViewTasks) {
+      setIsLoading(false);
+      return;
+    }
     
     setIsLoading(true);
     const q = query(collection(db, 'hotels', hotel.id, 'tasks'), orderBy('timestamp', 'desc'));
@@ -120,6 +129,10 @@ export function Tasks() {
   const handleAddTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!hotel?.id || !profile) return;
+    if (!canCreateTasks) {
+      toast.error('You do not have permission (create_tasks) to create tasks.');
+      return;
+    }
     if (!newTask.title.trim()) {
       toast.error('Task title is required');
       return;
@@ -150,6 +163,10 @@ export function Tasks() {
 
   const updateTaskStatus = async (taskId: string, status: Task['status']) => {
     if (!hotel?.id) return;
+    if (!canEditTasks) {
+      toast.error('You do not have permission (edit_tasks) to update tasks.');
+      return;
+    }
     const updates: any = { status };
     if (status === 'completed') updates.completedAt = new Date().toISOString();
 
@@ -169,6 +186,10 @@ export function Tasks() {
 
   const handleDeleteTask = async (taskId: string) => {
     if (!hotel?.id) return;
+    if (!canDeleteTasks) {
+      toast.error('You do not have permission (delete_tasks) to delete tasks.');
+      return;
+    }
     try {
       await deleteDoc(doc(db, 'hotels', hotel.id, 'tasks', taskId));
       toast.success('Task deleted');
@@ -188,6 +209,14 @@ export function Tasks() {
     return matchesStatus && matchesPriority && matchesSearch && matchesCategory;
   });
 
+  if (!canViewTasks) {
+    return (
+      <div className="p-8 text-center text-zinc-400">
+        Access Restricted: You do not have permission (view_tasks) to view Tasks &amp; Reminders.
+      </div>
+    );
+  }
+
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6 sm:space-y-8 h-full flex flex-col">
       <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -195,13 +224,15 @@ export function Tasks() {
           <h1 className="text-xl sm:text-2xl font-bold text-zinc-50 tracking-tight">Tasks & Reminders</h1>
           <p className="text-xs sm:text-sm text-zinc-500">Collaborate and track operations</p>
         </div>
-        <button
-          onClick={() => setShowAddModal(true)}
-          className="flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-black px-5 py-2.5 rounded-xl font-bold transition-all active:scale-95 shadow-lg shadow-emerald-500/10 text-xs sm:text-sm"
-        >
-          <Plus size={18} />
-          Add Task
-        </button>
+        {canCreateTasks && (
+          <button
+            onClick={() => setShowAddModal(true)}
+            className="flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-black px-5 py-2.5 rounded-xl font-bold transition-all active:scale-95 shadow-lg shadow-emerald-500/10 text-xs sm:text-sm"
+          >
+            <Plus size={18} />
+            Add Task
+          </button>
+        )}
       </header>
 
       {/* Filters */}
@@ -301,10 +332,13 @@ export function Tasks() {
                   )}
                 >
                   <button 
+                    type="button"
+                    disabled={!canEditTasks}
                     onClick={() => updateTaskStatus(task.id, task.status === 'completed' ? 'pending' : 'completed')}
                     className={cn(
                       "mt-1 w-6 h-6 rounded-full border-2 flex items-center justify-center transition-all animate-in zoom-in duration-300",
-                      task.status === 'completed' ? "bg-emerald-500 border-emerald-500 text-black" : "border-zinc-700 hover:border-emerald-500/50"
+                      task.status === 'completed' ? "bg-emerald-500 border-emerald-500 text-black" : "border-zinc-700 hover:border-emerald-500/50",
+                      !canEditTasks && "opacity-50 cursor-not-allowed"
                     )}
                   >
                     {task.status === 'completed' && <CheckCircle2 size={16} />}
@@ -379,15 +413,17 @@ export function Tasks() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1">
-                    <button 
-                      onClick={() => setDeleteConfirm({ isOpen: true, taskId: task.id })}
-                      className="p-2 text-zinc-600 hover:text-red-500 hover:bg-red-500/10 rounded-xl transition-all"
-                      title="Delete Task"
-                    >
-                      <Trash2 size={18} />
-                    </button>
-                  </div>
+                  {canDeleteTasks && (
+                    <div className="flex items-center gap-1">
+                      <button 
+                        onClick={() => setDeleteConfirm({ isOpen: true, taskId: task.id })}
+                        className="p-2 text-zinc-600 hover:text-red-500 hover:bg-red-500/10 rounded-xl transition-all"
+                        title="Delete Task"
+                      >
+                        <Trash2 size={18} />
+                      </button>
+                    </div>
+                  )}
                 </motion.div>
               );
             })

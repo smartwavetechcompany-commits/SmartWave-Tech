@@ -46,6 +46,7 @@ import {
   settleLedger,
   transferToCityLedger,
 } from './ledgerService';
+import { toKobo } from '../modules/shared/folioSummary';
 
 const buildActor = (profile: any) => ({
   uid: profile?.uid || 'system',
@@ -362,7 +363,7 @@ export const updateCityLedgerAccountStatus = async (
   const existing = { id: snap.id, ...(snap.data() as Omit<CorporateAccount, 'id'>) } as CorporateAccount;
   enforceCityLedgerTenantIsolation(hotelId, existing.hotelId);
 
-  if (targetStatus === 'closed' && (existing.currentBalance || 0) > 0.01) {
+  if (targetStatus === 'closed' && toKobo(existing.currentBalance || 0) > 0) {
     throw new Error(
       `Cannot close account "${existing.name}" while an unpaid balance of ${roundMoney(existing.currentBalance).toFixed(2)} remains. Suspend the account instead until settled.`
     );
@@ -897,7 +898,7 @@ export const cancelCityLedgerInvoice = async (
   if (existing.status === 'cancelled') {
     throw new Error(`Invoice ${existing.invoiceNumber} is already cancelled.`);
   }
-  if ((existing.amountPaid || 0) > 0.01) {
+  if (toKobo(existing.amountPaid || 0) > 0) {
     throw new Error(
       `Cannot cancel invoice ${existing.invoiceNumber} because payments totaling ${existing.amountPaid.toFixed(2)} have already been recorded. Apply an authorized adjustment/credit note instead.`
     );
@@ -917,7 +918,7 @@ export const cancelCityLedgerInvoice = async (
 
   await updateDoc(invRef, patch);
 
-  if (existing.revenueAlreadyRecognized === false && existing.status !== 'draft' && (existing.outstandingAmount || 0) > 0.01) {
+  if (existing.revenueAlreadyRecognized === false && existing.status !== 'draft' && toKobo(existing.outstandingAmount || 0) > 0) {
     await postToLedger(
       hotelId,
       existing.guestId || '',

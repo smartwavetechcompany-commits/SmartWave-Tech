@@ -1937,7 +1937,14 @@ export function formatEmailCurrency(
   if (amount === undefined || amount === null || !Number.isFinite(Number(amount))) return "";
   const num = Number(amount);
   const decimals = display.decimals === 0 ? 0 : 2;
-  const fixed = Math.abs(num).toFixed(decimals);
+  const factor = decimals === 2 ? 100 : 1;
+  const absNum = Math.abs(num);
+  const str = absNum.toString();
+  const scaled = (str.includes("e") || str.includes("E"))
+    ? absNum * factor
+    : Number(`${str}e+${decimals}`);
+  const roundedVal = Math.round(scaled) / factor;
+  const fixed = roundedVal.toFixed(decimals);
   const [intPart, decPart] = fixed.split(".");
   const sep = display.thousandsSeparator ?? ",";
   const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, sep);

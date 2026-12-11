@@ -3,6 +3,7 @@ import { collection, onSnapshot, doc, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { Reservation, Room, RoomType, OperationType } from '../types';
+import { hasPermission } from '../utils/permissions';
 import { logActivity } from '../utils/activityLogger';
 import { printDocument } from '../utils/printUtils';
 import { 
@@ -96,7 +97,11 @@ interface HistoricalGuestLog {
 }
 
 export function BreakfastList() {
-  const { hotel, profile } = useAuth();
+  const { hotel, profile, customRoles } = useAuth();
+  const canManageBreakfast = hasPermission(profile, 'manage_breakfast_list', customRoles);
+  const canViewBreakfast = hasPermission(profile, 'view_breakfast_list', customRoles) || canManageBreakfast;
+  const canServeBreakfast = hasPermission(profile, 'serve_breakfast', customRoles) || canManageBreakfast;
+  const canExportBreakfast = hasPermission(profile, 'export_breakfast_list', customRoles) || canManageBreakfast;
   
   // View Modes: 'daily' (live service roster for a day) | 'historical' (range logs & analytics)
   const [viewMode, setViewMode] = useState<'daily' | 'historical'>('daily');
@@ -140,7 +145,10 @@ export function BreakfastList() {
 
   // Real-time listener for reservations
   useEffect(() => {
-    if (!hotel?.id) return;
+    if (!hotel?.id || !canViewBreakfast) {
+      setLoading(false);
+      return;
+    }
     const reservationsRef = collection(db, 'hotels', hotel.id, 'reservations');
 
     const unsub = onSnapshot(reservationsRef, (snapshot) => {
@@ -153,11 +161,11 @@ export function BreakfastList() {
     });
 
     return () => unsub();
-  }, [hotel?.id]);
+  }, [hotel?.id, canViewBreakfast]);
 
   // Real-time listener for rooms
   useEffect(() => {
-    if (!hotel?.id) return;
+    if (!hotel?.id || !canViewBreakfast) return;
     const roomsRef = collection(db, 'hotels', hotel.id, 'rooms');
 
     const unsub = onSnapshot(roomsRef, (snapshot) => {
@@ -168,11 +176,11 @@ export function BreakfastList() {
     });
 
     return () => unsub();
-  }, [hotel?.id]);
+  }, [hotel?.id, canViewBreakfast]);
 
   // Real-time listener for room types
   useEffect(() => {
-    if (!hotel?.id) return;
+    if (!hotel?.id || !canViewBreakfast) return;
     const typesRef = collection(db, 'hotels', hotel.id, 'room_types');
 
     const unsub = onSnapshot(typesRef, (snapshot) => {
@@ -183,7 +191,7 @@ export function BreakfastList() {
     });
 
     return () => unsub();
-  }, [hotel?.id]);
+  }, [hotel?.id, canViewBreakfast]);
 
   // Map room numbers to room types
   const roomTypeMap = useMemo(() => {
@@ -369,6 +377,10 @@ export function BreakfastList() {
   // Toggle Breakfast Served Status
   const toggleServedStatus = async (entry: BreakfastEntry) => {
     if (!hotel?.id) return;
+    if (!canServeBreakfast) {
+      toast.error('You do not have permission (serve_breakfast) to mark breakfast service.');
+      return;
+    }
     try {
       const resRef = doc(db, 'hotels', hotel.id, 'reservations', entry.id);
       const res = reservations.find(r => r.id === entry.id);
@@ -696,6 +708,14 @@ export function BreakfastList() {
 
   const hotelDisplayName = hotel?.name || 'Hotel Property';
 
+  if (!canViewBreakfast) {
+    return (
+      <div className="p-8 text-center text-zinc-400 bg-zinc-900/60 border border-zinc-800 rounded-2xl">
+        Access Restricted: You do not have permission (<span className="font-mono text-zinc-300">view_breakfast_list</span>) to view the Breakfast List.
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* =========================================================================
@@ -981,34 +1001,36 @@ export function BreakfastList() {
           )}
 
           {/* Action Buttons: Print, PDF, Excel */}
-          <div className="flex items-center gap-2">
-            <button
-              onClick={handlePrint}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-semibold transition-all hover:border-zinc-700"
-              title="Print Manifest"
-            >
-              <Printer size={14} />
-              <span>Print</span>
-            </button>
+          {canExportBreakfast && (
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handlePrint}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-semibold transition-all hover:border-zinc-700"
+                title="Print Manifest"
+              >
+                <Printer size={14} />
+                <span>Print</span>
+              </button>
 
-            <button
-              onClick={handleExportPDF}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-semibold transition-all hover:border-zinc-700"
-              title="Export as PDF"
-            >
-              <Download size={14} />
-              <span>PDF</span>
-            </button>
+              <button
+                onClick={handleExportPDF}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-semibold transition-all hover:border-zinc-700"
+                title="Export as PDF"
+              >
+                <Download size={14} />
+                <span>PDF</span>
+              </button>
 
-            <button
-              onClick={handleExportExcel}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 text-xs font-semibold transition-all"
-              title="Export as Excel"
-            >
-              <FileSpreadsheet size={14} />
-              <span>Excel</span>
-            </button>
-          </div>
+              <button
+                onClick={handleExportExcel}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 text-xs font-semibold transition-all"
+                title="Export as Excel"
+              >
+                <FileSpreadsheet size={14} />
+                <span>Excel</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Metrics Summary Cards */}
@@ -1281,10 +1303,11 @@ export function BreakfastList() {
                           <td className="py-3 px-4 text-center">
                             <button
                               onClick={() => toggleServedStatus(entry)}
-                              disabled={isRoomOnly}
+                              disabled={isRoomOnly || !canServeBreakfast}
+                              title={!canServeBreakfast ? 'Requires serve_breakfast permission' : undefined}
                               className={cn(
                                 "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 mx-auto",
-                                isRoomOnly
+                                (isRoomOnly || !canServeBreakfast)
                                   ? "bg-zinc-800 text-zinc-600 cursor-not-allowed"
                                   : entry.isServed
                                   ? "bg-blue-500 text-white shadow-sm hover:bg-blue-600"
