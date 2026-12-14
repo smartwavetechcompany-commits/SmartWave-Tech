@@ -24,6 +24,7 @@ import { notifyReservationEmailEvent, notifyPlatformEvent } from '../services/tr
 import { tryAutoAwardLoyaltyOnStayCompletion } from '../services/loyaltyService';
 import { findReturningGuestMatch, buildMissingGuestFieldUpdates } from '../utils/guestMatchingUtils';
 import { buildReservationTaxSnapshot, calculateStayTaxesFromRules, resolveEffectiveReservationTaxes } from '../utils/taxSnapshot';
+import { matchesReservationIdentifier, getConfirmationNumber } from '../utils/reservationIdentifiers';
 import { QrCode, Key as SmartKeyIcon } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
@@ -438,6 +439,15 @@ export function FrontDesk() {
     const roomId = searchParams.get('roomId');
     const checkInParam = searchParams.get('checkIn');
     const checkOutParam = searchParams.get('checkOut');
+    const reservationIdParam = searchParams.get('reservationId');
+
+    if (reservationIdParam) {
+      setActiveTab('all');
+      setStatusFilter('all');
+      setSearchTerm(reservationIdParam);
+      setSearchParams({});
+      return;
+    }
 
     if (action === 'book') {
       const selectedRoom = rooms.find(r => r.id === roomId);
@@ -546,7 +556,7 @@ export function FrontDesk() {
       const matchesSearch = !searchTerm ||
         fuzzySearch(res.guestName || '', searchTerm) ||
         fuzzySearch(res.roomNumber || '', searchTerm) ||
-        fuzzySearch(res.id || '', searchTerm) ||
+        matchesReservationIdentifier(res, searchTerm) ||
         fuzzySearch(res.guestPhone || '', searchTerm) ||
         fuzzySearch(res.guestEmail || '', searchTerm) ||
         fuzzySearch(res.corporateReference || '', searchTerm);
@@ -5941,7 +5951,7 @@ export function FrontDesk() {
                 <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" size={14} />
                 <input 
                   type="text" 
-                  placeholder="Quick search..."
+                  placeholder="Search guest, room, conf #..."
                   className="bg-zinc-950 border border-zinc-800 rounded-lg pl-8 pr-4 py-1.5 text-xs text-zinc-50 focus:outline-none focus:border-emerald-500 min-w-[200px]"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
@@ -6177,6 +6187,14 @@ export function FrontDesk() {
                       <div>
                         <div className="text-sm font-medium text-zinc-50 flex items-center gap-1.5 flex-wrap">
                           {res.guestName}
+                          {getConfirmationNumber(res) && (
+                            <span
+                              className="inline-flex items-center px-1.5 py-0.5 bg-zinc-800/80 border border-zinc-700/70 text-zinc-300 rounded font-mono text-[9px] font-bold tracking-wider"
+                              title={`Confirmation Number: ${getConfirmationNumber(res)}`}
+                            >
+                              Conf: {getConfirmationNumber(res)}
+                            </span>
+                          )}
                           {(() => {
                             const guestStaysList = reservations.filter(r => r.guestId === res.guestId || (res.guestEmail && r.guestEmail === res.guestEmail));
                             const completedCount = guestStaysList.filter(r => r.status === 'checked_out').length;

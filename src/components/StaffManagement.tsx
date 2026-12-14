@@ -1608,7 +1608,15 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                       onChange={(perms) => setNewStaff({ ...newStaff, overrides: perms })}
                       customRoles={customRoles}
                       selectedRoleId={newStaff.customRoleId}
-                      onSelectRoleId={(roleId) => setNewStaff({ ...newStaff, customRoleId: roleId })}
+                      onSelectRoleId={(roleId) => {
+                        const matchedRole = customRoles.find(cr => cr.id === roleId);
+                        setNewStaff((prev) => ({
+                          ...prev,
+                          roleType: roleId ? 'custom' : 'base',
+                          customRoleId: roleId,
+                          overrides: matchedRole ? [...(matchedRole.permissions || [])] : prev.overrides,
+                        }));
+                      }}
                       allowSaveAsRole={true}
                       saveAsRole={newStaff.saveAsRole}
                       onSaveAsRoleChange={(val) => setNewStaff({ ...newStaff, saveAsRole: val })}

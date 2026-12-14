@@ -31,6 +31,7 @@ import {
   resolveFnbDebitTaxSplit,
 } from '../utils/receiptStayReconciliation';
 import { resolveEffectiveReservationTaxes } from '../utils/taxSnapshot';
+import { getConfirmationNumber } from '../utils/reservationIdentifiers';
 import { computeFolioSummary, isRateAdjustmentEntry } from '../modules/shared/folioSummary';
 import { DiscountApplication } from './DiscountApplication';
 import { ConfirmModal } from './ConfirmModal';
@@ -1898,10 +1899,16 @@ export function GuestFolio({ reservation, onClose, onPostCharge }: GuestFolioPro
                   </button>
                 )}
               </div>
-              <div className="flex items-center gap-2 mt-0.5 text-xs text-zinc-400">
+              <div className="flex items-center gap-2 mt-0.5 text-xs text-zinc-400 flex-wrap">
                 <span className="font-semibold text-zinc-200">{currentReservation.guestName}</span>
                 <span className="text-zinc-600">•</span>
                 <span className="font-mono text-zinc-500 text-[11px]">Res #{(currentReservation.id || '').slice(-6).toUpperCase()}</span>
+                {getConfirmationNumber(currentReservation) && (
+                  <>
+                    <span className="text-zinc-600">•</span>
+                    <span className="font-mono text-emerald-400/90 text-[11px]">Conf: {getConfirmationNumber(currentReservation)}</span>
+                  </>
+                )}
               </div>
             </div>
           </div>

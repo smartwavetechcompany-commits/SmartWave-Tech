@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useModuleAccess } from './PermissionGuard';
 import { isModuleEnabled } from '../utils/plans';
+import { getProfileOrSettingsRoute } from '../utils/rbacNavigation';
 import { 
   Search, 
   Sparkles, 
@@ -47,7 +48,7 @@ export function CommandPalette() {
   const [showNotificationBadge, setShowNotificationBadge] = useState(() => {
     return localStorage.getItem('hide_shortcut_badge') !== 'true';
   });
-  const { profile, hotel, isSubscriptionActive } = useAuth();
+  const { profile, customRoles, hotel, isSubscriptionActive } = useAuth();
   const { canAccessModule } = useModuleAccess();
   const navigate = useNavigate();
   const location = useLocation();
@@ -73,6 +74,7 @@ export function CommandPalette() {
     { icon: ShieldCheck, label: 'Super Admin Control Center', category: 'Navigation', path: '/super-admin', keywords: ['superadmin', 'hotels', 'system', 'licensing'], capability: 'access_super_admin', module: null },
     { icon: Tag, label: 'Discounts & Promotions', category: 'Admin', path: '/promotions', keywords: ['promo', 'discount', 'coupon', 'code', 'promotion', 'campaign'], capability: 'edit_hotel_settings', module: 'settings' },
     { icon: Settings, label: 'Hotel Branding & Preferences', category: 'Navigation', path: '/settings', keywords: ['branding', 'settings', 'logo', 'receipts', 'colors', 'personalization'], capability: 'view_settings', module: 'settings' },
+    { icon: Settings, label: 'My Profile & Preferences', category: 'Account', path: '/profile', keywords: ['profile', 'password', 'preferences', 'account'], capability: null, module: null },
   ];
 
   // Filter commands by permissions, subscription, and search text
@@ -143,8 +145,8 @@ export function CommandPalette() {
           case 'f': // Financial Ledger (Finance)
             path = '/finance';
             break;
-          case 's': // Branding & Settings
-            path = '/settings';
+          case 's': // Branding & Settings (or self-service Profile if lacking view_settings)
+            path = getProfileOrSettingsRoute(profile, customRoles);
             break;
           case 'g': // Guest Directory
             path = '/guests';
@@ -167,7 +169,7 @@ export function CommandPalette() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [navigate]);
+  }, [navigate, profile, customRoles]);
 
   // Autofocus input when opened
   useEffect(() => {

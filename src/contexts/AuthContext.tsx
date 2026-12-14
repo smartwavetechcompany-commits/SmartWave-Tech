@@ -7,6 +7,7 @@ import { UserProfile, Hotel, SystemSettings, OperationType, HotelSettings, Custo
 import { DEFAULT_SETTINGS } from '../constants';
 import { settingsManager, mergeHotelSettings } from '../services/settingsManager';
 import { Permission, hasPermission as checkUserPermission } from '../utils/permissions';
+import { computeAuthLoadingState } from '../utils/rbacNavigation';
 import { logActivity } from '../utils/activityLogger';
 import { toast } from 'sonner';
 import { queryClient } from '../queryClient';
@@ -94,6 +95,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authResolved, setAuthResolved] = useState(false);
   const [profileResolved, setProfileResolved] = useState(false);
   const [hotelResolved, setHotelResolved] = useState(false);
+  const [customRolesResolved, setCustomRolesResolved] = useState(false);
   const [hasProfileError, setHasProfileError] = useState(false);
   const [hasHotelError, setHasHotelError] = useState(false);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(() => {
@@ -120,18 +122,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return typeof localStorage !== 'undefined' ? localStorage.getItem('pms_selected_hotel_id') : null;
   });
 
-  // Loading state remains true until auth is settled and necessary profile/hotel documents are resolved
+  // Loading state remains true until auth is settled and necessary profile/hotel/custom-role documents are resolved
   const loading = useMemo(() => {
-    if (!authResolved) return true;
-    if (!user) return false;
-    if (!profileResolved) return true;
-    if (!profile) return false;
-    if (profile.role === 'superAdmin' && (!profile.hotelId || profile.hotelId === 'system')) return false;
-    if (profile.hotelId && profile.hotelId !== 'system') {
-      if (!hotelResolved) return true;
-    }
-    return false;
-  }, [authResolved, user, profileResolved, profile, hotelResolved]);
+    return computeAuthLoadingState({
+      authResolved,
+      hasUser: Boolean(user),
+      profileResolved,
+      profile,
+      hotelResolved,
+      customRolesResolved,
+    });
+  }, [authResolved, user, profileResolved, profile, hotelResolved, customRolesResolved]);
 
   const setSelectedHotelId = (id: string | null) => {
     setSelectedHotelIdState(id);
@@ -645,12 +646,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // 4. Custom Roles Listener (Real-time Live RBAC Synchronization)
   useEffect(() => {
+    if (!profileResolved) return;
     const hotelId = profile?.hotelId;
     if (!hotelId || hotelId === 'system') {
       setCustomRoles([]);
+      setCustomRolesResolved(true);
       return;
     }
 
+    setCustomRolesResolved(false);
     const rolesRef = collection(db, 'hotels', hotelId, 'customRoles');
     const unsubRoles = onSnapshot(rolesRef, (snap) => {
       const roles: CustomRole[] = snap.docs.map(d => ({
@@ -667,8 +671,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         createdBy: d.data().createdBy || ''
       }));
       setCustomRoles(roles);
+      setCustomRolesResolved(true);
     }, (err) => {
       console.warn("Custom roles real-time sync notice:", err);
+      setCustomRolesResolved(true);
     });
 
     return () => {
@@ -676,7 +682,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         unsubRoles();
       } catch (_) {}
     };
-  }, [profile?.hotelId]);
+  }, [profile?.hotelId, profileResolved]);
 
   // 5. Active Session Management & Heartbeat
   useEffect(() => {

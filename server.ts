@@ -2652,6 +2652,7 @@ async function startServer() {
         hotelId,
         permissions = [],
         assignedModules = [],
+        customRoleId,
         adminEmail = "Administrator",
         adminUid = "admin"
       } = req.body;
@@ -2690,8 +2691,31 @@ async function startServer() {
         callerRole === 'hotelAdmin' ||
         callerRole === 'hotel_admin';
 
-      const rawPerms = Array.isArray(permissions) ? permissions : [];
       const emailModulePerms = new Set(['view_email_templates', 'manage_email_templates']);
+
+      let hasCustomRoleUpdate = false;
+      let resolvedCustomRoleId: string | null = null;
+      if (customRoleId !== undefined) {
+        hasCustomRoleUpdate = true;
+        if (customRoleId === null || String(customRoleId).trim() === '') {
+          resolvedCustomRoleId = null;
+        } else if (typeof customRoleId === 'string' && isSafeIdentifier(customRoleId.trim())) {
+          const trimmedRoleId = customRoleId.trim();
+          const roleSnap = await getDoc(doc(db, 'hotels', hotelId, 'customRoles', trimmedRoleId));
+          if (!roleSnap.exists()) {
+            return res.status(400).json({ error: "Invalid customRoleId for this hotel." });
+          }
+          const rolePerms = Array.isArray(roleSnap.data()?.permissions) ? roleSnap.data()?.permissions : [];
+          if (!callerCanAssignEmailModule && rolePerms.some((p: any) => emailModulePerms.has(String(p).trim().toLowerCase()))) {
+            return res.status(403).json({ error: "Forbidden: Only administrators can assign custom roles with email template permissions." });
+          }
+          resolvedCustomRoleId = trimmedRoleId;
+        } else {
+          return res.status(400).json({ error: "Invalid customRoleId." });
+        }
+      }
+
+      const rawPerms = Array.isArray(permissions) ? permissions : [];
       const existingTargetPerms = Array.isArray(targetData.permissions) ? targetData.permissions : [];
       const preservedEmailPerms = existingTargetPerms.filter((p: any) => emailModulePerms.has(String(p)));
 
@@ -2726,6 +2750,7 @@ async function startServer() {
       const updateData: any = {
         permissions: sanitizedPermissions,
         assignedModules: resolvedAssignedModules,
+        ...(hasCustomRoleUpdate ? { customRoleId: resolvedCustomRoleId } : {}),
         updatedAt: now
       };
 

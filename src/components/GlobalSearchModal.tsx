@@ -27,6 +27,7 @@ import { createPortal } from 'react-dom';
 import { cn, formatCurrency } from '../utils';
 import { hasPermission } from '../utils/permissions';
 import { safeFormatDate } from '../utils/dateUtils';
+import { matchesReservationIdentifier, getConfirmationNumber } from '../utils/reservationIdentifiers';
 import { Guest, Reservation, Room } from '../types';
 
 export interface GlobalSearchModalProps {
@@ -110,10 +111,10 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
       try {
         const hotelId = hotel.id;
 
-        // Query permitted collections in parallel with generous limits for client-side multi-field filtering
+        // Query permitted collections in parallel; do not cap reservations at 80 so all checked-in/past/future confirmation numbers remain searchable
         const [guestsSnap, resSnap, roomsSnap] = await Promise.all([
           canSearchGuests ? getDocs(query(collection(db, 'hotels', hotelId, 'guests'), limit(80))) : Promise.resolve({ docs: [] } as any),
-          canSearchReservations ? getDocs(query(collection(db, 'hotels', hotelId, 'reservations'), limit(80))) : Promise.resolve({ docs: [] } as any),
+          canSearchReservations ? getDocs(collection(db, 'hotels', hotelId, 'reservations')) : Promise.resolve({ docs: [] } as any),
           canSearchRooms ? getDocs(query(collection(db, 'hotels', hotelId, 'rooms'), limit(80))) : Promise.resolve({ docs: [] } as any)
         ]);
 
@@ -130,7 +131,7 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
           return name.includes(term) || email.includes(term) || phone.includes(term) || idNum.includes(term);
         });
 
-        // Multi-field reservation filter
+        // Multi-field reservation filter (includes confirmation #, receipt #, folio #, and full ID)
         const matchedReservations = allRes.filter(r => {
           const guestName = (r.guestName || '').toLowerCase();
           const roomNum = (r.roomNumber || '').toLowerCase();
@@ -143,7 +144,8 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
                  resId.includes(term) || 
                  email.includes(term) || 
                  phone.includes(term) ||
-                 status.includes(term);
+                 status.includes(term) ||
+                 matchesReservationIdentifier(r, searchTerm);
         });
 
         // Multi-field room filter
@@ -197,12 +199,13 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
       if (r.status === 'cancelled') variant = 'danger';
 
       const dates = `${safeFormatDate(r.checkIn, 'MMM dd', 'N/A')} - ${safeFormatDate(r.checkOut, 'MMM dd, yyyy', 'N/A')}`;
+      const confNum = getConfirmationNumber(r);
 
       unifiedItems.push({
         id: `res-${r.id}`,
         category: 'reservation',
         title: r.guestName || 'Unnamed Guest',
-        subtitle: `Room ${r.roomNumber || 'TBD'} • ${dates}`,
+        subtitle: `Room ${r.roomNumber || 'TBD'}${confNum ? ` • Conf: ${confNum}` : ''} • ${dates}`,
         metadata: formatCurrency(r.totalAmount || 0, currency, exchangeRate),
         status: (r.status || 'pending').replace('_', ' ').toUpperCase(),
         statusVariant: variant,
@@ -330,7 +333,7 @@ export function GlobalSearchModal({ isOpen, onClose, initialQuery = '' }: Global
           <input
             ref={inputRef}
             type="text"
-            placeholder="Search guests, reservations, room numbers..."
+            placeholder="Search guests, confirmation #, receipt #, room numbers..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="w-full bg-transparent border-none text-zinc-50 placeholder-zinc-500 text-sm sm:text-base outline-none pr-12 font-medium"

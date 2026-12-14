@@ -10,6 +10,7 @@ import { calculateStayDuration, formatStayDuration, StayDurationDisplay, safeFor
 import { calculateGuestAccount, calculateReservationAccount } from '../utils/financialUtils';
 import { calculateGuestFinancialPosition } from '../services/financialService';
 import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
+import { matchesReservationIdentifier } from '../utils/reservationIdentifiers';
 import { notifyPlatformEvent } from '../services/transactionalEmailClient';
 import { 
   Users, 
@@ -1210,7 +1211,24 @@ export function GuestManagement() {
     let result = guests;
 
     if (searchQuery.trim() !== '') {
-      result = fuse.search(searchQuery).map(r => r.item);
+      const fuseMatched = fuse.search(searchQuery).map(r => r.item);
+      const matchedIds = new Set(fuseMatched.map(g => g.id));
+      const matchedRes = allReservations.filter(res => matchesReservationIdentifier(res, searchQuery));
+      if (matchedRes.length > 0) {
+        const resGuestIds = new Set(matchedRes.map(r => r.guestId).filter(Boolean));
+        const resEmails = new Set(matchedRes.map(r => (r.guestEmail || '').toLowerCase().trim()).filter(Boolean));
+        const resPhones = new Set(matchedRes.map(r => (r.guestPhone || '').trim()).filter(Boolean));
+        const extraFromRes = guests.filter(g => {
+          if (matchedIds.has(g.id)) return false;
+          if (resGuestIds.has(g.id)) return true;
+          if (g.email && resEmails.has(g.email.toLowerCase().trim())) return true;
+          if (g.phone && resPhones.has(g.phone.trim())) return true;
+          return false;
+        });
+        result = [...fuseMatched, ...extraFromRes];
+      } else {
+        result = fuseMatched;
+      }
     }
 
     return result.filter(guest => {
@@ -1246,7 +1264,7 @@ export function GuestManagement() {
       }
       return sortOrder === 'desc' ? -result : result;
     });
-  }, [guests, searchQuery, fuse, guestTypeFilter, balanceFilter, vipFilter, guestDateFilter, sortBy, sortOrder, guestStatsMap, guestLiveBalances]);
+  }, [guests, allReservations, searchQuery, fuse, guestTypeFilter, balanceFilter, vipFilter, guestDateFilter, sortBy, sortOrder, guestStatsMap, guestLiveBalances]);
 
   const paginatedGuests = useMemo(() => {
     const startIndex = (guestPage - 1) * guestPageSize;
@@ -1260,7 +1278,8 @@ export function GuestManagement() {
       const matchesSearch = !q || 
         (res.roomNumber && String(res.roomNumber).toLowerCase().includes(q)) ||
         (res.status && res.status.toLowerCase().includes(q)) ||
-        (res.paymentStatus && res.paymentStatus.toLowerCase().includes(q));
+        (res.paymentStatus && res.paymentStatus.toLowerCase().includes(q)) ||
+        matchesReservationIdentifier(res, resSearchQuery);
       const matchesDate = matchesDateFilter(res.checkIn || res.createdAt, resDateFilter);
       return matchesSearch && matchesDate;
     }).sort((a, b) => {
@@ -1564,7 +1583,7 @@ export function GuestManagement() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" size={15} />
             <input
               type="text"
-              placeholder="Search guest by name, email, or phone..."
+              placeholder="Search guest by name, email, phone, or conf #..."
               value={searchQuery}
               onChange={(e) => {
                 setSearchQuery(e.target.value);

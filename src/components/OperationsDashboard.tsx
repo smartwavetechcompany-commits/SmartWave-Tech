@@ -5,6 +5,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { Reservation, Room, RoomBlocking, RoomType, OperationType, LedgerEntry, CorporateRate } from '../types';
 import { cn, formatCurrency, exportToCSV } from '../utils';
 import { isPMSModuleAssigned, hasAnyPermission } from '../utils/permissions';
+import { matchesReservationIdentifier, getConfirmationNumber } from '../utils/reservationIdentifiers';
 import { exportTableToPDF } from '../utils/pdfExport';
 import { printDocument } from '../utils/printUtils';
 import { 
@@ -736,7 +737,8 @@ export function OperationsDashboard() {
       (r.guestEmail?.toLowerCase() || '').includes(searchTerm.toLowerCase()) ||
       (r.guestPhone || '').includes(searchTerm) ||
       (r.id?.toLowerCase() || '').includes(searchTerm.toLowerCase()) ||
-      (r.bookingSource?.toLowerCase() || '').includes(searchTerm.toLowerCase())
+      (r.bookingSource?.toLowerCase() || '').includes(searchTerm.toLowerCase()) ||
+      matchesReservationIdentifier(r, searchTerm)
     );
   };
 
@@ -1968,7 +1970,7 @@ export function OperationsDashboard() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" size={16} />
             <input
               type="text"
-              placeholder="Search guest or room..."
+              placeholder="Search guest, room, conf #..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               className="bg-zinc-950 border border-zinc-800 rounded-xl pl-9 pr-4 py-2 text-xs text-zinc-50 focus:outline-none focus:border-emerald-500 transition-colors w-full sm:w-64"
@@ -2024,6 +2026,11 @@ export function OperationsDashboard() {
                         <div>
                           <div className="text-sm font-medium text-zinc-50">{res.guestName}</div>
                           <div className="text-xs text-zinc-500">{res.guestEmail}</div>
+                          {getConfirmationNumber(res) && (
+                            <div className="text-[10px] font-mono text-zinc-400 mt-0.5">
+                              Conf: {getConfirmationNumber(res)}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </td>

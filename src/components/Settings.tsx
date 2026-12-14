@@ -51,7 +51,7 @@ import { isPrimaryHotelAdminUser } from '../utils/permissions';
 
 import { useTranslation } from 'react-i18next';
 
-export function Settings() {
+export function Settings({ selfServiceOnly = false }: { selfServiceOnly?: boolean }) {
   const { t, i18n } = useTranslation();
   const { profile, hotel, isSubscriptionActive, systemSettings, theme, setTheme } = useAuth();
   const canSeeSubscriptionCountdown = profile?.role === 'superAdmin' || isPrimaryHotelAdminUser(profile, hotel);
@@ -1007,10 +1007,14 @@ export function Settings() {
   };
 
   return (
-    <div className={cn("p-4 sm:p-8 mx-auto space-y-8 transition-all", activeTab === 'branding' ? "max-w-7xl" : "max-w-4xl")}>
+    <div className={cn("p-4 sm:p-8 mx-auto space-y-8 transition-all", !selfServiceOnly && activeTab === 'branding' ? "max-w-7xl" : "max-w-4xl")}>
       <header>
-        <h1 className="text-3xl font-bold text-zinc-50 tracking-tight">{t('settings.title')}</h1>
-        <p className="text-zinc-400">Manage your account and system preferences</p>
+        <h1 className="text-3xl font-bold text-zinc-50 tracking-tight">
+          {selfServiceOnly ? 'My Profile & Preferences' : t('settings.title')}
+        </h1>
+        <p className="text-zinc-400">
+          {selfServiceOnly ? 'Manage your personal account, password, and display preferences' : 'Manage your account and system preferences'}
+        </p>
       </header>
 
       <div className="flex flex-col lg:flex-row gap-8">
@@ -1027,7 +1031,7 @@ export function Settings() {
             {t('settings.profile')}
           </button>
           
-          {profile?.role === 'hotelAdmin' && (
+          {!selfServiceOnly && profile?.role === 'hotelAdmin' && (
             <button 
               onClick={() => setActiveTab('hotel')}
               className={cn(
@@ -1040,7 +1044,7 @@ export function Settings() {
             </button>
           )}
 
-          {profile?.role === 'hotelAdmin' && (
+          {!selfServiceOnly && profile?.role === 'hotelAdmin' && (
             <button 
               onClick={() => setActiveTab('branding')}
               className={cn(
@@ -1053,7 +1057,7 @@ export function Settings() {
             </button>
           )}
 
-          {profile?.role === 'hotelAdmin' && (
+          {!selfServiceOnly && profile?.role === 'hotelAdmin' && (
             <button 
               onClick={() => setActiveTab('taxes')}
               className={cn(
@@ -1088,16 +1092,18 @@ export function Settings() {
             {t('settings.security')}
           </button>
 
-          <button 
-            onClick={() => setActiveTab('support')}
-            className={cn(
-              "w-full flex items-center gap-3 px-4 py-2 rounded-lg text-sm font-medium transition-all active:scale-95",
-              activeTab === 'support' ? "bg-emerald-500 text-black" : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-50"
-            )}
-          >
-            <Mail size={18} />
-            {t('settings.support')}
-          </button>
+          {!selfServiceOnly && (
+            <button 
+              onClick={() => setActiveTab('support')}
+              className={cn(
+                "w-full flex items-center gap-3 px-4 py-2 rounded-lg text-sm font-medium transition-all active:scale-95",
+                activeTab === 'support' ? "bg-emerald-500 text-black" : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-50"
+              )}
+            >
+              <Mail size={18} />
+              {t('settings.support')}
+            </button>
+          )}
 
           <button 
             onClick={() => setActiveTab('shortcuts')}
@@ -1110,7 +1116,7 @@ export function Settings() {
             Keyboard Shortcuts
           </button>
 
-          {profile?.role === 'hotelAdmin' && (
+          {!selfServiceOnly && profile?.role === 'hotelAdmin' && (
             <button 
               onClick={() => setActiveTab('danger')}
               className={cn(
@@ -1170,7 +1176,7 @@ export function Settings() {
             </form>
           )}
 
-          {activeTab === 'hotel' && profile?.role === 'hotelAdmin' && (
+          {!selfServiceOnly && activeTab === 'hotel' && profile?.role === 'hotelAdmin' && (
             <form onSubmit={handleSaveHotel} className="space-y-6">
               <div className="mb-8">
                 <h3 className="text-lg font-bold text-zinc-50 mb-1">Hotel Configuration</h3>
@@ -1446,7 +1452,7 @@ export function Settings() {
             </form>
           )}
 
-          {activeTab === 'branding' && profile?.role === 'hotelAdmin' && (
+          {!selfServiceOnly && activeTab === 'branding' && profile?.role === 'hotelAdmin' && (
             <div className="space-y-8">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-zinc-800 pb-5">
                 <div>
@@ -2573,7 +2579,7 @@ export function Settings() {
               </div>
             </div>
           )}
-          {activeTab === 'taxes' && (profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
+          {!selfServiceOnly && activeTab === 'taxes' && (profile?.role === 'hotelAdmin' || profile?.role === 'superAdmin') && (
             <div className="space-y-8">
               <div className="flex items-center justify-between mb-8">
                 <div>
@@ -2932,7 +2938,7 @@ export function Settings() {
             </div>
           )}
 
-          {activeTab === 'support' && (
+          {!selfServiceOnly && activeTab === 'support' && (
             <div className="space-y-8">
               <div className="mb-8">
                 <h3 className="text-lg font-bold text-zinc-50 mb-1">Help & Support</h3>
@@ -3128,7 +3134,7 @@ export function Settings() {
             </div>
           )}
 
-          {activeTab === 'danger' && profile?.role === 'hotelAdmin' && (
+          {!selfServiceOnly && activeTab === 'danger' && profile?.role === 'hotelAdmin' && (
             <div className="space-y-8">
               <div className="mb-8">
                 <h3 className="text-lg font-bold text-zinc-50 mb-1">Danger Zone</h3>

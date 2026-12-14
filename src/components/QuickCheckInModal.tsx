@@ -38,6 +38,7 @@ import { buildReservationTaxSnapshot, calculateStayTaxesFromRules, resolveEffect
 import { toast } from 'sonner';
 import { notifyReservationEmailEvent } from '../services/transactionalEmailClient';
 import { findReturningGuestMatch, buildMissingGuestFieldUpdates } from '../utils/guestMatchingUtils';
+import { matchesReservationIdentifier, getConfirmationNumber } from '../utils/reservationIdentifiers';
 import { useSettings } from '../hooks/useSettings';
 import { createNotification } from './Notifications';
 
@@ -257,9 +258,25 @@ export function QuickCheckInModal({
       r.guestName.toLowerCase().includes(term) ||
       r.roomNumber.toLowerCase().includes(term) ||
       (r.guestPhone && r.guestPhone.includes(term)) ||
-      (r.id && r.id.toLowerCase().includes(term))
+      matchesReservationIdentifier(r, arrivalSearch)
     );
   }, [todayArrivals, arrivalSearch]);
+
+  // Surface already checked-in stays when operator searches by confirmation number / guest / room
+  const matchedCheckedInReservations = useMemo(() => {
+    const trimmed = arrivalSearch.trim();
+    if (!trimmed) return [];
+    const term = trimmed.toLowerCase();
+    return liveReservations.filter(r => {
+      if (r.status !== 'checked_in') return false;
+      return (
+        matchesReservationIdentifier(r, trimmed) ||
+        r.guestName?.toLowerCase().includes(term) ||
+        r.roomNumber?.toLowerCase().includes(term) ||
+        (r.guestPhone && r.guestPhone.includes(trimmed))
+      );
+    });
+  }, [liveReservations, arrivalSearch]);
 
   // Filter available rooms for walk-in check-in dates
   const availableRoomsForWalkIn = useMemo(() => {
@@ -1069,7 +1086,7 @@ export function QuickCheckInModal({
                 <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
                 <input
                   type="text"
-                  placeholder="Quick search by guest name, room # or phone..."
+                  placeholder="Quick search by name, room #, phone, or confirmation #..."
                   value={arrivalSearch}
                   onChange={(e) => setArrivalSearch(e.target.value)}
                   className="w-full bg-zinc-950 border border-zinc-800 rounded-xl pl-9 pr-4 py-2.5 text-base sm:text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-emerald-500/50 min-h-[44px]"
@@ -1077,18 +1094,53 @@ export function QuickCheckInModal({
                 />
               </div>
 
+              {matchedCheckedInReservations.length > 0 && (
+                <div className="space-y-2">
+                  {matchedCheckedInReservations.map((res) => (
+                    <div
+                      key={`checked-in-${res.id}`}
+                      className="p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="px-2 py-0.5 text-[10px] font-black uppercase tracking-wider rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                            Already Checked In
+                          </span>
+                          <span className="font-bold text-sm text-zinc-100 truncate">{res.guestName}</span>
+                          <span className="px-2 py-0.5 text-[11px] font-mono font-bold rounded bg-zinc-900 text-zinc-200 border border-zinc-700">
+                            Room {res.roomNumber}
+                          </span>
+                          {getConfirmationNumber(res) && (
+                            <span className="px-2 py-0.5 text-[10px] font-mono rounded bg-zinc-900 text-emerald-300 border border-zinc-700">
+                              Conf: {getConfirmationNumber(res)}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-zinc-300">
+                          Stay: {res.checkIn} to {res.checkOut} {res.guestPhone ? `• ${res.guestPhone}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {filteredArrivals.length === 0 ? (
                 <div className="p-6 sm:p-8 text-center bg-zinc-950/40 border border-zinc-800/80 rounded-xl space-y-3">
                   <div className="w-12 h-12 rounded-full bg-zinc-800/60 text-zinc-500 flex items-center justify-center mx-auto">
                     <CheckCircle2 size={24} />
                   </div>
                   <div>
-                    <h4 className="text-sm font-bold text-zinc-200">No Pending Arrivals for Today</h4>
+                    <h4 className="text-sm font-bold text-zinc-200">
+                      {matchedCheckedInReservations.length > 0 ? 'Guest Is Already Checked In' : 'No Pending Arrivals for Today'}
+                    </h4>
                     <p className="text-xs text-zinc-400 mt-1 max-w-sm mx-auto">
-                      All scheduled guests for today have already checked in or none were booked.
+                      {matchedCheckedInReservations.length > 0
+                        ? 'This reservation is already in-house above and does not need check-in again.'
+                        : 'All scheduled guests for today have already checked in or none were booked.'}
                     </p>
                   </div>
-                  {allowWalkIn && (
+                  {allowWalkIn && matchedCheckedInReservations.length === 0 && (
                     <button
                       type="button"
                       onClick={() => setActiveMode('walkin')}

@@ -47,6 +47,7 @@ import {
 } from '../services/cityLedgerCore';
 import { getReservationLiveBalance } from '../utils/billingEngine';
 import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
+import { matchesReservationIdentifier } from '../utils/reservationIdentifiers';
 import { hasPermission } from '../utils/permissions';
 import { toast } from 'sonner';
 import { format, parseISO } from 'date-fns';
@@ -407,18 +408,31 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
     };
   }, [reconciledDebts]);
 
+  const reservationByIdMap = useMemo(() => {
+    const map = new Map<string, Reservation>();
+    reservations.forEach((r) => {
+      if (r.id) map.set(r.id, r);
+    });
+    return map;
+  }, [reservations]);
+
   // Filtering
   const filteredDebts = useMemo(() => {
     return reconciledDebts.filter(d => {
       // Search match
       const queryStr = searchTerm.toLowerCase().trim();
+      const linkedRes = d.reservationId ? reservationByIdMap.get(d.reservationId) : undefined;
       const matchesSearch = 
         !queryStr ||
         d.guestName?.toLowerCase().includes(queryStr) ||
         d.folioNumber?.toLowerCase().includes(queryStr) ||
         d.roomNumber?.toLowerCase().includes(queryStr) ||
         d.guestPhone?.includes(queryStr) ||
-        d.guestEmail?.toLowerCase().includes(queryStr);
+        d.guestEmail?.toLowerCase().includes(queryStr) ||
+        matchesReservationIdentifier(
+          linkedRes || { id: d.reservationId || d.id, folioNumber: d.folioNumber },
+          searchTerm
+        );
 
       if (!matchesSearch) return false;
 
@@ -451,7 +465,7 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
       }
       return true;
     });
-  }, [reconciledDebts, searchTerm, selectedFilter]);
+  }, [reconciledDebts, reservationByIdMap, searchTerm, selectedFilter]);
 
   const [debtsPage, setDebtsPage] = useState<number>(1);
   const [debtsPageSize, setDebtsPageSize] = useState<number>(15);
@@ -864,7 +878,7 @@ export const OutstandingGuestLedger: React.FC<OutstandingGuestLedgerProps> = ({
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
             <input
               type="text"
-              placeholder="Search by Guest, Folio #, Room, Phone..."
+              placeholder="Search by Guest, Conf #, Folio #, Room, Phone..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               className="w-full pl-9 pr-4 py-2 text-xs border border-zinc-800 rounded-xl focus:outline-none focus:border-emerald-500/50 bg-zinc-950 text-zinc-100 placeholder:text-zinc-500"

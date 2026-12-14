@@ -54,6 +54,7 @@ import { LandingLoadingScreen } from './components/LandingLoadingScreen';
 import { EmailTemplatesPage } from './modules/emailCustomization/ui/EmailTemplatesPage';
 import { emailCustomizationApi } from './modules/emailCustomization/ui/apiClient';
 import { recordAuthDiagnostic } from './utils/authDiagnosticLog';
+import { resolveFirstAssignedModuleRoute } from './utils/rbacNavigation';
 import { repairMissingCheckedOutOverstayPokk4e } from './services/ledgerService';
 
 function DashboardRoute() {
@@ -70,28 +71,9 @@ function DashboardRoute() {
   }
 
   // Find first assigned module route for regular staff
-  const moduleRoutes: Record<string, string> = {
-    reservations: '/operations',
-    frontDesk: '/front-desk',
-    rooms: '/rooms',
-    housekeeping: '/housekeeping',
-    kitchen: '/f-and-b',
-    inventory: '/inventory',
-    maintenance: '/maintenance',
-    guests: '/guests',
-    corporate: '/corporate',
-    finance: '/finance',
-    reports: '/reports',
-    staff: '/staff',
-    settings: '/settings',
-    email_templates: '/email-templates'
-  };
-
-  const moduleCheckOrder = ['reservations', 'frontDesk', 'rooms', 'housekeeping', 'kitchen', 'inventory', 'maintenance', 'guests', 'corporate', 'finance', 'reports', 'staff', 'settings', 'email_templates'];
-  for (const mod of moduleCheckOrder) {
-    if (canAccessPMSModule(mod) && moduleRoutes[mod]) {
-      return <Navigate to={moduleRoutes[mod]} replace />;
-    }
+  const targetRoute = resolveFirstAssignedModuleRoute(canAccessPMSModule);
+  if (targetRoute) {
+    return <Navigate to={targetRoute} replace />;
   }
 
   return (
@@ -604,6 +586,7 @@ function AppContent() {
                 <Settings />
               </PermissionGuard>
             } />
+            <Route path="/profile" element={<Settings selfServiceOnly />} />
 
             {/* Alias & Friendly Redirect Routes */}
             <Route path="/reservations" element={<Navigate to="/operations" replace />} />

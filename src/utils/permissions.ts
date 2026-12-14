@@ -763,15 +763,28 @@ function evaluateExplicitPermissions(
 
   // Case 1: permissions is an array of strings e.g. ['view_reservations', 'check_in_guests']
   if (Array.isArray(permissions)) {
-    if (permissions.includes('all')) return true;
-    return synonyms.some(s => permissions.includes(s));
+    const normalizedSet = new Set(
+      permissions
+        .filter((p) => typeof p === 'string')
+        .map((p) => p.trim().toLowerCase())
+    );
+    if (normalizedSet.has('all')) return true;
+    return synonyms.some((s) => normalizedSet.has(String(s).trim().toLowerCase()));
   }
 
   // Case 2: permissions is a structured object e.g. { reservations: { view: true, create: false } }
   if (typeof permissions === 'object') {
-    // Check flat keys first
+    // Check flat keys first (exact, then case-insensitive trimmed fallback for strict boolean true)
     for (const s of synonyms) {
       if (permissions[s] === true) return true;
+    }
+    const normalizedTrueKeys = new Set(
+      Object.entries(permissions)
+        .filter(([, val]) => val === true)
+        .map(([key]) => key.trim().toLowerCase())
+    );
+    for (const s of synonyms) {
+      if (normalizedTrueKeys.has(String(s).trim().toLowerCase())) return true;
     }
 
     // Check mapped nested module/action paths

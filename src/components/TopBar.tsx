@@ -13,10 +13,11 @@ import { cn } from '../utils';
 import { toast } from 'sonner';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { isPrimaryHotelAdminUser } from '../utils/permissions';
+import { getProfileOrSettingsRoute } from '../utils/rbacNavigation';
 
 export function TopBar({ onMenuClick }: { onMenuClick?: () => void }) {
   const navigate = useNavigate();
-  const { hotel, profile, isOffline, setSelectedHotelId, user } = useAuth();
+  const { hotel, profile, customRoles, isOffline, setSelectedHotelId, user } = useAuth();
   const [isGlobalSearchOpen, setIsGlobalSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
@@ -373,9 +374,9 @@ export function TopBar({ onMenuClick }: { onMenuClick?: () => void }) {
             </div>
           </div>
           <div 
-            onClick={() => navigate('/settings')}
+            onClick={() => navigate(getProfileOrSettingsRoute(profile, customRoles))}
             className="w-9 h-9 sm:w-10 sm:h-10 bg-zinc-900 border border-zinc-800 rounded-xl flex items-center justify-center text-zinc-400 cursor-pointer hover:bg-zinc-800 active:scale-95 transition-all shrink-0"
-            title="Settings & Profile"
+            title={getProfileOrSettingsRoute(profile, customRoles) === '/settings' ? 'Settings & Profile' : 'My Profile & Password'}
             aria-label="User profile settings"
           >
             <User size={18} className="sm:size-5" />
