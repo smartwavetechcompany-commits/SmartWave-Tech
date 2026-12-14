@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CustomRole, StaffRole } from '../types';
 import { Permission, SYSTEM_ROLE_TEMPLATES, BASE_ROLE_PERMISSIONS } from '../utils/permissions';
+import { normalizePermissionList } from '../utils/rbacNavigation';
 import { database } from '../utils/database';
 import { useAuth } from '../contexts/AuthContext';
 import { doc } from 'firebase/firestore';
@@ -27,7 +28,9 @@ export function RoleBuilderModal({ role, onClose, onSuccess }: Props) {
   const [name, setName] = useState(role?.name || '');
   const [description, setDescription] = useState(role?.description || '');
   const [inheritsFrom, setInheritsFrom] = useState<StaffRole | ''>(role?.inheritsFrom || '');
-  const [selectedPermissions, setSelectedPermissions] = useState<Permission[]>((role?.permissions as Permission[]) || []);
+  const [selectedPermissions, setSelectedPermissions] = useState<Permission[]>(
+    () => normalizePermissionList(role?.permissions || []) as Permission[]
+  );
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Apply template inheritance
@@ -35,7 +38,7 @@ export function RoleBuilderModal({ role, onClose, onSuccess }: Props) {
     setInheritsFrom(baseRole);
     if (baseRole) {
       const templatePerms = SYSTEM_ROLE_TEMPLATES[baseRole]?.permissions || BASE_ROLE_PERMISSIONS[baseRole] || [];
-      const merged = Array.from(new Set([...selectedPermissions, ...templatePerms])) as Permission[];
+      const merged = normalizePermissionList([...selectedPermissions, ...templatePerms]) as Permission[];
       setSelectedPermissions(merged);
       toast.info(`Applied base permissions from ${baseRole}`);
     }
@@ -56,14 +59,15 @@ export function RoleBuilderModal({ role, onClose, onSuccess }: Props) {
     try {
       const roleId = role?.id || `role_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
       const roleRef = doc(db, 'hotels', hotelId, 'customRoles', roleId);
+      const normalizedPermissions = normalizePermissionList(selectedPermissions) as Permission[];
 
       const customRoleData: CustomRole = {
         id: roleId,
         hotelId,
         name: name.trim(),
         description: description.trim(),
-        permissions: selectedPermissions,
-        inheritsFrom: enableRoleInheritance && inheritsFrom ? (inheritsFrom as StaffRole) : undefined,
+        permissions: normalizedPermissions,
+        ...(enableRoleInheritance && inheritsFrom ? { inheritsFrom: inheritsFrom as StaffRole } : {}),
         isSystem: false,
         status: 'active',
         createdAt: role?.createdAt || new Date().toISOString(),
@@ -75,7 +79,7 @@ export function RoleBuilderModal({ role, onClose, onSuccess }: Props) {
         hotelId,
         module: 'RBAC',
         action: role ? 'UPDATE_CUSTOM_ROLE' : 'CREATE_CUSTOM_ROLE',
-        details: `${role ? 'Updated' : 'Created'} role '${customRoleData.name}' with ${selectedPermissions.length} permissions.`
+        details: `${role ? 'Updated' : 'Created'} role '${customRoleData.name}' with ${normalizedPermissions.length} permissions.`
       });
 
       toast.success(`Role '${customRoleData.name}' saved and live-synced across PMS`);

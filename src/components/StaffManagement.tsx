@@ -5,7 +5,12 @@ import { database } from '../utils/database';
 import { ConfirmModal } from './ConfirmModal';
 import { useAuth } from '../contexts/AuthContext';
 import { UserProfile, StaffRole, OperationType, CustomRole, UserRole, Hotel } from '../types';
-import { hasPermission, hasAnyPermission, BASE_ROLE_PERMISSIONS, PERMISSION_GROUPS } from '../utils/permissions';
+import { hasPermission, hasAnyPermission, isDepartmentModuleAllowed, BASE_ROLE_PERMISSIONS, PERMISSION_GROUPS } from '../utils/permissions';
+import {
+  normalizePermissionList,
+  resolveMemberEffectivePermissions,
+  resolveCustomRoleSelectionOnEdit
+} from '../utils/rbacNavigation';
 import { RoleBuilderModal } from './RoleBuilderModal';
 import { ModuleAssignmentMatrix, PMS_MODULES, getAssignedModulesFromPermissions } from './ModuleAssignmentMatrix';
 import { SessionControlCenter } from './SessionControlCenter';
@@ -98,6 +103,8 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
   const [editingSelectedRoleId, setEditingSelectedRoleId] = useState<string>('');
   const [editingStaffRole, setEditingStaffRole] = useState<StaffRole>('frontDesk');
   const [editingDepartment, setEditingDepartment] = useState<string>('Front Office');
+  const [editingDetachedRoleName, setEditingDetachedRoleName] = useState<string | null>(null);
+  const [addStaffDetachedRoleName, setAddStaffDetachedRoleName] = useState<string | null>(null);
   const [isSavingOverrides, setIsSavingOverrides] = useState(false);
   const [resettingUser, setResettingUser] = useState<UserProfile | null>(null);
   const [summaryData, setSummaryData] = useState<UserSummaryData | null>(null);
@@ -401,28 +408,39 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
       return;
     }
 
-    const permissionsToAssign = newStaff.overrides.length > 0
-      ? newStaff.overrides
-      : (BASE_ROLE_PERMISSIONS[newStaff.baseRole] || []);
+    const permissionsToAssign = normalizePermissionList(
+      newStaff.overrides.length > 0
+        ? newStaff.overrides
+        : (BASE_ROLE_PERMISSIONS[newStaff.baseRole] || [])
+    );
 
     if (permissionsToAssign.length === 0) {
       toast.error('Please assign at least one module or capability to this staff member.');
       return;
     }
 
+    const wantsInlineCustomRole = Boolean(newStaff.saveAsRole);
+    if (wantsInlineCustomRole && !newStaff.customRoleName.trim()) {
+      toast.error('Please enter a Custom Role Name before saving this template.');
+      return;
+    }
+
+    let effectiveRoleType: 'base' | 'custom' = newStaff.roleType;
     let assignedRoleId = newStaff.customRoleId || undefined;
     let roleLabel = 'Custom Role';
 
-    // If manager chose to save this module configuration as a reusable Custom Role template
-    if (newStaff.roleType === 'custom' && newStaff.saveAsRole && newStaff.customRoleName.trim()) {
+    // If manager chose to save this module configuration as a reusable Custom Role template,
+    // create it regardless of whether they started from a Base or Custom preset.
+    if (wantsInlineCustomRole && newStaff.customRoleName.trim()) {
       try {
         const newRoleId = `role_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        const trimmedRoleName = newStaff.customRoleName.trim();
         await database.safeSet(doc(db, 'hotels', hotelId, 'customRoles', newRoleId), {
           id: newRoleId,
           hotelId,
-          name: newStaff.customRoleName.trim(),
+          name: trimmedRoleName,
           description: newStaff.customRoleDescription.trim() || '',
-          permissions: newStaff.overrides,
+          permissions: permissionsToAssign,
           isSystem: false,
           status: 'active',
           createdAt: new Date().toISOString(),
@@ -432,22 +450,25 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
           hotelId,
           module: 'RBAC',
           action: 'CREATE_CUSTOM_ROLE',
-          details: `Created reusable custom role '${newStaff.customRoleName.trim()}' with ${newStaff.overrides.length} permissions`
+          details: `Created reusable custom role '${trimmedRoleName}' with ${permissionsToAssign.length} permissions`
         });
         assignedRoleId = newRoleId;
-        roleLabel = newStaff.customRoleName.trim();
-        toast.success(`Saved new custom role template '${newStaff.customRoleName.trim()}'`);
+        effectiveRoleType = 'custom';
+        roleLabel = trimmedRoleName;
+        toast.success(`Saved new custom role template '${trimmedRoleName}'`);
       } catch (err: any) {
         console.error('Failed to create custom role template:', err);
+        toast.error('Failed to save custom role template: ' + (err?.message || 'Unknown error'));
+        return;
       }
-    } else if (newStaff.roleType === 'custom' && assignedRoleId) {
+    } else if (effectiveRoleType === 'custom' && assignedRoleId) {
       const matched = customRoles.find(r => r.id === assignedRoleId);
       if (matched) roleLabel = matched.name;
-    } else if (newStaff.roleType === 'base') {
+    } else if (effectiveRoleType === 'base') {
       roleLabel = BASE_ROLES.find(r => r.id === newStaff.baseRole)?.label || newStaff.baseRole;
     }
 
-    const assignedUserRole: UserRole = newStaff.roleType === 'base' && newStaff.baseRole === 'admin' ? 'hotelAdmin' : 'staff';
+    const assignedUserRole: UserRole = effectiveRoleType === 'base' && newStaff.baseRole === 'admin' ? 'hotelAdmin' : 'staff';
     const assignedModules = getAssignedModulesFromPermissions(permissionsToAssign);
 
     try {
@@ -457,10 +478,14 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
       const result = await provisionStaffAccount({
         hotelId,
         hotelName: authHotel?.name || 'Hotel Property',
-        newStaff,
+        newStaff: {
+          ...newStaff,
+          roleType: effectiveRoleType,
+          customRoleId: effectiveRoleType === 'custom' ? (assignedRoleId || '') : ''
+        },
         permissionsToAssign,
         assignedModules,
-        assignedRoleId: newStaff.roleType === 'custom' ? assignedRoleId : undefined,
+        assignedRoleId: effectiveRoleType === 'custom' ? assignedRoleId : undefined,
         roleLabel,
         assignedUserRole,
         profile,
@@ -474,6 +499,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
 
       // Close create form and show the activation summary modal
       setIsAddingStaff(false);
+      setAddStaffDetachedRoleName(null);
       setSummaryData({
         uid: firebaseUid,
         firebase_uid: firebaseUid,
@@ -1022,6 +1048,30 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                   <option key={d} value={d}>{d}</option>
                 ))}
               </select>
+
+              {/* Role / Custom Role Filter */}
+              <select
+                value={roleFilter}
+                onChange={(e) => {
+                  setRoleFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-zinc-300 focus:outline-none focus:border-emerald-500"
+              >
+                <option value="all">All Roles</option>
+                <optgroup label="Standard Roles">
+                  {BASE_ROLES.map(r => (
+                    <option key={r.id} value={r.id}>{r.label}</option>
+                  ))}
+                </optgroup>
+                {customRoles.length > 0 && (
+                  <optgroup label="Custom Roles">
+                    {customRoles.map(cr => (
+                      <option key={cr.id} value={cr.id}>{cr.name}</option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
             </div>
           </div>
 
@@ -1050,9 +1100,20 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                     paginatedStaff.map((member) => {
                       const isSuspended = member.status === 'suspended';
                       const isPrimaryHotelAdmin = isSuperAdminRegisteredHotelAdmin(member, targetHotel);
+                      const matchedCustomRole = member.customRoleId
+                        ? customRoles.find(r => r.id === member.customRoleId)
+                        : undefined;
+                      const isMissingCustomRole = Boolean(member.customRoleId && !matchedCustomRole && customRoles.length > 0);
                       const roleName = member.customRoleId 
-                        ? (customRoles.find(r => r.id === member.customRoleId)?.name || 'Custom Role')
+                        ? (matchedCustomRole?.name || (isMissingCustomRole ? 'Custom Role (Deleted)' : 'Custom Role'))
                         : (BASE_ROLES.find(r => r.id === (member.staffRole || member.role))?.label || member.role);
+                      const memberEffectivePerms = resolveMemberEffectivePermissions(
+                        member,
+                        customRoles,
+                        BASE_ROLE_PERMISSIONS as Record<string, string[]>,
+                        PMS_MODULES as any
+                      );
+                      const liveAssignedModulesCount = getAssignedModulesFromPermissions(memberEffectivePerms).length;
 
                       return (
                         <tr key={member.uid} className="hover:bg-zinc-800/40 transition-colors">
@@ -1148,16 +1209,18 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                                   disabled={isPrimaryHotelAdmin}
                                   onClick={() => {
                                     if (isPrimaryHotelAdmin) return;
-                                    const initialPerms = Array.isArray(member.permissions)
-                                      ? member.permissions
-                                      : Array.isArray(member.assignedModules) && member.assignedModules.length > 0
-                                        ? PMS_MODULES.filter(m => member.assignedModules?.includes(m.id)).flatMap(m => [...m.primaryPermissions, ...m.granularPermissions.map(p => p.id)])
-                                        : (BASE_ROLE_PERMISSIONS[member.staffRole || member.role] || []) as string[];
+                                    const initialPerms = resolveMemberEffectivePermissions(
+                                      member,
+                                      customRoles,
+                                      BASE_ROLE_PERMISSIONS as Record<string, string[]>,
+                                      PMS_MODULES as any
+                                    );
                                     setEditingPermissions(member);
                                     setEditingPermsList(initialPerms);
                                     setEditingSelectedRoleId(member.customRoleId || '');
                                     setEditingStaffRole((member.staffRole || member.role || 'frontDesk') as StaffRole);
                                     setEditingDepartment(member.department || 'Front Office');
+                                    setEditingDetachedRoleName(null);
                                   }}
                                   className={cn(
                                     "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all shadow-sm",
@@ -1179,7 +1242,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                                       ? "bg-zinc-800/60 text-zinc-500 border-zinc-700/40"
                                       : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
                                   )}>
-                                    {Array.isArray(member.assignedModules) ? member.assignedModules.length : (member.permissions?.length || 0)}
+                                    {liveAssignedModulesCount}
                                   </span>
                                 </button>
                               )}
@@ -1524,7 +1587,8 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                         type="button"
                         onClick={() => {
                           const allIds = AVAILABLE_PERMISSIONS.map(p => p.id);
-                          setNewStaff({ ...newStaff, overrides: allIds, roleType: 'custom' });
+                          setAddStaffDetachedRoleName(null);
+                          setNewStaff({ ...newStaff, overrides: normalizePermissionList(allIds), roleType: 'base', customRoleId: '' });
                         }}
                         className="text-emerald-400 hover:text-emerald-300 hover:underline"
                       >
@@ -1537,7 +1601,8 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                           const perms = newStaff.roleType === 'custom' && newStaff.customRoleId
                             ? (customRoles.find(r => r.id === newStaff.customRoleId)?.permissions || [])
                             : (BASE_ROLE_PERMISSIONS[newStaff.baseRole] || []);
-                          setNewStaff({ ...newStaff, overrides: perms as string[] });
+                          setAddStaffDetachedRoleName(null);
+                          setNewStaff({ ...newStaff, overrides: normalizePermissionList(perms) });
                         }}
                         className="text-zinc-400 hover:text-zinc-200 hover:underline"
                       >
@@ -1546,7 +1611,10 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                       <span className="text-zinc-600">|</span>
                       <button
                         type="button"
-                        onClick={() => setNewStaff({ ...newStaff, overrides: [] })}
+                        onClick={() => {
+                          setAddStaffDetachedRoleName(null);
+                          setNewStaff({ ...newStaff, overrides: [], customRoleId: '', roleType: 'base' });
+                        }}
                         className="text-red-400 hover:text-red-300 hover:underline"
                       >
                         Clear All
@@ -1559,6 +1627,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                     value={newStaff.roleType === 'custom' && newStaff.customRoleId ? `custom_${newStaff.customRoleId}` : newStaff.baseRole}
                     onChange={(e) => {
                       const val = e.target.value;
+                      setAddStaffDetachedRoleName(null);
                       if (val.startsWith('custom_')) {
                         const customId = val.replace('custom_', '');
                         const r = customRoles.find(cr => cr.id === customId);
@@ -1566,7 +1635,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                           ...newStaff,
                           roleType: 'custom',
                           customRoleId: customId,
-                          overrides: (r?.permissions || []) as string[]
+                          overrides: normalizePermissionList(r?.permissions || [])
                         });
                       } else {
                         const role = val as StaffRole;
@@ -1576,7 +1645,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                           roleType: 'base',
                           baseRole: role,
                           customRoleId: '',
-                          overrides: perms as string[]
+                          overrides: normalizePermissionList(perms)
                         });
                       }
                     }}
@@ -1596,6 +1665,53 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                   </select>
                 </div>
 
+                {/* Department Silo mismatch warning (never alters Silo rules, warns admin clearly) */}
+                {(() => {
+                  const candidateRole: UserRole =
+                    newStaff.roleType === 'base' && newStaff.baseRole === 'admin' ? 'hotelAdmin' : 'staff';
+                  const assignedModIds = getAssignedModulesFromPermissions(newStaff.overrides);
+                  const syntheticProfile = {
+                    role: candidateRole,
+                    staffRole: newStaff.baseRole,
+                    customRoleId: newStaff.roleType === 'custom' ? newStaff.customRoleId : undefined,
+                    department: newStaff.department,
+                    status: 'active',
+                  };
+                  const blocked = assignedModIds.filter(
+                    (modId) => !isDepartmentModuleAllowed(syntheticProfile, modId, targetHotel)
+                  );
+                  if (blocked.length === 0) return null;
+                  const blockedLabels = blocked
+                    .map((modId) => PMS_MODULES.find((m) => m.id === modId)?.name || modId)
+                    .join(', ');
+                  const suggestFB = blocked.includes('kitchen');
+                  return (
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-2">
+                      <p className="font-semibold text-amber-300">
+                        Department Silos Active: "{newStaff.department}" blocks {blockedLabels}
+                      </p>
+                      <p className="text-[11px] text-amber-200/80">
+                        With Department Silos enabled in Admin Controls, modules outside this staff member's selected department will be hidden until their department matches.
+                      </p>
+                      {suggestFB && (
+                        <button
+                          type="button"
+                          onClick={() => setNewStaff((prev) => ({ ...prev, department: 'Food & Beverage' }))}
+                          className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-[11px] font-semibold transition-colors"
+                        >
+                          Switch Department to Food &amp; Beverage
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {addStaffDetachedRoleName && (
+                  <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 text-[11px] text-sky-200">
+                    Modules were customized beyond the <strong className="text-sky-100">{addStaffDetachedRoleName}</strong> template, switching this account to Direct Custom Module Assignment so your extra modules apply immediately (or check &ldquo;Save as a Reusable Custom Role&rdquo; below to create a new role).
+                  </div>
+                )}
+
                 {/* Module Assignment Matrix (Interactive & Always Visible) */}
                 <div className="pt-2 border-t border-zinc-800/80">
                   <div className="mb-2">
@@ -1605,16 +1721,38 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                   <div className="max-h-64 overflow-y-auto pr-1 border border-zinc-800/80 rounded-xl p-2 bg-zinc-950/40">
                     <ModuleAssignmentMatrix
                       selectedPermissions={newStaff.overrides}
-                      onChange={(perms) => setNewStaff({ ...newStaff, overrides: perms })}
+                      onChange={(perms) => {
+                        const normalizedPerms = normalizePermissionList(perms);
+                        setNewStaff((prev) => {
+                          const { customRoleId: nextRoleId, detachedFromRoleName } = resolveCustomRoleSelectionOnEdit({
+                            currentCustomRoleId: prev.roleType === 'custom' ? prev.customRoleId : '',
+                            customRoles,
+                            nextPermissions: normalizedPerms,
+                            saveAsRole: prev.saveAsRole,
+                          });
+                          if (detachedFromRoleName) {
+                            setAddStaffDetachedRoleName(detachedFromRoleName);
+                          } else if (nextRoleId) {
+                            setAddStaffDetachedRoleName(null);
+                          }
+                          return {
+                            ...prev,
+                            customRoleId: nextRoleId,
+                            roleType: nextRoleId ? 'custom' : (prev.saveAsRole ? prev.roleType : 'base'),
+                            overrides: normalizedPerms,
+                          };
+                        });
+                      }}
                       customRoles={customRoles}
                       selectedRoleId={newStaff.customRoleId}
                       onSelectRoleId={(roleId) => {
                         const matchedRole = customRoles.find(cr => cr.id === roleId);
+                        setAddStaffDetachedRoleName(null);
                         setNewStaff((prev) => ({
                           ...prev,
                           roleType: roleId ? 'custom' : 'base',
                           customRoleId: roleId,
-                          overrides: matchedRole ? [...(matchedRole.permissions || [])] : prev.overrides,
+                          overrides: matchedRole ? normalizePermissionList(matchedRole.permissions || []) : prev.overrides,
                         }));
                       }}
                       allowSaveAsRole={true}
@@ -1707,6 +1845,9 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                   onChange={(e) => setEditingDepartment(e.target.value)}
                   className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-emerald-500"
                 >
+                  {editingDepartment && !DEPARTMENTS.includes(editingDepartment) && (
+                    <option value={editingDepartment}>{editingDepartment}</option>
+                  )}
                   {DEPARTMENTS.map(d => (
                     <option key={d} value={d}>{d}</option>
                   ))}
@@ -1719,16 +1860,17 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                   value={editingSelectedRoleId ? `custom_${editingSelectedRoleId}` : editingStaffRole}
                   onChange={(e) => {
                     const val = e.target.value;
+                    setEditingDetachedRoleName(null);
                     if (val.startsWith('custom_')) {
                       const cId = val.replace('custom_', '');
                       setEditingSelectedRoleId(cId);
                       const cr = customRoles.find(r => r.id === cId);
-                      if (cr) setEditingPermsList(cr.permissions || []);
+                      if (cr) setEditingPermsList(normalizePermissionList(cr.permissions || []));
                     } else {
                       const bRole = val as StaffRole;
                       setEditingSelectedRoleId('');
                       setEditingStaffRole(bRole);
-                      setEditingPermsList((BASE_ROLE_PERMISSIONS[bRole] || []) as string[]);
+                      setEditingPermsList(normalizePermissionList(BASE_ROLE_PERMISSIONS[bRole] || []));
                     }
                   }}
                   className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-emerald-500"
@@ -1749,17 +1891,79 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
               </div>
             </div>
 
+            {(() => {
+              const assignedModIds = getAssignedModulesFromPermissions(editingPermsList);
+              const syntheticProfile = {
+                role: editingPermissions.role,
+                staffRole: editingStaffRole,
+                customRoleId: editingSelectedRoleId || undefined,
+                department: editingDepartment,
+                status: editingPermissions.status || 'active',
+              };
+              const blocked = assignedModIds.filter(
+                (modId) => !isDepartmentModuleAllowed(syntheticProfile, modId, targetHotel)
+              );
+              if (blocked.length === 0) return null;
+              const blockedLabels = blocked
+                .map((modId) => PMS_MODULES.find((m) => m.id === modId)?.name || modId)
+                .join(', ');
+              const suggestFB = blocked.includes('kitchen');
+              return (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-2">
+                  <p className="font-semibold text-amber-300">
+                    Department Silos Active: &ldquo;{editingDepartment}&rdquo; hides {blockedLabels}
+                  </p>
+                  <p className="text-[11px] text-amber-200/80">
+                    Because Department Silos are enabled in Admin Controls, assigned modules outside this staff member&apos;s department will remain restricted until their department matches.
+                  </p>
+                  {suggestFB && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingDepartment('Food & Beverage')}
+                      className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-[11px] font-semibold transition-colors"
+                    >
+                      Switch Department to Food &amp; Beverage
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
+
+            {editingDetachedRoleName && (
+              <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 text-[11px] text-sky-200">
+                Permissions were customized beyond <strong className="text-sky-100">{editingDetachedRoleName}</strong>, switching this staff member to Direct Custom Permissions so added modules (such as F&amp;B) take effect immediately. To update all staff using {editingDetachedRoleName}, edit it under Custom Roles &amp; Permissions.
+              </div>
+            )}
+
             <div className="flex-1 overflow-y-auto pr-1">
               <ModuleAssignmentMatrix
                 selectedPermissions={editingPermsList}
-                onChange={(perms) => setEditingPermsList(perms)}
+                onChange={(perms) => {
+                  const normalizedPerms = normalizePermissionList(perms);
+                  setEditingPermsList(normalizedPerms);
+                  const { customRoleId: nextRoleId, detachedFromRoleName } = resolveCustomRoleSelectionOnEdit({
+                    currentCustomRoleId: editingSelectedRoleId,
+                    customRoles,
+                    nextPermissions: normalizedPerms,
+                    saveAsRole: false,
+                  });
+                  if (nextRoleId !== editingSelectedRoleId) {
+                    setEditingSelectedRoleId(nextRoleId);
+                  }
+                  if (detachedFromRoleName) {
+                    setEditingDetachedRoleName(detachedFromRoleName);
+                  } else if (nextRoleId) {
+                    setEditingDetachedRoleName(null);
+                  }
+                }}
                 customRoles={customRoles}
                 selectedRoleId={editingSelectedRoleId}
                 onSelectRoleId={(roleId) => {
                   setEditingSelectedRoleId(roleId);
+                  setEditingDetachedRoleName(null);
                   const r = customRoles.find(cr => cr.id === roleId);
                   if (r) {
-                    setEditingPermsList(r.permissions || []);
+                    setEditingPermsList(normalizePermissionList(r.permissions || []));
                   }
                 }}
                 allowSaveAsRole={false}
@@ -1781,10 +1985,11 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                   if (!hotelId || !editingPermissions) return;
                   setIsSavingOverrides(true);
                   try {
-                    const assignedModules = getAssignedModulesFromPermissions(editingPermsList);
+                    const normalizedPerms = normalizePermissionList(editingPermsList);
+                    const assignedModules = getAssignedModulesFromPermissions(normalizedPerms);
 
                     const updates: any = {
-                      permissions: editingPermsList,
+                      permissions: normalizedPerms,
                       assignedModules,
                       customRoleId: editingSelectedRoleId || null,
                       staffRole: editingStaffRole,
@@ -1797,7 +2002,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                       hotelId,
                       module: 'Staff Security',
                       action: 'OVERRIDE_PERMISSIONS',
-                      details: `Updated assigned modules (${assignedModules.join(', ') || 'none'}), role (${editingSelectedRoleId || editingStaffRole}), and permissions (${editingPermsList.length} capabilities) for ${editingPermissions.email}`
+                      details: `Updated assigned modules (${assignedModules.join(', ') || 'none'}), role (${editingSelectedRoleId || editingStaffRole}), and permissions (${normalizedPerms.length} capabilities) for ${editingPermissions.email}`
                     });
 
                     // Sync to firebase_uid document if different
@@ -1823,7 +2028,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
                         firebase_uid: editingPermissions.firebase_uid,
                         email: editingPermissions.email,
                         hotelId,
-                        permissions: editingPermsList,
+                        permissions: normalizedPerms,
                         assignedModules,
                         customRoleId: editingSelectedRoleId || null,
                         staffRole: editingStaffRole,
@@ -1835,6 +2040,7 @@ export function StaffManagement({ hotelId: propHotelId }: { hotelId?: string }) 
 
                     toast.success('Module access, role, and permissions successfully updated');
                     setEditingPermissions(null);
+                    setEditingDetachedRoleName(null);
                   } catch (err: any) {
                     toast.error('Failed to update: ' + err.message);
                   } finally {

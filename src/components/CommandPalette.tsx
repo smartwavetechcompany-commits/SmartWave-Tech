@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { useSettings } from '../hooks/useSettings';
 import { useModuleAccess } from './PermissionGuard';
-import { isModuleEnabled } from '../utils/plans';
+import { hasFinancialVisibility, hasPermission } from '../utils/permissions';
 import { getProfileOrSettingsRoute } from '../utils/rbacNavigation';
 import { 
   Search, 
@@ -14,16 +15,20 @@ import {
   Bed,
   ClipboardList,
   ChefHat,
+  Coffee,
   Package,
   Wrench,
   CheckCircle,
   Users,
   Building2,
   DollarSign,
+  Receipt,
   BarChart3,
+  FileText,
   UserCog,
   ShieldCheck,
   Settings,
+  Mail,
   Tag,
   X
 } from 'lucide-react';
@@ -38,7 +43,7 @@ interface CommandItem {
   path: string;
   keywords: string[];
   capability: string | null;
-  module: string | null;
+  pmsModuleId: string | null;
 }
 
 export function CommandPalette() {
@@ -49,49 +54,87 @@ export function CommandPalette() {
     return localStorage.getItem('hide_shortcut_badge') !== 'true';
   });
   const { profile, customRoles, hotel, isSubscriptionActive } = useAuth();
-  const { canAccessModule } = useModuleAccess();
+  const { settings: liveSettings } = useSettings();
+  const liveFinancialSettings = liveSettings?.financial || hotel?.settings?.financial;
+  const { canAccessModule, canAccessPMSModule } = useModuleAccess();
   const navigate = useNavigate();
   const location = useLocation();
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   const commandItems: CommandItem[] = [
-    { icon: LayoutDashboard, label: 'Dashboard Overview', category: 'Navigation', path: '/', keywords: ['dashboard', 'home', 'main', 'overview'], capability: null, module: 'dashboard' },
-    { icon: Activity, label: 'Operations Dashboard', category: 'Navigation', path: '/operations', keywords: ['operations', 'arrivals', 'checkins', 'inhouse', 'occupancy', 'live'], capability: 'access_front_desk', module: 'dashboard' },
-    { icon: CalendarDays, label: 'Room Calendar (Front Desk)', category: 'Navigation', path: '/front-desk', keywords: ['calendar', 'booking', 'reservation', 'frontdesk', 'reception'], capability: 'access_front_desk', module: 'frontDesk' },
-    { icon: Bed, label: 'Rooms Inventory & Types', category: 'Navigation', path: '/rooms', keywords: ['rooms', 'beds', 'categories', 'hotel rooms', 'inventory'], capability: 'manage_rooms', module: 'rooms' },
-    { icon: ClipboardList, label: 'Housekeeping Rules & Status', category: 'Navigation', path: '/housekeeping', keywords: ['housekeeping', 'clean', 'dirty', 'maid', 'room cleaning'], capability: 'view_housekeeping', module: 'housekeeping' },
-    { icon: ChefHat, label: 'Food & Beverage Service', category: 'Navigation', path: '/f-and-b', keywords: ['food', 'beverage', 'kitchen', 'restaurant', 'bar', 'f&b'], capability: 'manage_kitchen', module: 'kitchen' },
-    { icon: Package, label: 'Inventory Stock & Supplies', category: 'Navigation', path: '/inventory', keywords: ['inventory', 'supplies', 'stock', 'warehouse', 'purchase'], capability: 'manage_inventory', module: 'inventory' },
-    { icon: Wrench, label: 'Maintenance & Fault Tickets', category: 'Navigation', path: '/maintenance', keywords: ['maintenance', 'repair', 'broken', 'fault', 'ticket', 'engineering'], capability: 'manage_maintenance', module: 'maintenance' },
-    { icon: CheckCircle, label: 'Tasks & Reminders', category: 'Navigation', path: '/tasks', keywords: ['tasks', 'reminders', 'to-do', 'checklist'], capability: 'view_dashboard', module: 'dashboard' },
-    { icon: Users, label: 'Guest Directory', category: 'Navigation', path: '/guests', keywords: ['guests', 'customers', 'clients', 'profiles', 'directory'], capability: 'edit_guest_profiles', module: 'guests' },
-    { icon: Building2, label: 'Corporate Accounts & Partners', category: 'Navigation', path: '/corporate', keywords: ['corporate', 'companies', 'accounts', 'partners', 'b2b'], capability: 'manage_corporate', module: 'corporate' },
-    { icon: DollarSign, label: 'Financial Ledger & Folios', category: 'Navigation', path: '/finance', keywords: ['finance', 'ledger', 'invoice', 'credit', 'debit', 'payments'], capability: 'view_financial_records', module: 'finance' },
-    { icon: BarChart3, label: 'Reports & Business Analytics', category: 'Navigation', path: '/reports', keywords: ['reports', 'analytics', 'statistics', 'charts', 'revenue'], capability: 'view_reports', module: 'reports' },
-    { icon: UserCog, label: 'Staff Management', category: 'Navigation', path: '/staff', keywords: ['staff', 'employees', 'roles', 'users', 'departments'], capability: 'manage_staff', module: 'staff' },
-    { icon: ClipboardList, label: 'Audit Logs & Security', category: 'Navigation', path: '/activity-logs', keywords: ['logs', 'audit', 'activity', 'security', 'history'], capability: 'view_activity_logs', module: 'staff' },
-    { icon: ShieldCheck, label: 'Super Admin Control Center', category: 'Navigation', path: '/super-admin', keywords: ['superadmin', 'hotels', 'system', 'licensing'], capability: 'access_super_admin', module: null },
-    { icon: Tag, label: 'Discounts & Promotions', category: 'Admin', path: '/promotions', keywords: ['promo', 'discount', 'coupon', 'code', 'promotion', 'campaign'], capability: 'edit_hotel_settings', module: 'settings' },
-    { icon: Settings, label: 'Hotel Branding & Preferences', category: 'Navigation', path: '/settings', keywords: ['branding', 'settings', 'logo', 'receipts', 'colors', 'personalization'], capability: 'view_settings', module: 'settings' },
-    { icon: Settings, label: 'My Profile & Preferences', category: 'Account', path: '/profile', keywords: ['profile', 'password', 'preferences', 'account'], capability: null, module: null },
+    { icon: LayoutDashboard, label: 'Dashboard Overview', category: 'Navigation', path: '/', keywords: ['dashboard', 'home', 'main', 'overview'], capability: 'view_dashboard', pmsModuleId: 'dashboard' },
+    { icon: Activity, label: 'Operations Dashboard', category: 'Navigation', path: '/operations', keywords: ['operations', 'arrivals', 'checkins', 'inhouse', 'occupancy', 'live'], capability: 'view_operations', pmsModuleId: 'operations' },
+    { icon: CalendarDays, label: 'Room Calendar (Front Desk)', category: 'Navigation', path: '/front-desk', keywords: ['calendar', 'booking', 'reservation', 'frontdesk', 'reception'], capability: 'access_front_desk', pmsModuleId: 'reservations' },
+    { icon: Bed, label: 'Rooms Inventory & Types', category: 'Navigation', path: '/rooms', keywords: ['rooms', 'beds', 'categories', 'hotel rooms', 'inventory'], capability: 'manage_rooms', pmsModuleId: 'rooms' },
+    { icon: Activity, label: 'Room Status', category: 'Navigation', path: '/room-status', keywords: ['room status', 'occupancy', 'availability'], capability: 'view_room_status', pmsModuleId: 'room_status' },
+    { icon: ClipboardList, label: 'Housekeeping Rules & Status', category: 'Navigation', path: '/housekeeping', keywords: ['housekeeping', 'clean', 'dirty', 'maid', 'room cleaning'], capability: 'view_housekeeping', pmsModuleId: 'housekeeping' },
+    { icon: ChefHat, label: 'Food & Beverage Service', category: 'Navigation', path: '/f-and-b', keywords: ['food', 'beverage', 'kitchen', 'restaurant', 'bar', 'f&b', 'orders'], capability: 'manage_kitchen', pmsModuleId: 'kitchen' },
+    { icon: Coffee, label: 'Breakfast List', category: 'Navigation', path: '/breakfast-list', keywords: ['breakfast', 'morning', 'restaurant', 'meals'], capability: 'view_breakfast_list', pmsModuleId: 'breakfast_list' },
+    { icon: Package, label: 'Inventory Stock & Supplies', category: 'Navigation', path: '/inventory', keywords: ['inventory', 'supplies', 'stock', 'warehouse', 'purchase'], capability: 'manage_inventory', pmsModuleId: 'inventory' },
+    { icon: Wrench, label: 'Maintenance & Fault Tickets', category: 'Navigation', path: '/maintenance', keywords: ['maintenance', 'repair', 'broken', 'fault', 'ticket', 'engineering'], capability: 'manage_maintenance', pmsModuleId: 'maintenance' },
+    { icon: CheckCircle, label: 'Tasks & Reminders', category: 'Navigation', path: '/tasks', keywords: ['tasks', 'reminders', 'to-do', 'checklist'], capability: 'view_tasks', pmsModuleId: 'tasks' },
+    { icon: Users, label: 'Guest Directory', category: 'Navigation', path: '/guests', keywords: ['guests', 'customers', 'clients', 'profiles', 'directory'], capability: 'edit_guest_profiles', pmsModuleId: 'guests' },
+    { icon: Building2, label: 'Corporate Accounts & Partners', category: 'Navigation', path: '/corporate', keywords: ['corporate', 'companies', 'accounts', 'partners', 'b2b'], capability: 'manage_corporate', pmsModuleId: 'corporate' },
+    { icon: DollarSign, label: 'Financial Ledger & Folios', category: 'Navigation', path: '/finance', keywords: ['finance', 'ledger', 'invoice', 'credit', 'debit', 'payments'], capability: 'view_financial_records', pmsModuleId: 'finance' },
+    { icon: Receipt, label: 'Debt Ledger (AR)', category: 'Navigation', path: '/debt-ledger', keywords: ['debt', 'ar', 'receivable', 'outstanding', 'ledger'], capability: 'view_debt_ledger', pmsModuleId: 'debt_ledger' },
+    { icon: BarChart3, label: 'Reports & Business Analytics', category: 'Navigation', path: '/reports', keywords: ['reports', 'analytics', 'statistics', 'charts', 'revenue'], capability: 'view_reports', pmsModuleId: 'reports' },
+    { icon: FileText, label: 'DSS Report', category: 'Navigation', path: '/dss-report', keywords: ['dss', 'daily sales summary', 'night audit'], capability: 'view_dss_report', pmsModuleId: 'dss_report' },
+    { icon: UserCog, label: 'Staff Management', category: 'Navigation', path: '/staff', keywords: ['staff', 'employees', 'roles', 'users', 'departments'], capability: 'manage_staff', pmsModuleId: 'staff' },
+    { icon: ShieldCheck, label: 'Admin Controls', category: 'Admin', path: '/admin-settings', keywords: ['admin controls', 'policies', 'silos', 'security'], capability: 'edit_hotel_settings', pmsModuleId: 'settings' },
+    { icon: Mail, label: 'Email Templates', category: 'Admin', path: '/email-templates', keywords: ['email', 'templates', 'notifications', 'branding'], capability: 'view_email_templates', pmsModuleId: 'email_templates' },
+    { icon: ClipboardList, label: 'Audit Logs & Security', category: 'Navigation', path: '/activity-logs', keywords: ['logs', 'audit', 'activity', 'security', 'history'], capability: 'view_activity_logs', pmsModuleId: 'activity_logs' },
+    { icon: ShieldCheck, label: 'Super Admin Control Center', category: 'Navigation', path: '/super-admin', keywords: ['superadmin', 'hotels', 'system', 'licensing'], capability: 'access_super_admin', pmsModuleId: null },
+    { icon: Tag, label: 'Discounts & Promotions', category: 'Admin', path: '/promotions', keywords: ['promo', 'discount', 'coupon', 'code', 'promotion', 'campaign'], capability: 'view_promotions', pmsModuleId: 'promotions' },
+    { icon: Settings, label: 'Hotel Branding & Preferences', category: 'Navigation', path: '/settings', keywords: ['branding', 'settings', 'logo', 'receipts', 'colors', 'personalization'], capability: 'view_settings', pmsModuleId: 'settings' },
+    { icon: Settings, label: 'My Profile & Preferences', category: 'Account', path: '/profile', keywords: ['profile', 'password', 'preferences', 'account'], capability: null, pmsModuleId: null },
   ];
 
-  // Filter commands by permissions, subscription, and search text
+  // Filter commands by permissions consistent with Sidebar.tsx (fail-closed, no plans.ts standard lockouts)
   const allowedCommands = commandItems.filter(item => {
     if (!profile) return false;
-    
-    // Check Role capacity
-    if (item.capability && !canAccessModule(item.capability as any)) {
+
+    if (profile.role === 'superAdmin') {
+      return true;
+    }
+
+    if (profile.role === 'hotelAdmin' || (profile.role as string) === 'hotel_admin') {
+      return item.capability !== 'access_super_admin';
+    }
+
+    if (item.capability === 'access_super_admin') return false;
+
+    if (item.pmsModuleId) {
+      if (!canAccessPMSModule(item.pmsModuleId)) {
+        return false;
+      }
+    } else if (item.capability && !canAccessModule(item.capability as any)) {
       return false;
     }
 
-    // Check Plan active modules for regular staff
-    if (item.module && profile?.role !== 'superAdmin' && profile?.role !== 'hotelAdmin' && profile?.staffRole !== 'admin') {
-      if (!isModuleEnabled(hotel, item.module)) return false;
+    if (item.path === '/finance' || item.path === '/debt-ledger') {
+      if (!hasFinancialVisibility(profile, customRoles)) {
+        return false;
+      }
+      const allowed = liveFinancialSettings?.allowFinancialReportViewing ?? true;
+      if (!allowed) {
+        return false;
+      }
     }
 
-    // Default
+    if (item.path === '/promotions') {
+      const hasPromotionsPerm = hasPermission(profile, 'view_promotions', customRoles) || hasPermission(profile, 'manage_promotions', customRoles);
+      if (!hasPromotionsPerm) {
+        return false;
+      }
+    }
+
+    if (item.path === '/admin-settings' || item.path === '/settings') {
+      if (item.capability && !canAccessModule(item.capability as any)) {
+        return false;
+      }
+    }
+
     return true;
   });
 

@@ -38,6 +38,7 @@ import {
 } from 'lucide-react';
 import { CustomRole } from '../types';
 import { Permission, SYSTEM_ROLE_TEMPLATES, BASE_ROLE_PERMISSIONS } from '../utils/permissions';
+import { normalizePermissionList, normalizePermissionToken } from '../utils/rbacNavigation';
 import { useAuth } from '../contexts/AuthContext';
 import { cn } from '../utils';
 
@@ -465,10 +466,12 @@ export const PMS_MODULES: ModuleDefinition[] = [
  * Derive assigned PMS module IDs from a list of assigned permission strings
  */
 export const getAssignedModulesFromPermissions = (permissions: string[]): string[] => {
-  if (!Array.isArray(permissions) || permissions.length === 0) return [];
+  const normalized = normalizePermissionList(permissions);
+  if (normalized.length === 0) return [];
+  const normSet = new Set(normalized);
   return PMS_MODULES.filter(m => {
     const allPerms = [...m.primaryPermissions, ...m.granularPermissions.map(p => p.id)];
-    return allPerms.some(p => permissions.includes(p));
+    return allPerms.some(p => normSet.has(normalizePermissionToken(p)));
   }).map(m => m.id);
 };
 
@@ -507,6 +510,16 @@ export function ModuleAssignmentMatrix({
   const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
 
+  const normalizedSelectedPermissions = useMemo(
+    () => normalizePermissionList(selectedPermissions),
+    [selectedPermissions]
+  );
+
+  const selectedPermSet = useMemo(
+    () => new Set(normalizedSelectedPermissions),
+    [normalizedSelectedPermissions]
+  );
+
   // Only Hotel Admin or Super Admin accounts may assign or revoke Email Templates permissions
   const canAssignEmailModule = Boolean(
     profile &&
@@ -515,26 +528,28 @@ export function ModuleAssignmentMatrix({
         (profile.role as string) === 'hotel_admin')
   );
 
-  const isEmailModulePermission = (permId: string) =>
-    permId === 'view_email_templates' || permId === 'manage_email_templates';
+  const isEmailModulePermission = (permId: string) => {
+    const norm = normalizePermissionToken(permId);
+    return norm === 'view_email_templates' || norm === 'manage_email_templates';
+  };
 
   // Toggle all permissions for a specific module
   const toggleModule = (module: ModuleDefinition) => {
     if (disabled) return;
     if (module.id === 'email_templates' && !canAssignEmailModule) return;
-    const allModulePerms = [
+    const allModulePerms = normalizePermissionList([
       ...module.primaryPermissions,
       ...module.granularPermissions.map(p => p.id)
-    ];
-    const isFullyAssigned = allModulePerms.every(p => selectedPermissions.includes(p));
+    ]);
+    const modulePermSet = new Set(allModulePerms);
+    const isFullyAssigned = allModulePerms.length > 0 && allModulePerms.every(p => selectedPermSet.has(p));
 
     if (isFullyAssigned) {
       // Remove all permissions belonging to this module
-      onChange(selectedPermissions.filter(p => !allModulePerms.includes(p as Permission)));
+      onChange(normalizedSelectedPermissions.filter(p => !modulePermSet.has(p)));
     } else {
       // Add all permissions belonging to this module
-      const combined = Array.from(new Set([...selectedPermissions, ...allModulePerms]));
-      onChange(combined);
+      onChange(normalizePermissionList([...normalizedSelectedPermissions, ...allModulePerms]));
     }
   };
 
@@ -542,10 +557,11 @@ export function ModuleAssignmentMatrix({
   const togglePermission = (permId: Permission) => {
     if (disabled) return;
     if (isEmailModulePermission(permId) && !canAssignEmailModule) return;
-    if (selectedPermissions.includes(permId)) {
-      onChange(selectedPermissions.filter(p => p !== permId));
+    const normPerm = normalizePermissionToken(permId);
+    if (selectedPermSet.has(normPerm)) {
+      onChange(normalizedSelectedPermissions.filter(p => p !== normPerm));
     } else {
-      onChange([...selectedPermissions, permId]);
+      onChange(normalizePermissionList([...normalizedSelectedPermissions, normPerm]));
     }
   };
 
@@ -640,11 +656,11 @@ export function ModuleAssignmentMatrix({
       case 'clear':
         targetPerms = canAssignEmailModule
           ? []
-          : selectedPermissions.filter(isEmailModulePermission);
+          : normalizedSelectedPermissions.filter(isEmailModulePermission);
         break;
     }
 
-    onChange(Array.from(new Set(targetPerms)));
+    onChange(normalizePermissionList(targetPerms));
   };
 
   // Handle selecting an existing Custom Role from dropdown
@@ -656,7 +672,7 @@ export function ModuleAssignmentMatrix({
     const role = customRoles.find(r => r.id === roleId);
     if (role && role.permissions) {
       // Use exact permissions assigned to the custom role without forced base template expansion
-      onChange(role.permissions as string[]);
+      onChange(normalizePermissionList(role.permissions));
     }
   };
 
@@ -680,9 +696,9 @@ export function ModuleAssignmentMatrix({
   const activeModuleCount = useMemo(() => {
     return PMS_MODULES.filter(m => {
       const allPerms = [...m.primaryPermissions, ...m.granularPermissions.map(p => p.id)];
-      return allPerms.some(p => selectedPermissions.includes(p));
+      return allPerms.some(p => selectedPermSet.has(normalizePermissionToken(p)));
     }).length;
-  }, [selectedPermissions]);
+  }, [selectedPermSet]);
 
   return (
     <div className="space-y-4 pt-1">
@@ -739,7 +755,7 @@ export function ModuleAssignmentMatrix({
               {activeModuleCount} of {PMS_MODULES.length} Modules Active
             </span>
             <span className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-zinc-900 text-zinc-400 border border-zinc-800">
-              {selectedPermissions.length} Capabilities
+              {normalizedSelectedPermissions.length} Capabilities
             </span>
           </div>
         </div>
@@ -810,11 +826,11 @@ export function ModuleAssignmentMatrix({
         {filteredModules.map((module) => {
           const Icon = module.icon;
           const isLockedModule = module.id === 'email_templates' && !canAssignEmailModule;
-          const allModulePerms = [
+          const allModulePerms = normalizePermissionList([
             ...module.primaryPermissions,
             ...module.granularPermissions.map(p => p.id)
-          ];
-          const assignedPermsInModule = allModulePerms.filter(p => selectedPermissions.includes(p));
+          ]);
+          const assignedPermsInModule = allModulePerms.filter(p => selectedPermSet.has(p));
           const isFullyAssigned = allModulePerms.length > 0 && assignedPermsInModule.length === allModulePerms.length;
           const isPartiallyAssigned = assignedPermsInModule.length > 0 && !isFullyAssigned;
           const isExpanded = !!expandedModules[module.id] || !!searchQuery.trim();
@@ -947,7 +963,7 @@ export function ModuleAssignmentMatrix({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {module.granularPermissions.map((perm) => {
-                      const isGranted = selectedPermissions.includes(perm.id);
+                      const isGranted = selectedPermSet.has(normalizePermissionToken(perm.id));
                       return (
                         <label
                           key={perm.id}

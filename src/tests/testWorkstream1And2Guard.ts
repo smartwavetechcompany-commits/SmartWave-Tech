@@ -263,6 +263,145 @@ async function run() {
     assert.ok(gfSrc.includes('getConfirmationNumber'), 'GuestFolio.tsx must display confirmation number badge');
   });
 
+  console.log('\n=== Workstream 3: Custom Role Assignment, Inline Role Save & F&B Visibility Guard ===');
+
+  await check('W3-1: Case-insensitive permission normalization & effective member resolution handle uppercase legacy roles (Restaurant F&B)', async () => {
+    const rbacNav: any = await import('../utils/rbacNavigation.ts');
+    assert.equal(typeof rbacNav.normalizePermissionList, 'function', 'rbacNavigation must export normalizePermissionList');
+    assert.equal(typeof rbacNav.resolveMemberEffectivePermissions, 'function', 'rbacNavigation must export resolveMemberEffectivePermissions');
+
+    const normalized = rbacNav.normalizePermissionList(restaurantCustomRoleUpper.permissions);
+    assert.ok(normalized.includes('manage_kitchen'));
+    assert.ok(normalized.includes('view_fb_orders'));
+    assert.ok(normalized.includes('view_breakfast_list'));
+
+    const effective = rbacNav.resolveMemberEffectivePermissions(restaurantStaffProfile, [restaurantCustomRoleUpper]);
+    assert.ok(effective.includes('manage_kitchen'), 'Effective permissions must come from active customRole when profile.permissions is empty');
+    assert.ok(effective.includes('view_fb_orders'));
+
+    const matSrc = readSrc('src/components/ModuleAssignmentMatrix.tsx');
+    assert.ok(
+      matSrc.includes('normalizePermissionList') || matSrc.includes('normalizePermissionToken'),
+      'ModuleAssignmentMatrix.tsx must compare permissions case/whitespace-insensitively'
+    );
+    assert.ok(
+      !matSrc.includes('selectedPermissions.includes(p)'),
+      'ModuleAssignmentMatrix.tsx must not rely on case-sensitive selectedPermissions.includes(p)'
+    );
+  });
+
+  await check('W3-2: Customizing F&B onto an assigned custom role detaches customRoleId cleanly so extra permissions are not shadowed', async () => {
+    const rbacNav: any = await import('../utils/rbacNavigation.ts');
+    assert.equal(typeof rbacNav.resolveCustomRoleSelectionOnEdit, 'function', 'rbacNavigation must export resolveCustomRoleSelectionOnEdit');
+
+    const baseRoleOnlyBreakfast = {
+      id: 'role_restaurant_no_fb',
+      name: 'Restaurant',
+      status: 'active',
+      permissions: ['view_breakfast_list', 'serve_breakfast'],
+    };
+
+    // Identical permissions -> keep linked customRoleId for live sync
+    const kept = rbacNav.resolveCustomRoleSelectionOnEdit({
+      currentCustomRoleId: 'role_restaurant_no_fb',
+      customRoles: [baseRoleOnlyBreakfast],
+      nextPermissions: ['VIEW_BREAKFAST_LIST', 'SERVE_BREAKFAST'],
+      saveAsRole: false,
+    });
+    assert.equal(kept.customRoleId, 'role_restaurant_no_fb');
+    assert.equal(kept.detachedFromRoleName, null);
+
+    // Admin adds F&B on top of Restaurant -> detach customRoleId so profile.permissions apply
+    const detached = rbacNav.resolveCustomRoleSelectionOnEdit({
+      currentCustomRoleId: 'role_restaurant_no_fb',
+      customRoles: [baseRoleOnlyBreakfast],
+      nextPermissions: ['view_breakfast_list', 'serve_breakfast', 'manage_kitchen', 'view_fb_orders'],
+      saveAsRole: false,
+    });
+    assert.equal(detached.customRoleId, '');
+    assert.equal(detached.detachedFromRoleName, 'Restaurant');
+
+    // Verify detached profile grants F&B in hasPermission and isPMSModuleAssigned
+    const detachedProfile: any = {
+      ...restaurantStaffProfile,
+      customRoleId: detached.customRoleId || null,
+      permissions: ['view_breakfast_list', 'serve_breakfast', 'manage_kitchen', 'view_fb_orders'],
+    };
+    assert.equal(hasPermission(detachedProfile, 'manage_kitchen', [baseRoleOnlyBreakfast]), true);
+    assert.equal(isPMSModuleAssigned(detachedProfile, 'kitchen', [baseRoleOnlyBreakfast], testHotel), true);
+
+    const staffSrc = readSrc('src/components/StaffManagement.tsx');
+    assert.ok(
+      staffSrc.includes('resolveCustomRoleSelectionOnEdit'),
+      'StaffManagement.tsx must use resolveCustomRoleSelectionOnEdit in Add Staff & Manage Modules'
+    );
+  });
+
+  await check('W3-3: Add-Staff inline "Save as Reusable Custom Role" works even when starting from default roleType="base" and aborts on save error', () => {
+    const staffSrc = readSrc('src/components/StaffManagement.tsx');
+    assert.ok(
+      !/if\s*\(\s*newStaff\.roleType\s*===\s*'custom'\s*&&\s*newStaff\.saveAsRole/.test(staffSrc),
+      'StaffManagement.tsx handleAddStaff must NOT gate inline saveAsRole creation on prior roleType === "custom"'
+    );
+    assert.ok(
+      staffSrc.includes('effectiveRoleType'),
+      'StaffManagement.tsx must compute effectiveRoleType when inline saveAsRole creates a custom role'
+    );
+  });
+
+  await check('W3-4: RoleBuilderModal normalizes permissions on load/save and StaffManagement Manage Modules opens with live custom role perms & live module count', () => {
+    const rbSrc = readSrc('src/components/RoleBuilderModal.tsx');
+    assert.ok(
+      rbSrc.includes('normalizePermissionList'),
+      'RoleBuilderModal.tsx must normalize permissions on load and save so customRoleHasPermission rules match'
+    );
+    const staffSrc = readSrc('src/components/StaffManagement.tsx');
+    assert.ok(
+      staffSrc.includes('resolveMemberEffectivePermissions'),
+      'StaffManagement.tsx Manage Modules & Staff Directory must resolve live effective permissions from active customRoles'
+    );
+  });
+
+  await check('W3-5: CommandPalette honors canAccessPMSModule("kitchen") without standard-plan module lock or single-permission F&B lockout', () => {
+    const cmdSrc = readSrc('src/components/CommandPalette.tsx');
+    assert.ok(
+      cmdSrc.includes('canAccessPMSModule'),
+      'CommandPalette.tsx must use canAccessPMSModule consistent with Sidebar.tsx'
+    );
+    assert.ok(
+      !cmdSrc.includes('isModuleEnabled(hotel, item.module)'),
+      'CommandPalette.tsx must not hide assigned modules (such as kitchen) behind plans.ts standard-plan filter when Sidebar allows them'
+    );
+  });
+
+  await check('W3-6: server.ts resolves customRoles via caller Bearer REST lookup, uses configured firestoreDatabaseId, and syncs staffRole/department safely', () => {
+    const serverSrc = readSrc('server.ts');
+
+    const saveFnIdx = serverSrc.indexOf('async function saveUserProfileToFirestore');
+    assert.ok(saveFnIdx !== -1);
+    const saveFnSlice = serverSrc.slice(saveFnIdx, saveFnIdx + 1200);
+    assert.ok(
+      saveFnSlice.includes('firestoreDatabaseId'),
+      'saveUserProfileToFirestore must use firebaseConfig.firestoreDatabaseId || "(default)"'
+    );
+
+    const verifyIdx = serverSrc.indexOf('async function verifyFirebaseTokenAndCaller');
+    assert.ok(verifyIdx !== -1);
+    const verifySlice = serverSrc.slice(verifyIdx, verifyIdx + 3600);
+    assert.ok(
+      verifySlice.includes('customRoles') && verifySlice.includes('Bearer ${token}'),
+      'verifyFirebaseTokenAndCaller must resolve caller customRoles via authenticated Firestore REST API'
+    );
+
+    const updateIdx = serverSrc.indexOf('/api/auth/update-user-permissions');
+    assert.ok(updateIdx !== -1);
+    const updateSlice = serverSrc.slice(updateIdx, updateIdx + 4500);
+    assert.ok(
+      updateSlice.includes('Authorization: `Bearer ${caller.idToken}`'),
+      '/api/auth/update-user-permissions must include Firestore REST fallback with caller Bearer token'
+    );
+  });
+
   const failed = results.filter(r => !r.passed);
   console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed (${failed.length} failed)`);
   if (failed.length > 0) {

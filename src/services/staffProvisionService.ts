@@ -1,6 +1,7 @@
 import { doc, getDoc, setDoc, addDoc, collection, serverTimestamp, updateDoc, arrayUnion } from 'firebase/firestore';
 import { db, auth, firebaseConfig } from '../firebase';
 import { UserProfile, UserRole, StaffRole } from '../types';
+import { normalizePermissionList } from '../utils/rbacNavigation';
 
 export interface ProvisionStaffParams {
   hotelId: string;
@@ -52,6 +53,7 @@ export async function provisionStaffAccount(params: ProvisionStaffParams): Promi
   } = params;
 
   const normalizedEmail = newStaff.email.trim().toLowerCase();
+  const normalizedPermissions = normalizePermissionList(permissionsToAssign);
   let serverFailureNotice: string | null = null;
 
   // Path 1: Try full-stack Express API route
@@ -77,7 +79,7 @@ export async function provisionStaffAccount(params: ProvisionStaffParams): Promi
         customRoleId: newStaff.roleType === 'custom' ? assignedRoleId : undefined,
         roleLabel,
         assignedUserRole,
-        permissions: permissionsToAssign,
+        permissions: normalizedPermissions,
         assignedModules,
         adminEmail: profile?.email || 'Administrator',
         adminName: profile?.displayName || profile?.email || 'Hotel Administrator',
@@ -103,15 +105,26 @@ export async function provisionStaffAccount(params: ProvisionStaffParams): Promi
       };
     }
 
-    if (data?.code === 'auth/email-already-in-use') {
-      throw new Error('This email address is already registered in Firebase Authentication. Please use a different email or resend the password reset invitation.');
+    if (data?.code === 'auth/email-already-in-use' || data?.code === 'auth/email-already-in-use-other-hotel') {
+      throw new Error(data.error || 'This email address is already registered in Firebase Authentication. Please use a different email or resend the password reset invitation.');
+    }
+
+    if (resp.status === 403 && data?.error) {
+      const authErr: any = new Error(data.error);
+      authErr.status = 403;
+      throw authErr;
     }
 
     // If server returned 405, 404, or 500, record error to allow client fallback
     serverFailureNotice = `Server API responded with status ${resp.status} (${data?.error || resp.statusText || 'Error'})`;
     console.warn(`[Staff Provisioning] ${serverFailureNotice}. Initiating direct Firebase Authentication fallback.`);
   } catch (apiErr: any) {
-    if (apiErr.message?.includes('already registered')) {
+    if (
+      apiErr?.status === 403 ||
+      apiErr?.message?.includes('already registered') ||
+      apiErr?.message?.includes('another hotel') ||
+      apiErr?.message?.includes('Forbidden:')
+    ) {
       throw apiErr;
     }
     serverFailureNotice = apiErr.message || 'Network error reaching server API';
@@ -185,6 +198,7 @@ export async function provisionStaffAccount(params: ProvisionStaffParams): Promi
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const activationLink = `${cleanBase}/set-password?email=${encodeURIComponent(normalizedEmail)}&token=${tokenId}&tp=${encodeURIComponent(tempPass)}&mode=resetPassword`;
   const nowIso = new Date().toISOString();
+  const isHotelAdminRole = assignedUserRole === 'hotelAdmin';
 
   // 2. Persist Profile to Firestore `users/{firebaseUid}`
   const userProfileData: any = {
@@ -193,7 +207,7 @@ export async function provisionStaffAccount(params: ProvisionStaffParams): Promi
     email: normalizedEmail,
     hotelId,
     role: assignedUserRole,
-    staffRole: newStaff.baseRole,
+    staffRole: newStaff.roleType === 'base' ? newStaff.baseRole : (isHotelAdminRole ? 'admin' : null),
     displayName: newStaff.fullName.trim(),
     phoneNumber: newStaff.phone?.trim() || null,
     department: newStaff.department || 'General',
@@ -202,9 +216,9 @@ export async function provisionStaffAccount(params: ProvisionStaffParams): Promi
     isLocked: false,
     initialTempPass: tempPass,
     temporaryPassword: tempPass,
-    roles: [newStaff.baseRole],
-    customRoleId: newStaff.roleType === 'custom' ? assignedRoleId : null,
-    permissions: permissionsToAssign,
+    roles: isHotelAdminRole ? ['admin', 'hotelAdmin'] : (newStaff.roleType === 'base' ? [newStaff.baseRole] : [roleLabel]),
+    customRoleId: newStaff.roleType === 'custom' ? (assignedRoleId || null) : null,
+    permissions: normalizedPermissions.length > 0 ? normalizedPermissions : (isHotelAdminRole ? ['all'] : []),
     assignedModules: assignedModules || [],
     activationToken: tokenId,
     activationLink,

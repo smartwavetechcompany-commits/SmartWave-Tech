@@ -26,6 +26,7 @@ import {
 } from "./src/utils/serverSecurity.ts";
 import { formatPMSCurrency, round2, roundHalfUp, toKobo, fromKobo, sumKobo } from "./src/modules/shared/folioSummary.ts";
 import { MODULE_PERMISSION_MAP } from "./src/utils/permissions.ts";
+import { normalizePermissionList, normalizePermissionToken } from "./src/utils/rbacNavigation.ts";
 import { resolveEffectiveReservationTaxes } from "./src/utils/taxSnapshot.ts";
 import {
   sendEmailWithResend,
@@ -300,6 +301,31 @@ async function startServer() {
     return undefined;
   }
 
+  // Helper: Read a Firestore document via REST using caller's Bearer token
+  async function fetchFirestoreDocViaRest(
+    docPath: string,
+    bearerToken?: string
+  ): Promise<Record<string, any> | null> {
+    if (!bearerToken || !firebaseConfig?.projectId) return null;
+    try {
+      const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
+      const restUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/${docPath}`;
+      const fsResp = await fetch(restUrl, {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      if (!fsResp.ok) return null;
+      const fsDoc = await fsResp.json();
+      if (!fsDoc?.fields) return null;
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(fsDoc.fields)) {
+        out[k] = decodeFirestoreValue(v);
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
   // Helper: Extract & verify Firebase ID token and fetch caller's Firestore profile
   async function verifyFirebaseTokenAndCaller(
     req: express.Request,
@@ -391,17 +417,39 @@ async function startServer() {
     }
 
     let customRoles: any[] = [];
-    if (db && profile?.customRoleId) {
+    if (profile?.customRoleId) {
       const callerHotelId = String(profile.hotelId || profile.hotel_id || "").trim();
-      if (callerHotelId && isSafeIdentifier(callerHotelId) && isSafeIdentifier(String(profile.customRoleId))) {
-        try {
-          const { doc, getDoc } = await import("firebase/firestore");
-          const crSnap = await getDoc(doc(db, "hotels", callerHotelId, "customRoles", String(profile.customRoleId)));
-          if (crSnap.exists()) {
-            customRoles = [{ id: crSnap.id, ...crSnap.data() }];
+      const roleId = String(profile.customRoleId).trim();
+      if (callerHotelId && roleId && isSafeIdentifier(callerHotelId) && isSafeIdentifier(roleId)) {
+        if (firebaseConfig?.projectId) {
+          try {
+            const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
+            const crUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/hotels/${encodeURIComponent(callerHotelId)}/customRoles/${encodeURIComponent(roleId)}`;
+            const crResp = await fetch(crUrl, { headers: { Authorization: `Bearer ${token}` } });
+            if (crResp.ok) {
+              const crDoc = await crResp.json();
+              if (crDoc?.fields) {
+                const decodedRole: Record<string, any> = { id: roleId };
+                for (const [k, v] of Object.entries(crDoc.fields)) {
+                  decodedRole[k] = decodeFirestoreValue(v);
+                }
+                customRoles = [decodedRole];
+              }
+            }
+          } catch {
+            // Fall through to SDK lookup
           }
-        } catch (crErr) {
-          console.warn("[AUTH VERIFY] Custom role lookup notice:", crErr);
+        }
+        if (customRoles.length === 0 && db) {
+          try {
+            const { doc, getDoc } = await import("firebase/firestore");
+            const crSnap = await getDoc(doc(db, "hotels", callerHotelId, "customRoles", roleId));
+            if (crSnap.exists()) {
+              customRoles = [{ id: crSnap.id, ...crSnap.data() }];
+            }
+          } catch (crErr) {
+            console.warn("[AUTH VERIFY] Custom role lookup notice:", crErr);
+          }
         }
       }
     }
@@ -1396,28 +1444,28 @@ async function startServer() {
   }
 
   // Helper: Save user profile to Firestore using Bearer ID token or client SDK
-  async function saveUserProfileToFirestore(uid: string, profileData: any, idToken?: string) {
+  async function saveUserProfileToFirestore(
+    uid: string,
+    profileData: any,
+    idToken?: string,
+    isPartialUpdate = false
+  ) {
     if (idToken && firebaseConfig?.projectId) {
       try {
-        const firestoreUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/users/${uid}`;
+        const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
         const fields: Record<string, any> = {};
+        const fieldPaths: string[] = [];
         for (const [key, val] of Object.entries(profileData)) {
-          if (val === undefined || val === null) {
-            fields[key] = { nullValue: null };
-          } else if (typeof val === 'string') {
-            fields[key] = { stringValue: val };
-          } else if (typeof val === 'number') {
-            fields[key] = Number.isInteger(val) ? { integerValue: val.toString() } : { doubleValue: val };
-          } else if (typeof val === 'boolean') {
-            fields[key] = { booleanValue: val };
-          } else if (Array.isArray(val)) {
-            fields[key] = {
-              arrayValue: {
-                values: val.map(item => ({ stringValue: String(item) }))
-              }
-            };
-          }
+          if (val === undefined) continue;
+          fields[key] = encodeFirestoreValue(val);
+          fieldPaths.push(key);
         }
+
+        const maskQuery =
+          (isPartialUpdate || fieldPaths.length > 0)
+            ? `?${fieldPaths.map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join("&")}`
+            : "";
+        const firestoreUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/users/${encodeURIComponent(uid)}${maskQuery}`;
 
         const patchResp = await fetch(firestoreUrl, {
           method: 'PATCH',
@@ -1587,9 +1635,17 @@ async function startServer() {
       // Multi-tenant check: ensure existing account does not belong to another hotel
       if (authUser.isExisting) {
         try {
-          const existingSnap = await getDoc(doc(db, 'users', firebase_uid));
-          if (existingSnap.exists()) {
-            const exData = existingSnap.data();
+          let exData: Record<string, any> | null = await fetchFirestoreDocViaRest(
+            `users/${encodeURIComponent(firebase_uid)}`,
+            caller.idToken
+          );
+          if (!exData) {
+            const existingSnap = await getDoc(doc(db, 'users', firebase_uid));
+            if (existingSnap.exists()) {
+              exData = existingSnap.data();
+            }
+          }
+          if (exData) {
             const exHotel = exData.hotelId || exData.hotel_id;
             if (exHotel && exHotel !== hotelId) {
               return res.status(409).json({
@@ -1602,6 +1658,42 @@ async function startServer() {
           console.warn("[CREATE STAFF] Notice checking existing user document:", exErr);
         }
       }
+
+      const callerRole = String(caller.profile?.role || '').trim();
+      const callerCanAssignEmailModule =
+        isSuperAdminCaller(caller) ||
+        callerRole === 'hotelAdmin' ||
+        callerRole === 'hotel_admin';
+      const emailModulePerms = new Set(['view_email_templates', 'manage_email_templates']);
+
+      let validatedCustomRoleId: string | undefined;
+      if (roleType === 'custom' && customRoleId) {
+        const trimmedCustomRoleId = String(customRoleId).trim();
+        if (!isSafeIdentifier(trimmedCustomRoleId)) {
+          return res.status(400).json({ error: "Invalid customRoleId." });
+        }
+        let roleData: Record<string, any> | null = await fetchFirestoreDocViaRest(
+          `hotels/${encodeURIComponent(hotelId)}/customRoles/${encodeURIComponent(trimmedCustomRoleId)}`,
+          caller.idToken
+        );
+        if (!roleData) {
+          const roleSnap = await getDoc(doc(db, 'hotels', hotelId, 'customRoles', trimmedCustomRoleId));
+          if (roleSnap.exists()) {
+            roleData = roleSnap.data();
+          }
+        }
+        if (!roleData) {
+          return res.status(400).json({ error: "Invalid customRoleId for this hotel." });
+        }
+        const rolePerms = normalizePermissionList(roleData.permissions || []);
+        if (!callerCanAssignEmailModule && rolePerms.some((p) => emailModulePerms.has(p))) {
+          return res.status(403).json({
+            error: "Forbidden: Only administrators can assign custom roles with email template permissions.",
+          });
+        }
+        validatedCustomRoleId = trimmedCustomRoleId;
+      }
+
       const tokenId = 'act_' + Math.random().toString(36).substring(2, 12) + '_' + Date.now();
       const now = new Date().toISOString();
 
@@ -1645,15 +1737,28 @@ async function startServer() {
       const assignedUserRole = req.body.assignedUserRole || (roleType === 'base' && baseRole === 'admin' ? 'hotelAdmin' : 'staff');
       const isHotelAdminRole = assignedUserRole === 'hotelAdmin';
 
-      const resolvedAssignedModules = (Array.isArray(assignedModules) && assignedModules.length > 0)
-        ? assignedModules
-        : (Array.isArray(permissions) && permissions.length > 0
-            ? Object.keys(MODULE_PERMISSION_MAP).filter(modId => MODULE_PERMISSION_MAP[modId].some(p => permissions.includes(p)))
-            : (isHotelAdminRole ? Object.keys(MODULE_PERMISSION_MAP) : []));
+      const normalizedInputPerms = normalizePermissionList(permissions);
+      let sanitizedPermissions = isSuperAdminCaller(caller)
+        ? normalizedInputPerms
+        : normalizedInputPerms.filter((p) => p !== 'access_super_admin');
+      if (!callerCanAssignEmailModule) {
+        sanitizedPermissions = sanitizedPermissions.filter((p) => !emailModulePerms.has(p));
+      }
 
-      const sanitizedPermissions = Array.isArray(permissions)
-        ? (isSuperAdminCaller(caller) ? permissions : permissions.filter((p: any) => p !== 'access_super_admin'))
+      const sanitizedAssignedModules = Array.isArray(assignedModules)
+        ? assignedModules.filter((m: any) => {
+            if (m !== 'email_templates') return true;
+            return sanitizedPermissions.some((p) => emailModulePerms.has(p));
+          })
         : [];
+
+      const resolvedAssignedModules = (sanitizedAssignedModules.length > 0)
+        ? sanitizedAssignedModules
+        : (sanitizedPermissions.length > 0
+            ? Object.keys(MODULE_PERMISSION_MAP).filter(modId =>
+                MODULE_PERMISSION_MAP[modId].some(p => sanitizedPermissions.includes(normalizePermissionToken(p)))
+              )
+            : (isHotelAdminRole ? Object.keys(MODULE_PERMISSION_MAP) : []));
 
       // 4. Save Staff Profile to application database explicitly linking firebase_uid
       const staffProfile = {
@@ -1662,11 +1767,11 @@ async function startServer() {
         email: normalizedEmail,
         hotelId,
         role: assignedUserRole,
-        staffRole: roleType === 'base' ? baseRole : (isHotelAdminRole ? 'admin' : undefined),
-        customRoleId: roleType === 'custom' ? customRoleId : undefined,
+        staffRole: roleType === 'base' ? baseRole : (isHotelAdminRole ? 'admin' : null),
+        customRoleId: roleType === 'custom' ? (validatedCustomRoleId || null) : null,
         displayName: fullName.trim(),
         phoneNumber: phone?.trim() || null,
-        department,
+        department: typeof department === 'string' && department.trim() ? department.trim().slice(0, 100) : 'General',
         employeeId: employeeId?.trim() || null,
         status: 'pending_activation',
         isLocked: false,
@@ -1683,7 +1788,7 @@ async function startServer() {
         updatedAt: now
       };
 
-      await saveUserProfileToFirestore(firebase_uid, staffProfile, authUser.idToken);
+      await saveUserProfileToFirestore(firebase_uid, staffProfile, caller.idToken || authUser.idToken);
 
       // If user has administrative role, ensure hotel document adminUIDs array contains their UID
       if (isHotelAdminRole) {
@@ -2653,6 +2758,8 @@ async function startServer() {
         permissions = [],
         assignedModules = [],
         customRoleId,
+        staffRole,
+        department,
         adminEmail = "Administrator",
         adminUid = "admin"
       } = req.body;
@@ -2671,12 +2778,38 @@ async function startServer() {
 
       const { doc, getDoc, updateDoc, addDoc, collection, serverTimestamp } = await import('firebase/firestore');
 
-      // Enforce multi-tenant target check: ensure target user belongs to caller's hotel
-      const targetSnap = await getDoc(doc(db, 'users', uid));
-      if (!targetSnap.exists()) {
+      // Enforce multi-tenant target check: ensure target user belongs to caller's hotel (REST with caller Bearer token + SDK fallback)
+      let targetData: Record<string, any> | null = null;
+      if (firebaseConfig?.projectId && caller.idToken) {
+        try {
+          const dbId = firebaseConfig.firestoreDatabaseId || "(default)";
+          const targetUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/users/${encodeURIComponent(uid)}`;
+          const targetResp = await fetch(targetUrl, {
+            headers: { Authorization: `Bearer ${caller.idToken}` }
+          });
+          if (targetResp.ok) {
+            const targetDoc = await targetResp.json();
+            if (targetDoc?.fields) {
+              targetData = {};
+              for (const [k, v] of Object.entries(targetDoc.fields)) {
+                targetData[k] = decodeFirestoreValue(v);
+              }
+            }
+          }
+        } catch {
+          // Fall through to SDK lookup
+        }
+      }
+      if (!targetData) {
+        const targetSnap = await getDoc(doc(db, 'users', uid));
+        if (targetSnap.exists()) {
+          targetData = targetSnap.data();
+        }
+      }
+      if (!targetData) {
         return res.status(404).json({ error: "Target user profile not found." });
       }
-      const targetData = targetSnap.data();
+
       const targetHotel = targetData.hotelId || targetData.hotel_id;
       if (!isSuperAdminCaller(caller) && targetHotel && targetHotel !== hotelId) {
         return res.status(403).json({ error: "Forbidden: Cross-tenant user modification is prohibited." });
@@ -2701,12 +2834,21 @@ async function startServer() {
           resolvedCustomRoleId = null;
         } else if (typeof customRoleId === 'string' && isSafeIdentifier(customRoleId.trim())) {
           const trimmedRoleId = customRoleId.trim();
-          const roleSnap = await getDoc(doc(db, 'hotels', hotelId, 'customRoles', trimmedRoleId));
-          if (!roleSnap.exists()) {
+          let roleData: Record<string, any> | null = await fetchFirestoreDocViaRest(
+            `hotels/${encodeURIComponent(hotelId)}/customRoles/${encodeURIComponent(trimmedRoleId)}`,
+            caller.idToken
+          );
+          if (!roleData) {
+            const roleSnap = await getDoc(doc(db, 'hotels', hotelId, 'customRoles', trimmedRoleId));
+            if (roleSnap.exists()) {
+              roleData = roleSnap.data();
+            }
+          }
+          if (!roleData) {
             return res.status(400).json({ error: "Invalid customRoleId for this hotel." });
           }
-          const rolePerms = Array.isArray(roleSnap.data()?.permissions) ? roleSnap.data()?.permissions : [];
-          if (!callerCanAssignEmailModule && rolePerms.some((p: any) => emailModulePerms.has(String(p).trim().toLowerCase()))) {
+          const rolePerms = normalizePermissionList(roleData.permissions || []);
+          if (!callerCanAssignEmailModule && rolePerms.some((p) => emailModulePerms.has(p))) {
             return res.status(403).json({ error: "Forbidden: Only administrators can assign custom roles with email template permissions." });
           }
           resolvedCustomRoleId = trimmedRoleId;
@@ -2715,19 +2857,43 @@ async function startServer() {
         }
       }
 
-      const rawPerms = Array.isArray(permissions) ? permissions : [];
-      const existingTargetPerms = Array.isArray(targetData.permissions) ? targetData.permissions : [];
-      const preservedEmailPerms = existingTargetPerms.filter((p: any) => emailModulePerms.has(String(p)));
+      const allowedStaffRoles = new Set(['frontDesk', 'housekeeper', 'maintenance', 'accountant', 'manager', 'admin']);
+      let validatedStaffRole: string | undefined;
+      if (staffRole !== undefined && staffRole !== null && String(staffRole).trim() !== '') {
+        const trimmedStaffRole = String(staffRole).trim();
+        if (!allowedStaffRoles.has(trimmedStaffRole)) {
+          return res.status(400).json({ error: "Invalid staffRole." });
+        }
+        if (trimmedStaffRole === 'admin' && !callerCanAssignEmailModule && targetData.role !== 'hotelAdmin') {
+          return res.status(403).json({ error: "Forbidden: Only administrators can assign the admin staff role." });
+        }
+        validatedStaffRole = trimmedStaffRole;
+      }
+
+      let validatedDepartment: string | undefined;
+      if (department !== undefined && department !== null) {
+        if (typeof department !== 'string') {
+          return res.status(400).json({ error: "Invalid department value." });
+        }
+        const trimmedDept = department.trim().slice(0, 100);
+        if (trimmedDept) {
+          validatedDepartment = trimmedDept;
+        }
+      }
+
+      const rawPerms = normalizePermissionList(permissions);
+      const existingTargetPerms = normalizePermissionList(targetData.permissions || []);
+      const preservedEmailPerms = existingTargetPerms.filter((p) => emailModulePerms.has(p));
 
       let sanitizedPermissions = isSuperAdminCaller(caller)
         ? rawPerms
-        : rawPerms.filter((p: any) => p !== 'access_super_admin');
+        : rawPerms.filter((p) => p !== 'access_super_admin');
 
       if (!callerCanAssignEmailModule) {
         // Non-admin staff cannot grant or revoke Email Templates permissions; preserve target's existing state
         sanitizedPermissions = Array.from(
           new Set([
-            ...sanitizedPermissions.filter((p: any) => !emailModulePerms.has(String(p))),
+            ...sanitizedPermissions.filter((p) => !emailModulePerms.has(p)),
             ...preservedEmailPerms,
           ])
         );
@@ -2736,14 +2902,16 @@ async function startServer() {
       const sanitizedAssignedModules = Array.isArray(assignedModules)
         ? assignedModules.filter((m: any) => {
             if (m !== 'email_templates') return true;
-            return sanitizedPermissions.some((p: any) => emailModulePerms.has(String(p)));
+            return sanitizedPermissions.some((p) => emailModulePerms.has(p));
           })
         : [];
 
       const resolvedAssignedModules = (sanitizedAssignedModules.length > 0)
         ? sanitizedAssignedModules
         : (sanitizedPermissions.length > 0
-            ? Object.keys(MODULE_PERMISSION_MAP).filter(modId => MODULE_PERMISSION_MAP[modId].some(p => sanitizedPermissions.includes(p)))
+            ? Object.keys(MODULE_PERMISSION_MAP).filter(modId =>
+                MODULE_PERMISSION_MAP[modId].some(p => sanitizedPermissions.includes(normalizePermissionToken(p)))
+              )
             : []);
 
       const now = new Date().toISOString();
@@ -2751,16 +2919,18 @@ async function startServer() {
         permissions: sanitizedPermissions,
         assignedModules: resolvedAssignedModules,
         ...(hasCustomRoleUpdate ? { customRoleId: resolvedCustomRoleId } : {}),
+        ...(validatedStaffRole ? { staffRole: validatedStaffRole } : {}),
+        ...(validatedDepartment ? { department: validatedDepartment } : {}),
         updatedAt: now
       };
 
-      // 1. Direct Firestore write
+      // 1. Direct Firestore write (SDK primary, authenticated REST partial PATCH fallback)
       try {
         const userRef = doc(db, 'users', uid);
         await updateDoc(userRef, updateData);
       } catch (sdkErr) {
         console.warn("[UPDATE PERMS] SDK update warning, falling back to REST write:", sdkErr);
-        await saveUserProfileToFirestore(uid, updateData);
+        await saveUserProfileToFirestore(uid, updateData, caller.idToken, true);
       }
 
       // 2. Audit log
@@ -2786,7 +2956,10 @@ async function startServer() {
         success: true,
         uid,
         permissionsCount: sanitizedPermissions.length,
-        assignedModules: resolvedAssignedModules
+        assignedModules: resolvedAssignedModules,
+        ...(hasCustomRoleUpdate ? { customRoleId: resolvedCustomRoleId } : {}),
+        ...(validatedStaffRole ? { staffRole: validatedStaffRole } : {}),
+        ...(validatedDepartment ? { department: validatedDepartment } : {}),
       });
     } catch (err: any) {
       console.error("[UPDATE PERMS] Failed to update user permissions:", err);
@@ -4422,6 +4595,7 @@ async function startServer() {
   // Helper: Encode JS values to Firestore REST API Value format (no Admin SDK / service account required)
   function encodeFirestoreValue(val: any): Record<string, any> {
     if (val === null || val === undefined) return { nullValue: null };
+    if (val instanceof Date) return { stringValue: val.toISOString() };
     if (typeof val === "boolean") return { booleanValue: val };
     if (typeof val === "number") {
       return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
