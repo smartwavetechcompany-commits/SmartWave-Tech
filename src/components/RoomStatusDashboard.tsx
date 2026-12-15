@@ -416,6 +416,31 @@ export function RoomStatusDashboard() {
       }
       await updateDoc(roomRef, updatePayload);
 
+      // Additive OOO History log (K3) for direct room status board transitions
+      const oooStates = new Set(['out_of_order', 'out_of_service', 'maintenance']);
+      const wasOoo = oooStates.has(String(activeRoom.status || '').toLowerCase());
+      const isNowOoo = oooStates.has(String(newStatus || '').toLowerCase());
+      if (wasOoo !== isNowOoo) {
+        try {
+          const todayStr = now.split('T')[0];
+          await addDoc(collection(db, 'hotels', hotel.id, 'oooHistory'), {
+            hotelId: hotel.id,
+            roomId: activeRoom.id,
+            roomNumber: activeRoom.roomNumber,
+            action: isNowOoo ? 'status_ooo_started' : 'status_ooo_ended',
+            status: newStatus,
+            previousStatus: activeRoom.status,
+            startDate: todayStr,
+            ...(isNowOoo ? {} : { effectiveEndDate: todayStr }),
+            timestamp: now,
+            actorUid: profile?.uid || '',
+            actorName: profile?.displayName || profile?.email || '',
+          });
+        } catch {
+          // Never interrupt room status update if analytics history write fails
+        }
+      }
+
       await createAuditLog(
         hotel.id,
         'Housekeeping',

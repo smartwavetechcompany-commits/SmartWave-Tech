@@ -72,6 +72,20 @@ export const PMS_MODULES: ModuleDefinition[] = [
     ]
   },
   {
+    id: 'morning_five',
+    name: 'Morning Five Daily KPIs',
+    description: 'Executive daily Occupancy %, ADR, RevPAR, MTD GOP %, OTA Review Score & competitor benchmarks',
+    icon: Sparkles,
+    color: 'amber',
+    primaryPermissions: ['view_morning_five'],
+    granularPermissions: [
+      { id: 'view_morning_five', name: 'View Morning Five Panel', description: 'Access executive Morning Five KPI summary panel & non-financial scores' },
+      { id: 'view_financial_kpis', name: 'View Financial KPIs (ADR, RevPAR, GOP %)', description: 'View net Room Revenue, ADR, RevPAR, MTD GOP %, and channel breakdowns' },
+      { id: 'manage_expense_data', name: 'Manage Operating Expenses & Benchmarks', description: 'Enter or import operating expenses (for GOP %) and competitor benchmarks' },
+      { id: 'manage_review_integrations', name: 'Manage Review Integrations', description: 'Configure external review platform IDs and manual OTA/Google ratings' },
+    ]
+  },
+  {
     id: 'operations',
     name: 'Operations Hub',
     description: 'Unified arrivals, departures, in-house status, and rapid floor check-in workspace',
@@ -639,7 +653,7 @@ export function ModuleAssignmentMatrix({
 
       case 'manager':
         targetPerms = PMS_MODULES
-          .filter(m => m.id !== 'settings' && m.id !== 'email_templates' && m.id !== 'loyalty')
+          .filter(m => m.id !== 'settings' && m.id !== 'email_templates' && m.id !== 'loyalty' && m.id !== 'morning_five')
           .flatMap(m => [...m.primaryPermissions, ...m.granularPermissions.map(p => p.id)])
           .filter(p => p !== 'view_total_revenue_collected');
         break;

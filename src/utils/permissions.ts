@@ -3,6 +3,12 @@ export type Permission =
   | 'view_dashboard'
   | 'export_dashboard'
 
+  // --- MORNING FIVE & EXECUTIVE KPIs ---
+  | 'view_morning_five'
+  | 'view_financial_kpis'
+  | 'manage_expense_data'
+  | 'manage_review_integrations'
+
   // --- OPERATIONS HUB ---
   | 'view_operations'
 
@@ -185,6 +191,17 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
     permissions: [
       { id: 'view_dashboard', label: 'View Dashboard', description: 'Access main hotel KPI dashboard' },
       { id: 'export_dashboard', label: 'Export Dashboard Data', description: 'Download CSV and statistics' },
+    ]
+  },
+  {
+    id: 'morning_five',
+    label: 'Morning Five Daily KPIs',
+    description: 'Executive daily Occupancy, ADR, RevPAR, MTD GOP %, OTA Review Score & benchmarks',
+    permissions: [
+      { id: 'view_morning_five', label: 'View Morning Five Panel', description: 'View daily Occupancy %, Review Score, and Morning Five KPI cards' },
+      { id: 'view_financial_kpis', label: 'View Financial KPIs (ADR, RevPAR, GOP %)', description: 'View revenue, ADR, RevPAR, GOP %, and channel ADR breakdowns' },
+      { id: 'manage_expense_data', label: 'Manage Expense & Benchmark Data', description: 'Enter or import operating expenses (GOP) and competitor benchmarks' },
+      { id: 'manage_review_integrations', label: 'Manage Review Integrations', description: 'Configure external OTA/Google place IDs and manual review ratings' },
     ]
   },
   {
@@ -519,21 +536,21 @@ export const SYSTEM_ROLE_TEMPLATES: Record<string, { name: string; description: 
     name: 'Hotel Manager',
     description: 'Comprehensive property supervision across operations, staff, and finance',
     permissions: [
-      ...ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected', 'view_email_templates', 'manage_email_templates', 'view_loyalty', 'manage_loyalty'].includes(p))
+      ...ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected', 'view_email_templates', 'manage_email_templates', 'view_loyalty', 'manage_loyalty', 'view_morning_five', 'view_financial_kpis', 'manage_expense_data', 'manage_review_integrations'].includes(p))
     ]
   },
   generalManager: {
     name: 'General Manager',
     description: 'Full operational, administrative, and strategic authority over the hotel property',
     permissions: [
-      ...ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected', 'view_email_templates', 'manage_email_templates', 'view_loyalty', 'manage_loyalty'].includes(p))
+      ...ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected', 'view_email_templates', 'manage_email_templates', 'view_loyalty', 'manage_loyalty', 'view_morning_five', 'view_financial_kpis', 'manage_expense_data', 'manage_review_integrations'].includes(p))
     ]
   },
   hotelOwner: {
     name: 'Hotel Owner',
     description: 'Executive ownership role with complete configuration and financial authority',
     permissions: [
-      ...ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected', 'view_email_templates', 'manage_email_templates', 'view_loyalty', 'manage_loyalty'].includes(p))
+      ...ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected', 'view_email_templates', 'manage_email_templates', 'view_loyalty', 'manage_loyalty', 'view_morning_five', 'view_financial_kpis', 'manage_expense_data', 'manage_review_integrations'].includes(p))
     ]
   }
 };
@@ -545,7 +562,8 @@ export const BASE_ROLE_PERMISSIONS: Record<string, Permission[]> = {
   manager: SYSTEM_ROLE_TEMPLATES.hotelManager.permissions.filter(p => ![
     'manage_staff', 'manage_roles', 'manage_roles_admin', 'manage_permissions_admin',
     'create_users', 'edit_users', 'delete_users', 'assign_roles',
-    'suspend_users', 'reactivate_users', 'reset_passwords', 'manage_users_admin'
+    'suspend_users', 'reactivate_users', 'reset_passwords', 'manage_users_admin',
+    'view_morning_five', 'view_financial_kpis', 'manage_expense_data', 'manage_review_integrations'
   ].includes(p)),
   frontDesk: SYSTEM_ROLE_TEMPLATES.frontDeskAgent.permissions,
   receptionist: SYSTEM_ROLE_TEMPLATES.frontDeskAgent.permissions,
@@ -748,6 +766,10 @@ const PERMISSION_FIELD_PATH_MAP: Record<string, { modules: string[]; actions: st
   // Dashboard & Operations
   view_dashboard: { modules: ['dashboard'], actions: ['view', 'viewDashboard', 'read'] },
   export_dashboard: { modules: ['dashboard'], actions: ['export', 'exportDashboard'] },
+  view_morning_five: { modules: ['morning_five', 'dashboard'], actions: ['viewMorningFive', 'view_morning_five', 'view'] },
+  view_financial_kpis: { modules: ['morning_five', 'dashboard', 'finance'], actions: ['viewFinancialKpis', 'view_financial_kpis'] },
+  manage_expense_data: { modules: ['morning_five', 'finance'], actions: ['manageExpenseData', 'manage_expense_data'] },
+  manage_review_integrations: { modules: ['morning_five', 'settings'], actions: ['manageReviewIntegrations', 'manage_review_integrations'] },
   view_operations: { modules: ['operations'], actions: ['view', 'viewOperations', 'read'] }
 };
 
@@ -897,6 +919,7 @@ export const hasPermission = (
  */
 export const MODULE_ACTION_PERMISSIONS: Record<string, Permission[]> = {
   dashboard: ['view_dashboard', 'export_dashboard'],
+  morning_five: ['view_morning_five', 'view_financial_kpis', 'manage_expense_data', 'manage_review_integrations'],
   operations: ['view_operations'],
   reservations: [
     'view_reservations', 
@@ -1092,9 +1115,9 @@ const DEPARTMENT_ALLOWED_MODULES: Record<string, string[]> = {
   'maintenance / engineering': ['maintenance', 'room_status', 'tasks'],
   'maintenance': ['maintenance', 'room_status', 'tasks'],
   'engineering': ['maintenance', 'room_status', 'tasks'],
-  'finance & accounting': ['dashboard', 'finance', 'debt_ledger', 'house_accounts', 'reports', 'dss_report', 'audits', 'corporate', 'rates', 'activity_logs'],
-  'finance': ['dashboard', 'finance', 'debt_ledger', 'house_accounts', 'reports', 'dss_report', 'audits', 'corporate', 'rates', 'activity_logs'],
-  'accounting': ['dashboard', 'finance', 'debt_ledger', 'house_accounts', 'reports', 'dss_report', 'audits', 'corporate', 'rates', 'activity_logs'],
+  'finance & accounting': ['dashboard', 'morning_five', 'finance', 'debt_ledger', 'house_accounts', 'reports', 'dss_report', 'audits', 'corporate', 'rates', 'activity_logs'],
+  'finance': ['dashboard', 'morning_five', 'finance', 'debt_ledger', 'house_accounts', 'reports', 'dss_report', 'audits', 'corporate', 'rates', 'activity_logs'],
+  'accounting': ['dashboard', 'morning_five', 'finance', 'debt_ledger', 'house_accounts', 'reports', 'dss_report', 'audits', 'corporate', 'rates', 'activity_logs'],
   'sales & marketing': ['dashboard', 'reservations', 'guests', 'loyalty', 'promotions', 'rates', 'corporate', 'reports', 'dss_report'],
   'sales': ['dashboard', 'reservations', 'guests', 'loyalty', 'promotions', 'rates', 'corporate', 'reports', 'dss_report'],
   'human resources': ['dashboard', 'staff', 'activity_logs', 'tasks'],

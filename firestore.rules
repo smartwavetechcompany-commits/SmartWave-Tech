@@ -297,6 +297,24 @@ service cloud.firestore {
       );
     }
 
+    function hasMorningFivePermission(hotelId, perm) {
+      let data = getUserData();
+      let roleId = data != null ? data.get('customRoleId', '') : '';
+      let hasCustomRoleDoc = roleId is string && roleId != '' && exists(/databases/$(database)/documents/hotels/$(hotelId)/customRoles/$(roleId));
+      return isAuthenticated() && (
+        isSuperAdmin() ||
+        isStrictHotelAdminOf(hotelId) ||
+        (sameHotel(hotelId) && data != null &&
+         data.role != "guest" && data.role != "corporate" &&
+         data.get('status', 'active') != "suspended" &&
+         data.get('status', 'active') != "inactive" && (
+          hasCustomRoleDoc
+            ? customRoleHasPermission(hotelId, roleId, perm)
+            : (data.get('permissions', []) is list && data.get('permissions', []).hasAny([perm, 'all']))
+        ))
+      );
+    }
+
     function canManagePromotions(hotelId) {
       let data = getUserData();
       let roleId = data != null ? data.get('customRoleId', '') : '';
@@ -796,9 +814,47 @@ service cloud.firestore {
         allow delete: if isStrictHotelAdminOf(hotelId);
       }
 
+      // Morning Five KPI Snapshots (Server/Admin read-only analytics cache; never exposed without permission)
+      match /kpiSnapshots/{snapId} {
+        allow read: if hasMorningFivePermission(hotelId, 'view_morning_five');
+        allow create, update: if isSuperAdmin() || isStrictHotelAdminOf(hotelId) || hasMorningFivePermission(hotelId, 'view_morning_five');
+        allow delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId);
+      }
+
+      // Out-of-Order / Room Blocking History (Append-only operational history for accurate rooms available)
+      match /oooHistory/{entryId} {
+        allow read: if isSuperAdmin() || isStaffOf(hotelId) || isHotelAdminUID(hotelId);
+        allow create: if isSuperAdmin() || isStaffOf(hotelId) || isHotelAdminUID(hotelId);
+        allow update, delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId);
+      }
+
+      // Additive Operating Expense Entries for MTD GOP % (fail-closed)
+      match /expenseEntries/{entryId} {
+        allow read: if hasMorningFivePermission(hotelId, 'view_financial_kpis') || hasMorningFivePermission(hotelId, 'manage_expense_data');
+        allow create, update, delete: if hasMorningFivePermission(hotelId, 'manage_expense_data');
+      }
+
+      // Aggregate Review Platform Scores (no guest PII; manual or synced)
+      match /reviewMetrics/{metricId} {
+        allow read: if hasMorningFivePermission(hotelId, 'view_morning_five');
+        allow create, update, delete: if hasMorningFivePermission(hotelId, 'manage_review_integrations');
+      }
+
+      // Review Platform Integration Config (non-secret Place IDs / handles only; secrets stay in server env)
+      match /reviewIntegrations/{integrationId} {
+        allow read: if hasMorningFivePermission(hotelId, 'view_morning_five') || hasMorningFivePermission(hotelId, 'manage_review_integrations');
+        allow create, update, delete: if hasMorningFivePermission(hotelId, 'manage_review_integrations');
+      }
+
+      // Competitor Set Benchmarks (MPI, ARI, RGI — optional)
+      match /competitorBenchmarks/{benchId} {
+        allow read: if hasMorningFivePermission(hotelId, 'view_morning_five');
+        allow create, update, delete: if hasMorningFivePermission(hotelId, 'manage_expense_data') || hasMorningFivePermission(hotelId, 'view_financial_kpis');
+      }
+
       // Recursive subcollections (Reservations, Housekeeping, Staff, etc. — strict tenant isolation)
       match /{subcol}/{docPath=**} {
-        allow read, create, update, delete: if !(subcol in ['loyaltyAccounts', 'loyaltyTransactions', 'dailyOpsReportConfig', 'dailyOpsReportRuns', 'city_ledger_invoices']) && (
+        allow read, create, update, delete: if !(subcol in ['loyaltyAccounts', 'loyaltyTransactions', 'dailyOpsReportConfig', 'dailyOpsReportRuns', 'city_ledger_invoices', 'kpiSnapshots', 'oooHistory', 'expenseEntries', 'reviewMetrics', 'reviewIntegrations', 'competitorBenchmarks']) && (
           isSuperAdmin() || isStaffOf(hotelId) || isHotelAdminUID(hotelId)
         );
       }

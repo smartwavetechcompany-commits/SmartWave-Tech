@@ -1904,4 +1904,83 @@ export interface LoyaltyTransaction {
   createdAt: string;
 }
 
+// --- MORNING FIVE ADDITIVE TYPES (K3 - Read-Only Analytics & Additive Storage) ---
 
+export interface OooHistoryEntry {
+  id?: string;
+  hotelId: string;
+  roomId: string;
+  roomNumber?: string;
+  action: 'blocked' | 'unblocked' | 'status_ooo_started' | 'status_ooo_ended';
+  reason?: string;
+  status?: string;
+  previousStatus?: string;
+  blockingId?: string;
+  startDate: string; // YYYY-MM-DD
+  endDate?: string;  // YYYY-MM-DD
+  effectiveEndDate?: string; // YYYY-MM-DD when unblocked/cleared early
+  timestamp: string;
+  actorUid?: string;
+  actorName?: string;
+}
+
+export type UsaliExpenseGroup = 'departmental' | 'undistributed';
+
+export interface MorningFiveExpenseEntry {
+  id: string;
+  hotelId: string;
+  month: string; // YYYY-MM
+  date: string;  // YYYY-MM-DD
+  category: string;
+  usaliGroup: UsaliExpenseGroup;
+  department?: string;
+  amount: number; // 2dp positive naira
+  description: string;
+  excludedFromGop?: boolean; // true for income tax, interest, depreciation, rent/debt service
+  source: 'manual' | 'csv_import';
+  createdBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type ReviewPlatformId = 'google' | 'booking_com' | 'expedia' | 'tripadvisor';
+
+export interface ReviewPlatformMetric {
+  id: string; // platform id e.g. 'google'
+  hotelId: string;
+  platform: ReviewPlatformId;
+  platformLabel: string;
+  ratingRaw: number;
+  scaleMax: 5 | 10;
+  reviewCount: number;
+  previousRatingRaw?: number;
+  sourceType: 'api' | 'manual';
+  lastSyncedAt: string;
+  updatedBy?: string;
+}
+
+export interface ReviewIntegrationConfig {
+  id: string; // platform id
+  hotelId: string;
+  platform: ReviewPlatformId;
+  platformLabel: string;
+  enabled: boolean;
+  externalPropertyId?: string; // Place ID / Location ID / Hotel ID (non-secret)
+  syncStatus?: 'idle' | 'ok' | 'error' | 'not_configured';
+  lastSyncError?: string;
+  lastSyncedAt?: string;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface CompetitorBenchmark {
+  id: string; // YYYY-MM-DD or YYYY-MM
+  hotelId: string;
+  periodDate: string; // YYYY-MM-DD or YYYY-MM
+  compOccupancyPct: number;
+  compAdr: number;
+  compRevpar: number;
+  compSetName?: string;
+  updatedAt: string;
+  updatedBy?: string;
+}

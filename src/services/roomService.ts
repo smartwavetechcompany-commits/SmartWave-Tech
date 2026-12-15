@@ -57,18 +57,74 @@ export const roomService = {
         console.error("Failed to update room status for blocking:", statusError);
       }
     }
+
+    // Additive OOO History log (K3) — read-only analytics trail; never blocks existing operation
+    try {
+      const oooRef = collection(db, 'hotels', hotelId, 'oooHistory');
+      await database.safeAdd(oooRef as any, {
+        hotelId,
+        roomId: blocking.roomId,
+        action: 'blocked',
+        reason: blocking.reason || 'out_of_order',
+        blockingId: docRef.id,
+        startDate: blocking.startDate,
+        endDate: blocking.endDate,
+        timestamp: new Date().toISOString(),
+      }, {
+        hotelId,
+        module: 'Rooms',
+        action: 'LOG_OOO_HISTORY',
+        details: `Logged OOO block history for room ${blocking.roomId} (${blocking.startDate} to ${blocking.endDate})`
+      });
+    } catch {
+      // Fail silently on analytics trail so existing blocking flow is 100% preserved
+    }
     
     return docRef.id;
   },
 
   async unblockRoom(hotelId: string, blockingId: string, roomId: string) {
     const blockingRef = doc(db, 'hotels', hotelId, 'room_blockings', blockingId);
+    let priorBlocking: Partial<RoomBlocking> | null = null;
+    try {
+      const snap = await getDoc(blockingRef);
+      if (snap.exists()) {
+        priorBlocking = snap.data() as Partial<RoomBlocking>;
+      }
+    } catch {
+      // Ignore read failures before delete
+    }
+
     await database.safeDelete(blockingRef, {
       hotelId,
       module: 'Rooms',
       action: 'DELETE_BLOCKING',
       details: `Removed/Deleted blocking record for room ${roomId}`
     });
+
+    // Additive OOO History log (K3) preserving exact historical end date before deletion
+    try {
+      const oooRef = collection(db, 'hotels', hotelId, 'oooHistory');
+      const todayStr = new Date().toISOString().split('T')[0];
+      await database.safeAdd(oooRef as any, {
+        hotelId,
+        roomId,
+        action: 'unblocked',
+        reason: priorBlocking?.reason || 'released',
+        blockingId,
+        startDate: priorBlocking?.startDate || todayStr,
+        endDate: priorBlocking?.endDate || todayStr,
+        effectiveEndDate: todayStr,
+        timestamp: new Date().toISOString(),
+      }, {
+        hotelId,
+        module: 'Rooms',
+        action: 'LOG_OOO_HISTORY',
+        details: `Logged OOO unblock history for room ${roomId}`
+      });
+    } catch {
+      // Never impact unblock flow
+    }
     
     // Reset room status to dirty so it needs cleaning before booking
     try {
