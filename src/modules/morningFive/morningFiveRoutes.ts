@@ -28,14 +28,17 @@ import type { ReviewPlatformId } from '../../types.ts';
 import type { MorningFivePeriodPreset } from './morningFiveTypes.ts';
 import {
   deleteExpenseEntry,
+  deleteReviewCredentials,
   getMorningFiveEmailConfig,
   getOrComputeMorningFiveSnapshot,
   importExpenseEntriesBatch,
   runMorningFiveNightlyCronSweep,
+  sanitizeReviewIntegrationConfig,
   saveMorningFiveEmailConfig,
   saveReviewIntegration,
   sendMorningFiveTestEmail,
   syncReviewPlatformOfficial,
+  testReviewIntegrationConnection,
   upsertCompetitorBenchmark,
   upsertExpenseEntry,
   upsertManualReviewMetric,
@@ -83,6 +86,41 @@ function timingSafeSecretMatch(provided: string, expected: string): boolean {
 const VALID_PRESETS = new Set<MorningFivePeriodPreset>(['yesterday', 'today', 'last7', 'mtd', 'custom']);
 const VALID_PLATFORMS = new Set<ReviewPlatformId>(['google', 'booking_com', 'expedia', 'tripadvisor']);
 
+export function resolveAuthoritativeTenantCheck(params: {
+  caller: VerifiedCaller;
+  requestedHotelId: string;
+  bodyHotelId?: unknown;
+}): { ok: boolean; hotelId?: string; status?: number; error?: string } {
+  const { caller, requestedHotelId, bodyHotelId } = params;
+  const hotelId = String(requestedHotelId || '').trim();
+  if (!hotelId || !isSafeIdentifier(hotelId) || hotelId === 'system') {
+    return { ok: false, status: 400, error: 'Valid hotelId is required.' };
+  }
+
+  if (typeof bodyHotelId === 'string' && bodyHotelId.trim() && bodyHotelId.trim() !== hotelId) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Forbidden: Payload hotelId does not match authenticated hotel context.',
+    };
+  }
+
+  if (!isSuperAdminCaller(caller)) {
+    const authTenantHotelId = String(caller.profile?.hotelId || caller.profile?.hotel_id || '').trim();
+    if (
+      !authTenantHotelId ||
+      !isSafeIdentifier(authTenantHotelId) ||
+      authTenantHotelId !== hotelId ||
+      !callerBelongsToHotel(caller, authTenantHotelId)
+    ) {
+      return { ok: false, status: 403, error: 'Forbidden: Cross-tenant hotel access denied.' };
+    }
+    return { ok: true, hotelId: authTenantHotelId };
+  }
+
+  return { ok: true, hotelId };
+}
+
 export function mountMorningFiveRoutes(app: express.Express, deps: MorningFiveRoutesDeps): void {
   const { requireAuth } = deps;
 
@@ -101,16 +139,16 @@ export function mountMorningFiveRoutes(app: express.Express, deps: MorningFiveRo
     const caller = await requireAuth(req, res);
     if (!caller) return null;
 
-    const hotelId = String(req.params.hotelId || '').trim();
-    if (!hotelId || !isSafeIdentifier(hotelId)) {
-      res.status(400).json({ ok: false, error: 'Valid hotelId is required.' });
+    const tenantCheck = resolveAuthoritativeTenantCheck({
+      caller,
+      requestedHotelId: String(req.params.hotelId || ''),
+      bodyHotelId: req.body?.hotelId ?? req.body?.expectedHotelId,
+    });
+    if (!tenantCheck.ok || !tenantCheck.hotelId) {
+      res.status(tenantCheck.status || 403).json({ ok: false, error: tenantCheck.error || 'Forbidden.' });
       return null;
     }
-
-    if (!isSuperAdminCaller(caller) && !callerBelongsToHotel(caller, hotelId)) {
-      res.status(403).json({ ok: false, error: 'Forbidden: Cross-tenant hotel access denied.' });
-      return null;
-    }
+    const hotelId = tenantCheck.hotelId;
 
     const customRoles = await resolveCallerCustomRoles(caller, hotelId);
     const hasRequired = callerHasAnyPermission(caller, requiredPermissions, hotelId, customRoles);
@@ -361,6 +399,11 @@ export function mountMorningFiveRoutes(app: express.Express, deps: MorningFiveRo
       const ctx = await requireHotelMorningFiveAuth(req, res, ['manage_review_integrations']);
       if (!ctx) return;
 
+      const rate = kpiWriteLimiter.check(`m5:revint:${ctx.caller.uid}`, 20, 60_000);
+      if (!rate.allowed) {
+        return res.status(429).json({ ok: false, error: 'Too many credential updates. Please wait.' });
+      }
+
       const platform = String(req.body?.platform || '').trim() as ReviewPlatformId;
       if (!VALID_PLATFORMS.has(platform)) {
         return res.status(400).json({ ok: false, error: 'Unsupported review platform.' });
@@ -372,18 +415,63 @@ export function mountMorningFiveRoutes(app: express.Express, deps: MorningFiveRo
         enabled: Boolean(req.body?.enabled),
         externalPropertyId: req.body?.externalPropertyId,
         placeOrPropertyId: req.body?.placeOrPropertyId,
+        apiKey: typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined,
         actor: ctx.caller.email || ctx.caller.uid,
         bearerToken: ctx.caller.idToken,
       });
 
       if (!result.ok) {
-        return res.status(400).json({ ok: false, error: result.error || 'Failed to save integration config.' });
+        return res
+          .status(result.status || 400)
+          .json({ ok: false, error: result.error || 'Failed to save integration config.' });
       }
-      return res.json({ ok: true, config: result.config });
+      return res.json({ ok: true, config: sanitizeReviewIntegrationConfig(result.config) });
     } catch (err) {
       return res
         .status(500)
         .json({ ok: false, error: sanitizeErrorForClient(err, 'Failed to save review integration settings.') });
+    }
+  });
+
+  app.post('/api/morning-five/:hotelId/reviews/test', async (req, res) => {
+    try {
+      const ctx = await requireHotelMorningFiveAuth(req, res, ['manage_review_integrations']);
+      if (!ctx) return;
+
+      const rate = kpiWriteLimiter.check(`m5:revtest:${ctx.caller.uid}`, 15, 60_000);
+      if (!rate.allowed) {
+        return res.status(429).json({ ok: false, error: 'Too many test requests. Please wait.' });
+      }
+
+      const platform = String(req.body?.platform || '').trim() as ReviewPlatformId;
+      if (!VALID_PLATFORMS.has(platform)) {
+        return res.status(400).json({ ok: false, error: 'Unsupported review platform.' });
+      }
+
+      const result = await testReviewIntegrationConnection({
+        hotelId: ctx.hotelId,
+        platform,
+        placeOrPropertyIdOverride:
+          typeof req.body?.externalPropertyId === 'string'
+            ? req.body.externalPropertyId
+            : typeof req.body?.placeOrPropertyId === 'string'
+              ? req.body.placeOrPropertyId
+              : undefined,
+        apiKeyOverride: typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined,
+        actor: ctx.caller.email || ctx.caller.uid,
+        bearerToken: ctx.caller.idToken,
+      });
+
+      if (!result.ok) {
+        return res
+          .status(result.status || 400)
+          .json({ ok: false, error: result.error || 'Connection test failed.' });
+      }
+      return res.json({ ok: true, details: result.details });
+    } catch (err) {
+      return res
+        .status(500)
+        .json({ ok: false, error: sanitizeErrorForClient(err, 'Failed to test API connection.') });
     }
   });
 
@@ -411,6 +499,7 @@ export function mountMorningFiveRoutes(app: express.Express, deps: MorningFiveRo
             : typeof req.body?.placeOrPropertyId === 'string'
               ? req.body.placeOrPropertyId
               : undefined,
+        apiKeyOverride: typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined,
         actor: ctx.caller.email || ctx.caller.uid,
         bearerToken: ctx.caller.idToken,
       });
@@ -420,11 +509,45 @@ export function mountMorningFiveRoutes(app: express.Express, deps: MorningFiveRo
           .status(result.status || 400)
           .json({ ok: false, error: result.error || 'Review sync failed.' });
       }
-      return res.json({ ok: true, metric: result.metric });
+      return res.json({
+        ok: true,
+        metric: result.metric,
+        config: sanitizeReviewIntegrationConfig(result.config),
+      });
     } catch (err) {
       return res
         .status(500)
         .json({ ok: false, error: sanitizeErrorForClient(err, 'Failed to sync reviews from official API.') });
+    }
+  });
+
+  app.delete('/api/morning-five/:hotelId/reviews/credentials/:platform', async (req, res) => {
+    try {
+      const ctx = await requireHotelMorningFiveAuth(req, res, ['manage_review_integrations']);
+      if (!ctx) return;
+
+      const platform = String(req.params.platform || '').trim() as ReviewPlatformId;
+      if (!VALID_PLATFORMS.has(platform)) {
+        return res.status(400).json({ ok: false, error: 'Unsupported review platform.' });
+      }
+
+      const result = await deleteReviewCredentials({
+        hotelId: ctx.hotelId,
+        platform,
+        actor: ctx.caller.email || ctx.caller.uid,
+        bearerToken: ctx.caller.idToken,
+      });
+
+      if (!result.ok) {
+        return res
+          .status(result.status || 400)
+          .json({ ok: false, error: result.error || 'Failed to remove credentials.' });
+      }
+      return res.json({ ok: true, config: sanitizeReviewIntegrationConfig(result.config) });
+    } catch (err) {
+      return res
+        .status(500)
+        .json({ ok: false, error: sanitizeErrorForClient(err, 'Failed to remove stored API credentials.') });
     }
   });
 

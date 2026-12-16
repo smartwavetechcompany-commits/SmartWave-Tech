@@ -5,8 +5,12 @@
  * - Strictly READ-ONLY against PMS transactional collections (`reservations`, `ledger`, `rooms`, `room_blockings`, `room_types`)
  * - Immutable closed-day snapshot caching under `hotels/{hotelId}/kpiSnapshots/{businessDate}`
  * - Server-side financial redaction (`redactSnapshotFinancials`) when caller lacks `view_financial_kpis`
- * - Official API-only review connectors (Google Places API v1, TripAdvisor Content API v1) using
- *   server environment secrets ONLY (`GOOGLE_PLACES_API_KEY`, `TRIPADVISOR_API_KEY`); zero scraping, zero guest PII
+ * - Official API-only review connectors:
+ *   - Google Places API (New) uses per-hotel AES-256-GCM encrypted API keys stored under
+ *     `hotels/{hotelId}/reviewIntegrationSecrets/google` (zero global GOOGLE_PLACES_API_KEY fallback,
+ *     zero plaintext key exposure to browser/client Firestore listeners)
+ *   - TripAdvisor Content API v1 (optional server env secret)
+ *   - Zero scraping, zero guest PII; stores aggregate rating & userRatingCount only
  * - USALI operating expense CRUD & CSV import (`hotels/{hotelId}/expenseEntries`)
  * - Competitor set benchmark management (`hotels/{hotelId}/competitorBenchmarks`)
  * - Gated executive Morning Five email digest (`MORNING_FIVE_EMAIL_ENABLED` defaults to false; zero guest PII)
@@ -50,6 +54,11 @@ import type {
   MorningFivePeriodPreset,
   MorningFiveSnapshot,
 } from './morningFiveTypes.ts';
+import {
+  decryptTenantApiKey,
+  encryptTenantApiKey,
+  validateApiKeyInput,
+} from './reviewCredentialsCrypto.ts';
 
 const REVIEW_PLATFORM_LABELS: Record<ReviewPlatformId, string> = {
   google: 'Google',
@@ -57,6 +66,46 @@ const REVIEW_PLATFORM_LABELS: Record<ReviewPlatformId, string> = {
   expedia: 'Expedia',
   tripadvisor: 'TripAdvisor',
 };
+
+export interface ReviewIntegrationOpsStorage {
+  readDoc: (docPath: string, bearerToken?: string) => Promise<(Record<string, any> & { id: string }) | null>;
+  writeDoc: (docPath: string, data: Record<string, any>, bearerToken?: string) => Promise<{ ok: boolean; error?: string }>;
+  deleteDocPath: (docPath: string, bearerToken?: string) => Promise<{ ok: boolean; error?: string }>;
+  fetchFn?: typeof fetch;
+}
+
+export function sanitizeReviewIntegrationConfig(
+  raw: Record<string, any> | null | undefined
+): ReviewIntegrationConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const platform = String(raw.platform || raw.id || '').trim() as ReviewPlatformId;
+  if (!REVIEW_PLATFORM_LABELS[platform]) return null;
+  const hasApiKey = Boolean(raw.hasApiKey && raw.maskedApiKey);
+  return {
+    id: String(raw.id || platform),
+    hotelId: String(raw.hotelId || ''),
+    platform,
+    platformLabel: String(raw.platformLabel || REVIEW_PLATFORM_LABELS[platform]),
+    enabled: Boolean(raw.enabled),
+    externalPropertyId:
+      typeof raw.externalPropertyId === 'string' && raw.externalPropertyId.trim()
+        ? raw.externalPropertyId.trim()
+        : typeof raw.placeOrPropertyId === 'string' && raw.placeOrPropertyId.trim()
+          ? raw.placeOrPropertyId.trim()
+          : undefined,
+    hasApiKey,
+    maskedApiKey:
+      hasApiKey && typeof raw.maskedApiKey === 'string' && raw.maskedApiKey.trim()
+        ? raw.maskedApiKey.trim()
+        : undefined,
+    syncStatus: raw.syncStatus || 'not_configured',
+    lastSyncError: typeof raw.lastSyncError === 'string' ? raw.lastSyncError : undefined,
+    lastSyncedAt: typeof raw.lastSyncedAt === 'string' ? raw.lastSyncedAt : undefined,
+    lastTestedAt: typeof raw.lastTestedAt === 'string' ? raw.lastTestedAt : undefined,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+    updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : undefined,
+  };
+}
 
 let cachedAdminDb: any | null | undefined = undefined;
 
@@ -307,7 +356,9 @@ export async function loadHotelMorningFiveDatasets(
     oooHistory: oooRaw as unknown as OooHistoryEntry[],
     expenseEntries: expensesRaw as unknown as MorningFiveExpenseEntry[],
     reviewMetrics: reviewsRaw as unknown as ReviewPlatformMetric[],
-    reviewIntegrations: integrationsRaw as unknown as ReviewIntegrationConfig[],
+    reviewIntegrations: (integrationsRaw || [])
+      .map((item) => sanitizeReviewIntegrationConfig(item))
+      .filter((cfg): cfg is ReviewIntegrationConfig => cfg !== null),
     competitorBenchmarks: benchmarksRaw as unknown as CompetitorBenchmark[],
   };
 }
@@ -559,106 +610,528 @@ export async function upsertManualReviewMetric(params: {
   return { ok: true, metric };
 }
 
-export async function saveReviewIntegration(params: {
-  hotelId: string;
-  platform: ReviewPlatformId;
-  enabled: boolean;
-  externalPropertyId?: string;
-  placeOrPropertyId?: string;
-  actor: string;
-  bearerToken?: string;
-}): Promise<{ ok: boolean; config?: ReviewIntegrationConfig; error?: string }> {
-  const { hotelId, platform, enabled, externalPropertyId, placeOrPropertyId, actor, bearerToken } =
-    params;
-  if (!REVIEW_PLATFORM_LABELS[platform]) {
-    return { ok: false, error: 'Unsupported review platform.' };
-  }
+function resolveIntegrationStorage(storageOverride?: ReviewIntegrationOpsStorage) {
+  return {
+    readDoc: storageOverride?.readDoc || readDoc,
+    writeDoc: storageOverride?.writeDoc || writeDoc,
+    deleteDocPath: storageOverride?.deleteDocPath || deleteDocPath,
+    fetchFn: storageOverride?.fetchFn || globalThis.fetch,
+  };
+}
 
-  const cleanId = String(externalPropertyId || placeOrPropertyId || '').trim().slice(0, 180);
-  if (cleanId && !/^[A-Za-z0-9_.\-/:]+$/.test(cleanId)) {
+function validatePlaceOrPropertyId(
+  platform: ReviewPlatformId,
+  rawId: string
+): { ok: boolean; value?: string; error?: string } {
+  const cleanId = String(rawId || '').trim().slice(0, 180);
+  if (!cleanId) {
+    return {
+      ok: false,
+      error:
+        platform === 'google'
+          ? 'Google Place ID is required.'
+          : `${REVIEW_PLATFORM_LABELS[platform]} Place / Property ID is required.`,
+    };
+  }
+  if (platform === 'google') {
+    if (!/^[A-Za-z0-9_-]{6,180}$/.test(cleanId)) {
+      return { ok: false, error: 'Invalid Google Place ID format.' };
+    }
+    return { ok: true, value: cleanId };
+  }
+  if (platform === 'tripadvisor') {
+    if (!/^\d{2,20}$/.test(cleanId)) {
+      return { ok: false, error: 'Invalid TripAdvisor Location ID (expected numeric ID).' };
+    }
+    return { ok: true, value: cleanId };
+  }
+  if (!/^[A-Za-z0-9_.\-/:]+$/.test(cleanId)) {
     return { ok: false, error: 'Place or Property ID contains invalid characters.' };
   }
+  return { ok: true, value: cleanId };
+}
 
+async function fetchGooglePlacesAggregate(params: {
+  placeId: string;
+  apiKey: string;
+  fetchFn: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  placeId?: string;
+  rating?: number;
+  reviewCount?: number;
+  status?: number;
+  error?: string;
+}> {
+  const { placeId, apiKey, fetchFn } = params;
+  const idCheck = validatePlaceOrPropertyId('google', placeId);
+  if (!idCheck.ok || !idCheck.value) {
+    return { ok: false, status: 400, error: idCheck.error || 'Invalid Google Place ID.' };
+  }
+
+  let resp: Response;
+  try {
+    resp = await fetchFn(`https://places.googleapis.com/v1/places/${encodeURIComponent(idCheck.value)}`, {
+      method: 'GET',
+      headers: {
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask': 'id,rating,userRatingCount',
+      },
+    });
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      error: 'Unable to reach Google Places API (New). Verify server internet access and try again.',
+    };
+  }
+
+  if (!resp.ok) {
+    const errBody = (await resp.json().catch(() => null)) as {
+      error?: { message?: string; status?: string };
+    } | null;
+    const rawMsg =
+      typeof errBody?.error?.message === 'string'
+        ? errBody.error.message.split(apiKey).join('[REDACTED]').slice(0, 180)
+        : '';
+    return {
+      ok: false,
+      status: resp.status === 400 || resp.status === 403 || resp.status === 404 ? 400 : 502,
+      error: rawMsg
+        ? `Google Places API (New) rejected request (${resp.status}): ${rawMsg}`
+        : `Google Places API (New) returned status ${resp.status}. Verify this hotel's Place ID, API key, and Places API (New) billing/quota.`,
+    };
+  }
+
+  const json = (await resp.json().catch(() => null)) as {
+    id?: string;
+    rating?: number;
+    userRatingCount?: number;
+  } | null;
+  const rating = Number(json?.rating);
+  const count = Math.floor(Number(json?.userRatingCount ?? 0));
+  if (!Number.isFinite(rating) || rating < 0 || rating > 5) {
+    return {
+      ok: false,
+      status: 502,
+      error: 'Google Places API (New) response did not include a valid aggregate rating.',
+    };
+  }
+
+  return {
+    ok: true,
+    placeId: typeof json?.id === 'string' && json.id.trim() ? json.id.trim() : idCheck.value,
+    rating: roundHalfUp(rating, 2),
+    reviewCount: Math.max(0, Number.isFinite(count) ? count : 0),
+  };
+}
+
+export async function saveReviewIntegration(
+  params: {
+    hotelId: string;
+    platform: ReviewPlatformId;
+    enabled: boolean;
+    externalPropertyId?: string;
+    placeOrPropertyId?: string;
+    apiKey?: string;
+    actor: string;
+    bearerToken?: string;
+  },
+  storageOverride?: ReviewIntegrationOpsStorage
+): Promise<{ ok: boolean; config?: ReviewIntegrationConfig; status?: number; error?: string }> {
+  const { hotelId, platform, enabled, externalPropertyId, placeOrPropertyId, apiKey, actor, bearerToken } =
+    params;
+  if (!REVIEW_PLATFORM_LABELS[platform]) {
+    return { ok: false, status: 400, error: 'Unsupported review platform.' };
+  }
+  if (!isSafeIdentifier(hotelId) || hotelId === 'system') {
+    return { ok: false, status: 400, error: 'Valid hotelId is required.' };
+  }
+
+  const io = resolveIntegrationStorage(storageOverride);
+  const hotelDoc = await io.readDoc(`hotels/${hotelId}`, bearerToken).catch(() => null);
+  if (!hotelDoc) {
+    return { ok: false, status: 404, error: 'Hotel not found.' };
+  }
+
+  const rawId = String(externalPropertyId || placeOrPropertyId || '').trim().slice(0, 180);
+  if (rawId) {
+    const idCheck = validatePlaceOrPropertyId(platform, rawId);
+    if (!idCheck.ok) {
+      return { ok: false, status: 400, error: idCheck.error };
+    }
+  }
+
+  const existingCfgRaw = await io.readDoc(`hotels/${hotelId}/reviewIntegrations/${platform}`, bearerToken).catch(() => null);
+  const existingCfg = sanitizeReviewIntegrationConfig(existingCfgRaw);
+  const existingSecret = await io.readDoc(`hotels/${hotelId}/reviewIntegrationSecrets/${platform}`, bearerToken).catch(() => null);
+
+  let hasApiKey = Boolean(existingSecret?.ciphertext && existingCfg?.maskedApiKey);
+  let maskedApiKey = hasApiKey ? existingCfg?.maskedApiKey : undefined;
+
+  const trimmedNewKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (trimmedNewKey) {
+    const keyValidation = validateApiKeyInput(trimmedNewKey);
+    if (!keyValidation.ok || !keyValidation.value) {
+      return { ok: false, status: 400, error: keyValidation.error || 'Invalid Google Places API key.' };
+    }
+
+    const envelope = encryptTenantApiKey({
+      plaintextKey: keyValidation.value,
+      hotelId,
+      platform,
+      actor,
+    });
+    const secretWrite = await io.writeDoc(
+      `hotels/${hotelId}/reviewIntegrationSecrets/${platform}`,
+      envelope,
+      bearerToken
+    );
+    if (!secretWrite.ok) {
+      return { ok: false, status: 500, error: secretWrite.error || 'Failed to store encrypted API credentials.' };
+    }
+    hasApiKey = true;
+    maskedApiKey = envelope.maskedApiKey;
+  }
+
+  const nowIso = new Date().toISOString();
   const cfg: ReviewIntegrationConfig = {
     id: platform,
     hotelId,
     platform,
     platformLabel: REVIEW_PLATFORM_LABELS[platform],
-    enabled: Boolean(enabled),
-    externalPropertyId: cleanId || undefined,
-    syncStatus: cleanId ? 'idle' : 'not_configured',
-    updatedAt: new Date().toISOString(),
+    enabled: Boolean(enabled && (rawId || hasApiKey)),
+    externalPropertyId: rawId || undefined,
+    hasApiKey,
+    maskedApiKey,
+    syncStatus: rawId
+      ? existingCfg?.syncStatus === 'ok'
+        ? 'ok'
+        : 'idle'
+      : 'not_configured',
+    lastSyncedAt: existingCfg?.lastSyncedAt,
+    lastTestedAt: existingCfg?.lastTestedAt,
+    updatedAt: nowIso,
     updatedBy: actor,
   };
 
-  const wr = await writeDoc(`hotels/${hotelId}/reviewIntegrations/${platform}`, cfg, bearerToken);
-  if (!wr.ok) return { ok: false, error: wr.error || 'Failed to save review integration settings.' };
-  return { ok: true, config: cfg };
+  const wr = await io.writeDoc(`hotels/${hotelId}/reviewIntegrations/${platform}`, cfg, bearerToken);
+  if (!wr.ok) return { ok: false, status: 500, error: wr.error || 'Failed to save review integration settings.' };
+  const safeCfg = sanitizeReviewIntegrationConfig(cfg) || cfg;
+  return { ok: true, config: safeCfg };
+}
+
+export async function testReviewIntegrationConnection(
+  params: {
+    hotelId: string;
+    platform: ReviewPlatformId;
+    placeOrPropertyIdOverride?: string;
+    apiKeyOverride?: string;
+    actor: string;
+    bearerToken?: string;
+  },
+  storageOverride?: ReviewIntegrationOpsStorage
+): Promise<{
+  ok: boolean;
+  status?: number;
+  error?: string;
+  details?: {
+    platform: ReviewPlatformId;
+    placeId: string;
+    rating: number;
+    reviewCount: number;
+    testedAt: string;
+  };
+}> {
+  const { hotelId, platform, placeOrPropertyIdOverride, apiKeyOverride, actor, bearerToken } = params;
+  if (!REVIEW_PLATFORM_LABELS[platform]) {
+    return { ok: false, status: 400, error: 'Unsupported review platform.' };
+  }
+  if (!isSafeIdentifier(hotelId) || hotelId === 'system') {
+    return { ok: false, status: 400, error: 'Valid hotelId is required.' };
+  }
+
+  const io = resolveIntegrationStorage(storageOverride);
+  const hotelDoc = await io.readDoc(`hotels/${hotelId}`, bearerToken).catch(() => null);
+  if (!hotelDoc) {
+    return { ok: false, status: 404, error: 'Hotel not found.' };
+  }
+
+  if (platform !== 'google') {
+    return {
+      ok: false,
+      status: 501,
+      error: `Connection testing is currently supported for Google Places API (New).`,
+    };
+  }
+
+  const existingCfgRaw = await io.readDoc(`hotels/${hotelId}/reviewIntegrations/${platform}`, bearerToken).catch(() => null);
+  const existingCfg = sanitizeReviewIntegrationConfig(existingCfgRaw);
+  const targetId = String(placeOrPropertyIdOverride || existingCfg?.externalPropertyId || '').trim();
+  const idCheck = validatePlaceOrPropertyId('google', targetId);
+  if (!idCheck.ok || !idCheck.value) {
+    return { ok: false, status: 400, error: idCheck.error || 'Invalid Google Place ID.' };
+  }
+
+  let effectiveApiKey = '';
+  const trimmedKeyOverride = typeof apiKeyOverride === 'string' ? apiKeyOverride.trim() : '';
+  if (trimmedKeyOverride) {
+    const keyValidation = validateApiKeyInput(trimmedKeyOverride);
+    if (!keyValidation.ok || !keyValidation.value) {
+      return { ok: false, status: 400, error: keyValidation.error || 'Invalid Google Places API key.' };
+    }
+    effectiveApiKey = keyValidation.value;
+  } else {
+    const secretDoc = await io.readDoc(`hotels/${hotelId}/reviewIntegrationSecrets/google`, bearerToken).catch(() => null);
+    if (!secretDoc) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Google Places API key is not configured for this hotel yet. Please enter your API key.',
+      };
+    }
+    try {
+      effectiveApiKey = decryptTenantApiKey({ envelope: secretDoc, hotelId, platform: 'google' });
+    } catch {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Stored API credentials could not be verified for this hotel. Please re-enter and save your API key.',
+      };
+    }
+  }
+
+  const apiRes = await fetchGooglePlacesAggregate({
+    placeId: idCheck.value,
+    apiKey: effectiveApiKey,
+    fetchFn: io.fetchFn,
+  });
+  if (!apiRes.ok) {
+    return { ok: false, status: apiRes.status || 502, error: apiRes.error || 'Connection test failed.' };
+  }
+
+  const testedAt = new Date().toISOString();
+  if (existingCfg) {
+    await io.writeDoc(
+      `hotels/${hotelId}/reviewIntegrations/google`,
+      {
+        ...existingCfg,
+        lastTestedAt: testedAt,
+        lastSyncError: undefined,
+        updatedAt: testedAt,
+        updatedBy: actor,
+      },
+      bearerToken
+    ).catch(() => {});
+  }
+
+  return {
+    ok: true,
+    details: {
+      platform: 'google',
+      placeId: apiRes.placeId || idCheck.value,
+      rating: Number(apiRes.rating ?? 0),
+      reviewCount: Number(apiRes.reviewCount ?? 0),
+      testedAt,
+    },
+  };
+}
+
+export async function deleteReviewCredentials(
+  params: {
+    hotelId: string;
+    platform: ReviewPlatformId;
+    actor: string;
+    bearerToken?: string;
+  },
+  storageOverride?: ReviewIntegrationOpsStorage
+): Promise<{ ok: boolean; config?: ReviewIntegrationConfig; status?: number; error?: string }> {
+  const { hotelId, platform, actor, bearerToken } = params;
+  if (!REVIEW_PLATFORM_LABELS[platform]) {
+    return { ok: false, status: 400, error: 'Unsupported review platform.' };
+  }
+  if (!isSafeIdentifier(hotelId) || hotelId === 'system') {
+    return { ok: false, status: 400, error: 'Valid hotelId is required.' };
+  }
+
+  const io = resolveIntegrationStorage(storageOverride);
+  const hotelDoc = await io.readDoc(`hotels/${hotelId}`, bearerToken).catch(() => null);
+  if (!hotelDoc) {
+    return { ok: false, status: 404, error: 'Hotel not found.' };
+  }
+
+  const delSecret = await io.deleteDocPath(
+    `hotels/${hotelId}/reviewIntegrationSecrets/${platform}`,
+    bearerToken
+  );
+  if (!delSecret.ok) {
+    return { ok: false, status: 500, error: delSecret.error || 'Failed to delete stored credentials.' };
+  }
+
+  const existingCfgRaw = await io.readDoc(`hotels/${hotelId}/reviewIntegrations/${platform}`, bearerToken).catch(() => null);
+  const existingCfg = sanitizeReviewIntegrationConfig(existingCfgRaw);
+  const nowIso = new Date().toISOString();
+
+  const updatedCfg: ReviewIntegrationConfig = {
+    id: platform,
+    hotelId,
+    platform,
+    platformLabel: REVIEW_PLATFORM_LABELS[platform],
+    enabled: false,
+    externalPropertyId: existingCfg?.externalPropertyId,
+    hasApiKey: false,
+    maskedApiKey: undefined,
+    syncStatus: 'not_configured',
+    lastSyncedAt: existingCfg?.lastSyncedAt,
+    lastTestedAt: existingCfg?.lastTestedAt,
+    updatedAt: nowIso,
+    updatedBy: actor,
+  };
+
+  const wr = await io.writeDoc(`hotels/${hotelId}/reviewIntegrations/${platform}`, updatedCfg, bearerToken);
+  if (!wr.ok) {
+    return { ok: false, status: 500, error: wr.error || 'Failed to update integration status.' };
+  }
+
+  return { ok: true, config: sanitizeReviewIntegrationConfig(updatedCfg) || updatedCfg };
 }
 
 /**
  * Official API-only Review Connector (K4):
  * - Zero web scraping
- * - Credentials read strictly from server environment (`GOOGLE_PLACES_API_KEY`, `TRIPADVISOR_API_KEY`)
+ * - Google Places API (New) uses per-hotel AES-256-GCM encrypted API credentials ONLY (never a shared global env key)
  * - Stores aggregate rating and review count ONLY (zero guest PII or review text)
  */
-export async function syncReviewPlatformOfficial(params: {
-  hotelId: string;
-  platform: ReviewPlatformId;
-  placeOrPropertyIdOverride?: string;
-  actor: string;
-  bearerToken?: string;
-}): Promise<{ ok: boolean; metric?: ReviewPlatformMetric; status?: number; error?: string }> {
-  const { hotelId, platform, placeOrPropertyIdOverride, actor, bearerToken } = params;
-  const existingCfg = await readDoc(`hotels/${hotelId}/reviewIntegrations/${platform}`, bearerToken).catch(() => null);
-  const existingMetric = await readDoc(`hotels/${hotelId}/reviewMetrics/${platform}`, bearerToken).catch(() => null);
+export async function syncReviewPlatformOfficial(
+  params: {
+    hotelId: string;
+    platform: ReviewPlatformId;
+    placeOrPropertyIdOverride?: string;
+    apiKeyOverride?: string;
+    actor: string;
+    bearerToken?: string;
+  },
+  storageOverride?: ReviewIntegrationOpsStorage
+): Promise<{
+  ok: boolean;
+  metric?: ReviewPlatformMetric;
+  config?: ReviewIntegrationConfig;
+  status?: number;
+  error?: string;
+}> {
+  const { hotelId, platform, placeOrPropertyIdOverride, apiKeyOverride, actor, bearerToken } = params;
+  if (!REVIEW_PLATFORM_LABELS[platform]) {
+    return { ok: false, status: 400, error: 'Unsupported review platform.' };
+  }
+  if (!isSafeIdentifier(hotelId) || hotelId === 'system') {
+    return { ok: false, status: 400, error: 'Valid hotelId is required.' };
+  }
+
+  const io = resolveIntegrationStorage(storageOverride);
+  const hotelDoc = await io.readDoc(`hotels/${hotelId}`, bearerToken).catch(() => null);
+  if (!hotelDoc) {
+    return { ok: false, status: 404, error: 'Hotel not found.' };
+  }
+
+  const existingCfgRaw = await io.readDoc(`hotels/${hotelId}/reviewIntegrations/${platform}`, bearerToken).catch(() => null);
+  const existingCfg = sanitizeReviewIntegrationConfig(existingCfgRaw);
+  const existingMetric = await io.readDoc(`hotels/${hotelId}/reviewMetrics/${platform}`, bearerToken).catch(() => null);
   const targetId = String(
-    placeOrPropertyIdOverride || existingCfg?.externalPropertyId || existingCfg?.placeOrPropertyId || ''
+    placeOrPropertyIdOverride || existingCfg?.externalPropertyId || existingCfgRaw?.placeOrPropertyId || ''
   ).trim();
 
   if (!targetId) {
     return {
       ok: false,
       status: 400,
-      error: `Please save the ${REVIEW_PLATFORM_LABELS[platform]} Place / Property ID first.`,
+      error: `Please enter the ${REVIEW_PLATFORM_LABELS[platform]} Place / Property ID first.`,
     };
   }
 
   const nowIso = new Date().toISOString();
 
   if (platform === 'google') {
-    const apiKey = String(process.env.GOOGLE_PLACES_API_KEY || '').trim();
-    if (!apiKey) {
-      return {
-        ok: false,
-        status: 501,
-        error:
-          'Google Places API is not configured on the server (set GOOGLE_PLACES_API_KEY in server environment, or enter scores manually).',
-      };
-    }
-    if (!/^[A-Za-z0-9_-]{6,180}$/.test(targetId)) {
-      return { ok: false, status: 400, error: 'Invalid Google Place ID format.' };
+    const idCheck = validatePlaceOrPropertyId('google', targetId);
+    if (!idCheck.ok || !idCheck.value) {
+      return { ok: false, status: 400, error: idCheck.error || 'Invalid Google Place ID.' };
     }
 
-    const resp = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(targetId)}`, {
-      method: 'GET',
-      headers: {
-        'X-Goog-Api-Key': apiKey,
-        'X-Goog-FieldMask': 'rating,userRatingCount,displayName',
-      },
-    });
-    if (!resp.ok) {
-      return {
-        ok: false,
-        status: 502,
-        error: `Google Places API returned status ${resp.status}. Verify the Place ID and API quota.`,
-      };
+    let effectiveApiKey = '';
+    let hasNewKey = false;
+    const trimmedKeyOverride = typeof apiKeyOverride === 'string' ? apiKeyOverride.trim() : '';
+
+    if (trimmedKeyOverride) {
+      const keyValidation = validateApiKeyInput(trimmedKeyOverride);
+      if (!keyValidation.ok || !keyValidation.value) {
+        return { ok: false, status: 400, error: keyValidation.error || 'Invalid Google Places API key.' };
+      }
+      effectiveApiKey = keyValidation.value;
+      hasNewKey = true;
+    } else {
+      const secretDoc = await io.readDoc(`hotels/${hotelId}/reviewIntegrationSecrets/google`, bearerToken).catch(() => null);
+      if (!secretDoc) {
+        return {
+          ok: false,
+          status: 400,
+          error:
+            'Google Places API key is not configured for this hotel. Please enter your hotel API key and Place ID to sync.',
+        };
+      }
+      try {
+        effectiveApiKey = decryptTenantApiKey({ envelope: secretDoc, hotelId, platform: 'google' });
+      } catch {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Stored Google Places credentials failed tenant verification. Please re-enter your API key.',
+        };
+      }
     }
-    const json = (await resp.json()) as { rating?: number; userRatingCount?: number };
-    const rating = Number(json?.rating);
-    const count = Math.floor(Number(json?.userRatingCount || 0));
-    if (!Number.isFinite(rating) || rating < 0 || rating > 5) {
-      return { ok: false, status: 502, error: 'Google Places API response did not include an aggregate rating.' };
+
+    const apiRes = await fetchGooglePlacesAggregate({
+      placeId: idCheck.value,
+      apiKey: effectiveApiKey,
+      fetchFn: io.fetchFn,
+    });
+
+    if (!apiRes.ok) {
+      const errMsg = apiRes.error || 'Google Places API sync failed.';
+      if (existingCfg) {
+        await io.writeDoc(
+          `hotels/${hotelId}/reviewIntegrations/google`,
+          {
+            ...existingCfg,
+            syncStatus: 'error',
+            lastSyncError: errMsg,
+            updatedAt: nowIso,
+            updatedBy: actor,
+          },
+          bearerToken
+        ).catch(() => {});
+      }
+      return { ok: false, status: apiRes.status || 502, error: errMsg };
+    }
+
+    let hasApiKey = Boolean(existingCfg?.hasApiKey);
+    let maskedApiKey = existingCfg?.maskedApiKey;
+
+    if (hasNewKey) {
+      const envelope = encryptTenantApiKey({
+        plaintextKey: effectiveApiKey,
+        hotelId,
+        platform: 'google',
+        actor,
+      });
+      const secretWr = await io.writeDoc(
+        `hotels/${hotelId}/reviewIntegrationSecrets/google`,
+        envelope,
+        bearerToken
+      );
+      if (!secretWr.ok) {
+        return { ok: false, status: 500, error: secretWr.error || 'Failed to persist encrypted API credentials.' };
+      }
+      hasApiKey = true;
+      maskedApiKey = envelope.maskedApiKey;
     }
 
     const metric: ReviewPlatformMetric = {
@@ -666,33 +1139,42 @@ export async function syncReviewPlatformOfficial(params: {
       hotelId,
       platform: 'google',
       platformLabel: 'Google',
-      ratingRaw: roundHalfUp(rating, 2),
+      ratingRaw: Number(apiRes.rating ?? 0),
       scaleMax: 5,
-      reviewCount: Math.max(0, count),
+      reviewCount: Number(apiRes.reviewCount ?? 0),
       previousRatingRaw:
         typeof existingMetric?.ratingRaw === 'number' ? roundHalfUp(existingMetric.ratingRaw, 2) : undefined,
       sourceType: 'api',
       lastSyncedAt: nowIso,
       updatedBy: actor,
     };
-    await writeDoc(`hotels/${hotelId}/reviewMetrics/google`, metric, bearerToken);
-    await writeDoc(
-      `hotels/${hotelId}/reviewIntegrations/google`,
-      {
-        id: 'google',
-        hotelId,
-        platform: 'google',
-        platformLabel: 'Google',
-        enabled: true,
-        externalPropertyId: targetId,
-        syncStatus: 'ok',
-        lastSyncedAt: nowIso,
-        updatedAt: nowIso,
-        updatedBy: actor,
-      },
-      bearerToken
-    );
-    return { ok: true, metric };
+
+    const cfg: ReviewIntegrationConfig = {
+      id: 'google',
+      hotelId,
+      platform: 'google',
+      platformLabel: 'Google',
+      enabled: true,
+      externalPropertyId: idCheck.value,
+      hasApiKey,
+      maskedApiKey,
+      syncStatus: 'ok',
+      lastSyncedAt: nowIso,
+      lastTestedAt: existingCfg?.lastTestedAt || nowIso,
+      updatedAt: nowIso,
+      updatedBy: actor,
+    };
+
+    const metricWr = await io.writeDoc(`hotels/${hotelId}/reviewMetrics/google`, metric, bearerToken);
+    if (!metricWr.ok) {
+      return { ok: false, status: 500, error: metricWr.error || 'Failed to save synced review metric.' };
+    }
+    const cfgWr = await io.writeDoc(`hotels/${hotelId}/reviewIntegrations/google`, cfg, bearerToken);
+    if (!cfgWr.ok) {
+      return { ok: false, status: 500, error: cfgWr.error || 'Failed to save integration status.' };
+    }
+
+    return { ok: true, metric, config: sanitizeReviewIntegrationConfig(cfg) || cfg };
   }
 
   if (platform === 'tripadvisor') {
@@ -709,7 +1191,7 @@ export async function syncReviewPlatformOfficial(params: {
       return { ok: false, status: 400, error: 'Invalid TripAdvisor Location ID (expected numeric ID).' };
     }
 
-    const resp = await fetch(
+    const resp = await io.fetchFn(
       `https://api.content.tripadvisor.com/api/v1/location/${encodeURIComponent(targetId)}/details?key=${encodeURIComponent(apiKey)}&language=en`,
       { method: 'GET', headers: { accept: 'application/json' } }
     );
@@ -741,24 +1223,21 @@ export async function syncReviewPlatformOfficial(params: {
       lastSyncedAt: nowIso,
       updatedBy: actor,
     };
-    await writeDoc(`hotels/${hotelId}/reviewMetrics/tripadvisor`, metric, bearerToken);
-    await writeDoc(
-      `hotels/${hotelId}/reviewIntegrations/tripadvisor`,
-      {
-        id: 'tripadvisor',
-        hotelId,
-        platform: 'tripadvisor',
-        platformLabel: 'TripAdvisor',
-        enabled: true,
-        externalPropertyId: targetId,
-        syncStatus: 'ok',
-        lastSyncedAt: nowIso,
-        updatedAt: nowIso,
-        updatedBy: actor,
-      },
-      bearerToken
-    );
-    return { ok: true, metric };
+    await io.writeDoc(`hotels/${hotelId}/reviewMetrics/tripadvisor`, metric, bearerToken);
+    const cfg: ReviewIntegrationConfig = {
+      id: 'tripadvisor',
+      hotelId,
+      platform: 'tripadvisor',
+      platformLabel: 'TripAdvisor',
+      enabled: true,
+      externalPropertyId: targetId,
+      syncStatus: 'ok',
+      lastSyncedAt: nowIso,
+      updatedAt: nowIso,
+      updatedBy: actor,
+    };
+    await io.writeDoc(`hotels/${hotelId}/reviewIntegrations/tripadvisor`, cfg, bearerToken);
+    return { ok: true, metric, config: sanitizeReviewIntegrationConfig(cfg) || cfg };
   }
 
   return {

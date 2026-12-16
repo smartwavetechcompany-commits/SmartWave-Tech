@@ -1966,9 +1966,12 @@ export interface ReviewIntegrationConfig {
   platformLabel: string;
   enabled: boolean;
   externalPropertyId?: string; // Place ID / Location ID / Hotel ID (non-secret)
+  hasApiKey?: boolean; // True when a hotel-specific encrypted key is stored on the server
+  maskedApiKey?: string; // Masked preview (e.g. AIza••••••••7x9Q) — never contains raw secret
   syncStatus?: 'idle' | 'ok' | 'error' | 'not_configured';
   lastSyncError?: string;
   lastSyncedAt?: string;
+  lastTestedAt?: string;
   updatedAt: string;
   updatedBy?: string;
 }

@@ -5,12 +5,16 @@ import {
   BarChart2,
   CheckCircle2,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   Info,
+  KeyRound,
   Lock,
   Mail,
   Plus,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
   Star,
   Trash2,
@@ -265,6 +269,16 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
   const [revCount, setRevCount] = useState<string>('');
   const [revPrevRating, setRevPrevRating] = useState<string>('');
   const [intPlaceId, setIntPlaceId] = useState<string>('');
+  const [intApiKey, setIntApiKey] = useState<string>('');
+  const [showIntApiKey, setShowIntApiKey] = useState<boolean>(false);
+  const [editingApiKey, setEditingApiKey] = useState<boolean>(false);
+  const [confirmRemoveCredentials, setConfirmRemoveCredentials] = useState<boolean>(false);
+  const [testingRevApi, setTestingRevApi] = useState<boolean>(false);
+  const [removingRevCreds, setRemovingRevCreds] = useState<boolean>(false);
+  const [revApiFeedback, setRevApiFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
   const [savingRev, setSavingRev] = useState(false);
 
   // Benchmark form state
@@ -311,7 +325,29 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
       ]);
       if (oooSnap) setOooHistory(oooSnap.docs.map((d) => ({ id: d.id, ...d.data() } as OooHistoryEntry)));
       if (revSnap) setReviewMetrics(revSnap.docs.map((d) => ({ id: d.id, ...d.data() } as ReviewPlatformMetric)));
-      if (intSnap) setReviewIntegrations(intSnap.docs.map((d) => ({ id: d.id, ...d.data() } as ReviewIntegrationConfig)));
+      if (intSnap) {
+        setReviewIntegrations(
+          intSnap.docs.map((d) => {
+            const raw = d.data() || {};
+            return {
+              id: d.id,
+              hotelId: String(raw.hotelId || hotel.id),
+              platform: raw.platform || d.id,
+              platformLabel: raw.platformLabel || d.id,
+              enabled: Boolean(raw.enabled),
+              externalPropertyId: raw.externalPropertyId || undefined,
+              hasApiKey: Boolean(raw.hasApiKey && raw.maskedApiKey),
+              maskedApiKey: raw.hasApiKey && raw.maskedApiKey ? String(raw.maskedApiKey) : undefined,
+              syncStatus: raw.syncStatus || 'not_configured',
+              lastSyncError: raw.lastSyncError || undefined,
+              lastSyncedAt: raw.lastSyncedAt || undefined,
+              lastTestedAt: raw.lastTestedAt || undefined,
+              updatedAt: raw.updatedAt || '',
+              updatedBy: raw.updatedBy || undefined,
+            } as ReviewIntegrationConfig;
+          })
+        );
+      }
       if (benchSnap) setCompetitorBenchmarks(benchSnap.docs.map((d) => ({ id: d.id, ...d.data() } as CompetitorBenchmark)));
       if (expSnap) setExpenseEntries(expSnap.docs.map((d) => ({ id: d.id, ...d.data() } as MorningFiveExpenseEntry)));
     } catch {
@@ -432,6 +468,11 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
   const activeSnapshot =
     dataSourceMode === 'server' && serverSnapshot ? serverSnapshot : localComputedSnapshot || serverSnapshot;
 
+  const currentReviewIntegration = useMemo(
+    () => reviewIntegrations.find((c) => c.platform === revPlatform) || null,
+    [reviewIntegrations, revPlatform]
+  );
+
   useEffect(() => {
     const existing = reviewMetrics.find((m) => m.platform === revPlatform);
     const cfg = reviewIntegrations.find((c) => c.platform === revPlatform);
@@ -449,7 +490,12 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
       setRevPrevRating('');
     }
     setIntPlaceId(cfg?.externalPropertyId || '');
-  }, [revPlatform, reviewMetrics, reviewIntegrations]);
+    setIntApiKey('');
+    setShowIntApiKey(false);
+    setEditingApiKey(!cfg?.hasApiKey);
+    setConfirmRemoveCredentials(false);
+    setRevApiFeedback(null);
+  }, [revPlatform, hotel?.id, reviewMetrics, reviewIntegrations]);
 
   if (!canViewMorningFive || !hotel) {
     return null;
@@ -622,28 +668,30 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
   };
 
   const handleSaveAndSyncReviewApi = async (triggerSync: boolean) => {
-    if (!canManageReviews) return;
+    if (!canManageReviews || !hotel?.id) return;
+    const trimmedPlaceId = intPlaceId.trim();
+    const trimmedKey = intApiKey.trim();
+
+    if (revPlatform === 'google') {
+      if (!trimmedPlaceId) {
+        const msg = 'Please enter a Google Place ID.';
+        setRevApiFeedback({ type: 'error', message: msg });
+        toast.error(msg);
+        return;
+      }
+      if (triggerSync && !trimmedKey && !currentReviewIntegration?.hasApiKey) {
+        const msg = 'Please enter this hotel’s Google Places API Key and Place ID to sync.';
+        setRevApiFeedback({ type: 'error', message: msg });
+        toast.error(msg);
+        return;
+      }
+    }
+
     setSavingRev(true);
+    setRevApiFeedback(null);
     try {
       const token = await getToken();
       if (!token) throw new Error('Authentication required.');
-      const saveResp = await fetch(
-        `/api/morning-five/${encodeURIComponent(hotel.id)}/reviews/integration`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            platform: revPlatform,
-            enabled: Boolean(intPlaceId.trim()),
-            externalPropertyId: intPlaceId.trim(),
-          }),
-        }
-      );
-      const saveJson = await saveResp.json();
-      if (!saveResp.ok || !saveJson?.ok) throw new Error(saveJson?.error || 'Failed to save connector.');
 
       if (triggerSync) {
         const syncResp = await fetch(`/api/morning-five/${encodeURIComponent(hotel.id)}/reviews/sync`, {
@@ -653,23 +701,152 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
+            hotelId: hotel.id,
             platform: revPlatform,
-            externalPropertyId: intPlaceId.trim(),
+            externalPropertyId: trimmedPlaceId,
+            ...(trimmedKey ? { apiKey: trimmedKey } : {}),
           }),
         });
         const syncJson = await syncResp.json();
         if (!syncResp.ok || !syncJson?.ok) {
           throw new Error(syncJson?.error || 'Official API sync failed.');
         }
-        toast.success(`Synced official aggregate score for ${syncJson.metric?.platformLabel || revPlatform}.`);
+        const msg = `Synced ${syncJson.metric?.platformLabel || revPlatform}: ${Number(
+          syncJson.metric?.ratingRaw ?? 0
+        ).toFixed(2)} / 5 (${syncJson.metric?.reviewCount ?? 0} reviews).`;
+        setRevApiFeedback({ type: 'success', message: msg });
+        setIntApiKey('');
+        setShowIntApiKey(false);
+        setEditingApiKey(false);
+        toast.success(msg);
       } else {
-        toast.success('Platform identifier saved.');
+        const saveResp = await fetch(
+          `/api/morning-five/${encodeURIComponent(hotel.id)}/reviews/integration`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              hotelId: hotel.id,
+              platform: revPlatform,
+              enabled: Boolean(trimmedPlaceId),
+              externalPropertyId: trimmedPlaceId,
+              ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+            }),
+          }
+        );
+        const saveJson = await saveResp.json();
+        if (!saveResp.ok || !saveJson?.ok) throw new Error(saveJson?.error || 'Failed to save connector.');
+        const msg = trimmedKey
+          ? 'Google Place ID and encrypted API key saved for this hotel.'
+          : 'Platform identifier saved.';
+        setRevApiFeedback({ type: 'success', message: msg });
+        setIntApiKey('');
+        setShowIntApiKey(false);
+        if (saveJson?.config?.hasApiKey) setEditingApiKey(false);
+        toast.success(msg);
       }
       await fetchMorningFiveFromServer();
     } catch (err: any) {
-      toast.error(err?.message || 'Connector operation failed.');
+      const msg = err?.message || 'Connector operation failed.';
+      setRevApiFeedback({ type: 'error', message: msg });
+      toast.error(msg);
     } finally {
       setSavingRev(false);
+    }
+  };
+
+  const handleTestReviewApiConnection = async () => {
+    if (!canManageReviews || !hotel?.id) return;
+    const trimmedPlaceId = intPlaceId.trim();
+    const trimmedKey = intApiKey.trim();
+
+    if (!trimmedPlaceId) {
+      const msg = 'Enter a Google Place ID before testing the connection.';
+      setRevApiFeedback({ type: 'error', message: msg });
+      toast.error(msg);
+      return;
+    }
+    if (!trimmedKey && !currentReviewIntegration?.hasApiKey) {
+      const msg = 'Enter this hotel’s Google Places API Key before testing the connection.';
+      setRevApiFeedback({ type: 'error', message: msg });
+      toast.error(msg);
+      return;
+    }
+
+    setTestingRevApi(true);
+    setRevApiFeedback(null);
+    try {
+      const token = await getToken();
+      if (!token) throw new Error('Authentication required.');
+      const resp = await fetch(`/api/morning-five/${encodeURIComponent(hotel.id)}/reviews/test`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          hotelId: hotel.id,
+          platform: revPlatform,
+          externalPropertyId: trimmedPlaceId,
+          ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok || !json?.ok) {
+        throw new Error(json?.error || 'Google Places API connection test failed.');
+      }
+      const msg = `Connection verified (${json.details?.placeId || trimmedPlaceId}): ${Number(
+        json.details?.rating ?? 0
+      ).toFixed(2)} / 5 across ${json.details?.reviewCount ?? 0} reviews.`;
+      setRevApiFeedback({ type: 'success', message: msg });
+      toast.success('Google Places API (New) connection verified.');
+      await fetchMorningFiveFromServer();
+    } catch (err: any) {
+      const msg = err?.message || 'Connection test failed.';
+      setRevApiFeedback({ type: 'error', message: msg });
+      toast.error(msg);
+    } finally {
+      setTestingRevApi(false);
+    }
+  };
+
+  const handleRemoveReviewCredentials = async () => {
+    if (!canManageReviews || !hotel?.id) return;
+    setRemovingRevCreds(true);
+    setRevApiFeedback(null);
+    try {
+      const token = await getToken();
+      if (!token) throw new Error('Authentication required.');
+      const resp = await fetch(
+        `/api/morning-five/${encodeURIComponent(hotel.id)}/reviews/credentials/${encodeURIComponent(revPlatform)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+      const json = await resp.json();
+      if (!resp.ok || !json?.ok) {
+        throw new Error(json?.error || 'Failed to remove stored API credentials.');
+      }
+      setIntApiKey('');
+      setShowIntApiKey(false);
+      setEditingApiKey(true);
+      setConfirmRemoveCredentials(false);
+      const msg = 'Stored Google Places API credentials removed for this hotel.';
+      setRevApiFeedback({ type: 'success', message: msg });
+      toast.success(msg);
+      await fetchMorningFiveFromServer();
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to remove API credentials.';
+      setRevApiFeedback({ type: 'error', message: msg });
+      toast.error(msg);
+    } finally {
+      setRemovingRevCreds(false);
     }
   };
 
@@ -1787,7 +1964,14 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
                 </div>
               </form>
             ) : (
-              <div className="space-y-3">
+              <div className="space-y-3.5">
+                <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800/90 text-[11px]">
+                  <span className="text-zinc-400">Property Scope</span>
+                  <span className="font-semibold text-zinc-100 truncate max-w-[260px]">
+                    {hotel.name}
+                  </span>
+                </div>
+
                 <div>
                   <label className="block text-[11px] font-semibold text-zinc-400 mb-1">
                     {revPlatform === 'google'
@@ -1799,29 +1983,168 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
                   <input
                     type="text"
                     value={intPlaceId}
-                    onChange={(e) => setIntPlaceId(e.target.value)}
+                    onChange={(e) => {
+                      setIntPlaceId(e.target.value);
+                      if (revApiFeedback) setRevApiFeedback(null);
+                    }}
                     placeholder={revPlatform === 'google' ? 'ChIJN1t_tDeuEmsRUsoyG83frY4' : '123456'}
                     className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-xs text-zinc-100 font-mono"
                   />
                 </div>
-                <p className="text-[11px] text-zinc-500">
-                  API credentials are read strictly from server environment secrets (`GOOGLE_PLACES_API_KEY`,
-                  `TRIPADVISOR_API_KEY`) and are never stored in browser code.
-                </p>
-                <div className="flex items-center justify-end gap-2 pt-2">
+
+                {revPlatform === 'google' ? (
+                  <div className="space-y-2.5">
+                    {currentReviewIntegration?.hasApiKey && currentReviewIntegration?.maskedApiKey && (
+                      <div className="p-3 rounded-xl bg-emerald-950/20 border border-emerald-500/25 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <ShieldCheck size={14} className="text-emerald-400 shrink-0" />
+                            <span className="text-[11px] text-zinc-300 font-medium">Saved API Key:</span>
+                            <code className="text-[11px] font-mono text-emerald-300 bg-zinc-950 px-2 py-0.5 rounded border border-zinc-800 truncate">
+                              {currentReviewIntegration.maskedApiKey}
+                            </code>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingApiKey((prev) => !prev);
+                                setIntApiKey('');
+                                setShowIntApiKey(false);
+                              }}
+                              className="px-2 py-1 rounded text-[11px] font-semibold bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                            >
+                              {editingApiKey ? 'Cancel Replace' : 'Replace Key'}
+                            </button>
+                            {!confirmRemoveCredentials ? (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRemoveCredentials(true)}
+                                className="px-2 py-1 rounded text-[11px] font-semibold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            ) : (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={removingRevCreds}
+                                  onClick={handleRemoveReviewCredentials}
+                                  className="px-2 py-1 rounded text-[11px] font-bold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50 cursor-pointer"
+                                >
+                                  {removingRevCreds ? 'Removing...' : 'Confirm Remove'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRemoveCredentials(false)}
+                                  className="px-2 py-1 rounded text-[11px] bg-zinc-800 text-zinc-300 cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <p className="text-[10px] text-zinc-400">
+                          Encrypted at rest for {hotel.name}. Plaintext keys are never sent back to the browser.
+                        </p>
+                      </div>
+                    )}
+
+                    {(editingApiKey || !currentReviewIntegration?.hasApiKey) && (
+                      <div>
+                        <label className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-400 mb-1">
+                          <KeyRound size={12} className="text-emerald-400" />
+                          <span>
+                            {currentReviewIntegration?.hasApiKey
+                              ? 'New Google Places API Key (Replaces Existing Key)'
+                              : 'Google Places API Key'}
+                          </span>
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showIntApiKey ? 'text' : 'password'}
+                            value={intApiKey}
+                            autoComplete="new-password"
+                            spellCheck={false}
+                            onChange={(e) => {
+                              setIntApiKey(e.target.value);
+                              if (revApiFeedback) setRevApiFeedback(null);
+                            }}
+                            placeholder={
+                              currentReviewIntegration?.hasApiKey
+                                ? 'Enter new Google Places API Key...'
+                                : 'AIzaSy... (Google Places API New key)'
+                            }
+                            className="w-full bg-zinc-950 border border-zinc-800 rounded-lg pl-3 pr-9 py-2 text-xs text-zinc-100 font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowIntApiKey((prev) => !prev)}
+                            aria-label={showIntApiKey ? 'Hide API key' : 'Show API key'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 p-0.5 cursor-pointer"
+                          >
+                            {showIntApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <p className="text-[11px] text-zinc-500">
+                      Each hotel supplies its own Google Places API (New) key and Place ID. Keys are
+                      encrypted at rest on the server, isolated per hotel, and only aggregate rating and
+                      review count are retrieved.
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-zinc-500">
+                    Partner credentials for this platform are read from server secrets or entered via Manual
+                    Aggregate Entry above.
+                  </p>
+                )}
+
+                {revApiFeedback && (
+                  <div
+                    className={cn(
+                      'px-3 py-2 rounded-lg text-[11px] border flex items-start gap-2',
+                      revApiFeedback.type === 'success'
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                    )}
+                  >
+                    {revApiFeedback.type === 'success' ? (
+                      <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                    )}
+                    <span>{revApiFeedback.message}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    disabled={savingRev}
+                    disabled={savingRev || testingRevApi || removingRevCreds}
                     onClick={() => handleSaveAndSyncReviewApi(false)}
-                    className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold cursor-pointer"
+                    className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold disabled:opacity-50 cursor-pointer"
                   >
                     Save ID Only
                   </button>
+                  {revPlatform === 'google' && (
+                    <button
+                      type="button"
+                      disabled={savingRev || testingRevApi || removingRevCreds}
+                      onClick={handleTestReviewApiConnection}
+                      className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-100 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      {testingRevApi ? 'Testing...' : 'Test Connection'}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={savingRev}
+                    disabled={savingRev || testingRevApi || removingRevCreds}
                     onClick={() => handleSaveAndSyncReviewApi(true)}
-                    className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold cursor-pointer"
+                    className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold disabled:opacity-50 cursor-pointer"
                   >
                     {savingRev ? 'Syncing...' : 'Save & Sync Official API'}
                   </button>
