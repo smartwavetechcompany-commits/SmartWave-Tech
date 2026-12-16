@@ -1,19 +1,22 @@
 /**
  * PMS Anti-Copy / Anti-Inspect Protection Guard
  *
- * Blocks unauthorized copying/cloning of the PMS interface, source code, and assets
- * (right-click Inspect/Save, View Source, DevTools shortcuts, full-page Ctrl/Cmd+A scrape,
- * Save Page, and UI/image drag-copying) while explicitly preserving normal clipboard
- * Copy, Cut, and Paste workflows (Ctrl/Cmd+C/X/V, input context-menu paste, and
- * intentional drag-and-drop controls).
+ * Blocks highlighting, selecting, and copying the PMS interface, write-ups, layout,
+ * source code, and media assets (`selectstart`, `copy`, `cut`, right-click menu,
+ * `Ctrl/Cmd+C/X/A/U/S`, DevTools shortcuts, and drag-copying) while explicitly
+ * preserving normal clipboard Copy/Cut/Paste inside form inputs, textareas,
+ * editable fields, and explicit operational copy tokens.
  *
  * Purely UI/browser-interaction protection — never alters PMS business logic.
  */
 
 export interface TargetLike {
+  nodeType?: number;
+  parentElement?: TargetLike | null;
   tagName?: string;
   type?: string;
   isContentEditable?: boolean;
+  classList?: { contains?: (token: string) => boolean };
   getAttribute?: (name: string) => string | null;
   closest?: (selector: string) => TargetLike | null;
 }
@@ -40,9 +43,22 @@ const NON_TEXT_INPUT_TYPES = new Set([
   'hidden',
 ]);
 
-export function isEditableTarget(target: unknown): boolean {
-  if (!target || typeof target !== 'object') return false;
+const ALLOW_COPY_SELECTOR =
+  '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [data-allow-select-all="true"], [data-allow-copy="true"], .allow-text-select, .select-all';
+
+function resolveElementTarget(target: unknown): TargetLike | null {
+  if (!target || typeof target !== 'object') return null;
   const el = target as TargetLike;
+  // Text nodes (nodeType === 3) can be event.target for selectstart; resolve parentElement cleanly.
+  if (el.nodeType === 3) {
+    return el.parentElement ?? null;
+  }
+  return el;
+}
+
+export function isEditableTarget(target: unknown): boolean {
+  const el = resolveElementTarget(target);
+  if (!el) return false;
 
   if (el.isContentEditable === true) return true;
 
@@ -52,7 +68,9 @@ export function isEditableTarget(target: unknown): boolean {
   }
 
   if (typeof el.closest === 'function') {
-    const ceAncestor = el.closest('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [data-allow-select-all="true"]');
+    const ceAncestor = el.closest(
+      '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [data-allow-select-all="true"]'
+    );
     if (ceAncestor) return true;
   }
 
@@ -66,13 +84,51 @@ export function isEditableTarget(target: unknown): boolean {
   return false;
 }
 
+export function isCopyAllowedTarget(target: unknown): boolean {
+  if (isEditableTarget(target)) return true;
+
+  const el = resolveElementTarget(target);
+  if (!el) return false;
+
+  if (
+    el.getAttribute?.('data-allow-copy') === 'true' ||
+    el.getAttribute?.('data-allow-select-all') === 'true' ||
+    el.classList?.contains?.('select-all') ||
+    el.classList?.contains?.('allow-text-select')
+  ) {
+    return true;
+  }
+
+  if (typeof el.closest === 'function' && el.closest(ALLOW_COPY_SELECTOR)) {
+    return true;
+  }
+
+  return false;
+}
+
 export function shouldBlockContextMenu(target: unknown): boolean {
-  // Preserve right-click Copy/Cut/Paste inside text inputs, textareas, and editable fields
-  if (isEditableTarget(target)) return false;
+  // Preserve right-click Copy/Cut/Paste inside text inputs, textareas, and editable/copyable tokens
+  if (isCopyAllowedTarget(target)) return false;
   return true;
 }
 
-export function shouldBlockKeyDown(event: KeyEventLike): boolean {
+export function shouldBlockSelectStart(target: unknown): boolean {
+  if (isCopyAllowedTarget(target)) return false;
+  return true;
+}
+
+export function shouldBlockClipboardAction(
+  target: unknown,
+  activeElement?: unknown,
+  selectionAnchorNode?: unknown
+): boolean {
+  if (isCopyAllowedTarget(target)) return false;
+  if (activeElement && isCopyAllowedTarget(activeElement)) return false;
+  if (selectionAnchorNode && isCopyAllowedTarget(selectionAnchorNode)) return false;
+  return true;
+}
+
+export function shouldBlockKeyDown(event: KeyEventLike, activeElement?: unknown): boolean {
   const key = String(event?.key || '').toLowerCase();
   const ctrl = Boolean(event?.ctrlKey);
   const meta = Boolean(event?.metaKey);
@@ -80,17 +136,26 @@ export function shouldBlockKeyDown(event: KeyEventLike): boolean {
   const alt = Boolean(event?.altKey);
   const mod = ctrl || meta;
 
-  // Always allow standard clipboard Copy, Cut, and Paste shortcuts everywhere
-  if (mod && !alt && (key === 'c' || key === 'v' || key === 'x') && !shift) {
+  const canCopyHere =
+    isCopyAllowedTarget(event?.target) || (activeElement ? isCopyAllowedTarget(activeElement) : false);
+
+  // Always allow Paste shortcuts so staff can paste into any PMS field/search
+  if (mod && !alt && key === 'v' && !shift) {
     return false;
   }
   if (mod && shift && key === 'v' && !alt) {
-    // Allow "Paste without formatting" (Ctrl+Shift+V / Cmd+Shift+V)
     return false;
   }
-  if ((ctrl || shift) && !alt && !meta && key === 'insert') {
-    // Allow legacy Ctrl+Insert (copy) & Shift+Insert (paste)
+  if (shift && !alt && !ctrl && !meta && key === 'insert') {
     return false;
+  }
+
+  // Allow Copy / Cut ONLY inside editable fields or explicit copy tokens; block copying UI write-ups
+  if (mod && !alt && (key === 'c' || key === 'x') && !shift) {
+    return !canCopyHere;
+  }
+  if (ctrl && !alt && !meta && !shift && key === 'insert') {
+    return !canCopyHere;
   }
 
   // Block DevTools / Inspect / View Source shortcuts
@@ -112,7 +177,7 @@ export function shouldBlockKeyDown(event: KeyEventLike): boolean {
   }
 
   // Block full-page Select All (Ctrl/Cmd+A) outside inputs/textareas/editable regions
-  if (mod && !shift && !alt && key === 'a' && !isEditableTarget(event?.target)) {
+  if (mod && !shift && !alt && key === 'a' && !canCopyHere) {
     return true;
   }
 
@@ -120,8 +185,8 @@ export function shouldBlockKeyDown(event: KeyEventLike): boolean {
 }
 
 export function shouldBlockDragStart(target: unknown): boolean {
-  if (!target || typeof target !== 'object') return false;
-  const el = target as TargetLike;
+  const el = resolveElementTarget(target);
+  if (!el) return false;
   const tag = String(el.tagName || '').toUpperCase();
 
   // Always block dragging images, SVGs, canvases, or anchor assets directly off the page
@@ -150,8 +215,22 @@ export function installCopyProtectionGuard(
     }
   };
 
+  const handleSelectStart = (e: Event) => {
+    if (shouldBlockSelectStart(e.target)) {
+      e.preventDefault();
+    }
+  };
+
+  const handleClipboard = (e: ClipboardEvent) => {
+    const anchorNode = targetWin.getSelection?.()?.anchorNode ?? null;
+    if (shouldBlockClipboardAction(e.target, targetDoc.activeElement, anchorNode)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (shouldBlockKeyDown(e)) {
+    if (shouldBlockKeyDown(e, targetDoc.activeElement)) {
       e.preventDefault();
       e.stopPropagation();
     }
@@ -164,11 +243,17 @@ export function installCopyProtectionGuard(
   };
 
   targetDoc.addEventListener('contextmenu', handleContextMenu, true);
+  targetDoc.addEventListener('selectstart', handleSelectStart, true);
+  targetDoc.addEventListener('copy', handleClipboard, true);
+  targetDoc.addEventListener('cut', handleClipboard, true);
   targetWin.addEventListener('keydown', handleKeyDown, true);
   targetDoc.addEventListener('dragstart', handleDragStart, true);
 
   return () => {
     targetDoc.removeEventListener('contextmenu', handleContextMenu, true);
+    targetDoc.removeEventListener('selectstart', handleSelectStart, true);
+    targetDoc.removeEventListener('copy', handleClipboard, true);
+    targetDoc.removeEventListener('cut', handleClipboard, true);
     targetWin.removeEventListener('keydown', handleKeyDown, true);
     targetDoc.removeEventListener('dragstart', handleDragStart, true);
   };
