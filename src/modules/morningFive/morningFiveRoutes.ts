@@ -631,7 +631,9 @@ export function mountMorningFiveRoutes(app: express.Express, deps: MorningFiveRo
       });
 
       if (!result.ok) {
-        return res.status(502).json({ ok: false, error: result.error || 'Test email delivery failed.' });
+        return res
+          .status(result.status || 502)
+          .json({ ok: false, error: result.error || 'Test email delivery failed.' });
       }
       return res.json({ ok: true });
     } catch (err) {

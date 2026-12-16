@@ -13,7 +13,7 @@
  *   - Zero scraping, zero guest PII; stores aggregate rating & userRatingCount only
  * - USALI operating expense CRUD & CSV import (`hotels/{hotelId}/expenseEntries`)
  * - Competitor set benchmark management (`hotels/{hotelId}/competitorBenchmarks`)
- * - Gated executive Morning Five email digest (`MORNING_FIVE_EMAIL_ENABLED` defaults to false; zero guest PII)
+ * - Executive Morning Five email digest via existing Resend `sendEmail` service (zero guest PII; controlled per hotel)
  */
 
 import crypto from 'crypto';
@@ -1418,18 +1418,16 @@ export async function sendMorningFiveTestEmail(params: {
   recipientEmail: string;
   preset?: MorningFivePeriodPreset;
   bearerToken?: string;
-}): Promise<{ ok: boolean; error?: string }> {
-  if (String(process.env.MORNING_FIVE_EMAIL_ENABLED || 'false').toLowerCase() !== 'true') {
-    return {
-      ok: false,
-      error: 'Morning Five Executive Email is disabled on server (set MORNING_FIVE_EMAIL_ENABLED=true to enable).',
-    };
-  }
+}): Promise<{ ok: boolean; status?: number; error?: string }> {
   if (!isValidEmailAddress(params.recipientEmail)) {
-    return { ok: false, error: 'Valid recipient email address is required.' };
+    return { ok: false, status: 400, error: 'Valid recipient email address is required.' };
   }
 
-  const datasets = await loadHotelMorningFiveDatasets(params.hotelId, params.bearerToken);
+  const hotelDoc = await readDoc(`hotels/${params.hotelId}`, params.bearerToken).catch(() => null);
+  if (!hotelDoc) {
+    return { ok: false, status: 404, error: 'Hotel not found.' };
+  }
+
   const { snapshot } = await getOrComputeMorningFiveSnapshot({
     hotelId: params.hotelId,
     preset: params.preset || 'yesterday',
@@ -1438,16 +1436,19 @@ export async function sendMorningFiveTestEmail(params: {
     forceRecompute: false,
   });
 
-  const { subject, html, text } = buildMorningFiveDigestEmailBody(datasets.hotel, snapshot);
+  const hotelObj = { ...(hotelDoc as unknown as Hotel), id: params.hotelId };
+  const { subject, html, text } = buildMorningFiveDigestEmailBody(hotelObj, snapshot);
   const res = await sendEmail({
     to: params.recipientEmail,
     subject,
     html,
     text,
-    fromName: `${datasets.hotel.name || 'Hotel'} Executive Brief`,
+    fromName: `${hotelObj.name || 'Hotel'} Executive Brief`,
   });
 
-  return res.success ? { ok: true } : { ok: false, error: res.error || 'Email send failed.' };
+  return res.success
+    ? { ok: true }
+    : { ok: false, status: res.statusCode || 502, error: res.error || 'Email send failed.' };
 }
 
 export async function runMorningFiveNightlyCronSweep(params: {
@@ -1466,8 +1467,7 @@ export async function runMorningFiveNightlyCronSweep(params: {
       ? hotels.filter((h) => params.hotelIds!.includes(h.id))
       : hotels;
 
-  const emailFeatureEnabled =
-    String(process.env.MORNING_FIVE_EMAIL_ENABLED || 'false').toLowerCase() === 'true';
+  const emailFeatureEnabled = true;
 
   let snapshotsGenerated = 0;
   let emailsSent = 0;

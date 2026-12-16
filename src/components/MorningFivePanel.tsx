@@ -298,6 +298,10 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
   const [emailRecipientsText, setEmailRecipientsText] = useState('');
   const [emailHour, setEmailHour] = useState(7);
   const [testEmailAddress, setTestEmailAddress] = useState<string>(() => profile?.email || '');
+  const [emailFeedback, setEmailFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
   const [savingEmail, setSavingEmail] = useState(false);
 
   const getToken = useCallback(async () => {
@@ -884,7 +888,15 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
   };
 
   const handleSaveEmailConfig = async (sendTestOnly = false) => {
-    if (!canViewFinancials) return;
+    if (!canViewFinancials || !hotel?.id) return;
+    setEmailFeedback(null);
+    if (sendTestOnly && !testEmailAddress.trim()) {
+      const msg = 'Enter a recipient email address to send a test digest.';
+      setEmailFeedback({ type: 'error', message: msg });
+      toast.error(msg);
+      return;
+    }
+
     setSavingEmail(true);
     try {
       const token = await getToken();
@@ -897,13 +909,16 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
+            hotelId: hotel.id,
             recipientEmail: testEmailAddress.trim(),
             preset,
           }),
         });
         const json = await resp.json();
         if (!resp.ok || !json?.ok) throw new Error(json?.error || 'Test email failed.');
-        toast.success(`Test Morning Five digest sent to ${testEmailAddress.trim()}.`);
+        const msg = `Test Morning Five digest sent to ${testEmailAddress.trim()}.`;
+        setEmailFeedback({ type: 'success', message: msg });
+        toast.success(msg);
       } else {
         const recipients = emailRecipientsText
           .split(/[\s,;]+/)
@@ -916,6 +931,7 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
+            hotelId: hotel.id,
             enabled: emailEnabled,
             recipients,
             sendHourLocal: emailHour,
@@ -923,10 +939,14 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
         });
         const json = await resp.json();
         if (!resp.ok || !json?.ok) throw new Error(json?.error || 'Could not save digest settings.');
-        toast.success('Morning Five daily digest configuration saved.');
+        const msg = 'Morning Five daily digest configuration saved.';
+        setEmailFeedback({ type: 'success', message: msg });
+        toast.success(msg);
       }
     } catch (err: any) {
-      toast.error(err?.message || 'Email operation failed.');
+      const msg = err?.message || 'Email operation failed.';
+      setEmailFeedback({ type: 'error', message: msg });
+      toast.error(msg);
     } finally {
       setSavingEmail(false);
     }
@@ -2303,14 +2323,32 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
                   className="w-24 bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-xs text-zinc-100 font-mono"
                 />
               </div>
+              {emailFeedback && (
+                <div
+                  className={cn(
+                    'px-3 py-2 rounded-lg text-[11px] border flex items-start gap-2',
+                    emailFeedback.type === 'success'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  )}
+                >
+                  {emailFeedback.type === 'success' ? (
+                    <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                  )}
+                  <span>{emailFeedback.message}</span>
+                </div>
+              )}
+
               <div className="flex justify-end">
                 <button
                   type="button"
                   disabled={savingEmail}
                   onClick={() => handleSaveEmailConfig(false)}
-                  className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold cursor-pointer"
+                  className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold disabled:opacity-50 cursor-pointer"
                 >
-                  Save Digest Settings
+                  {savingEmail ? 'Saving...' : 'Save Digest Settings'}
                 </button>
               </div>
 
@@ -2322,7 +2360,10 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
                   <input
                     type="email"
                     value={testEmailAddress}
-                    onChange={(e) => setTestEmailAddress(e.target.value)}
+                    onChange={(e) => {
+                      setTestEmailAddress(e.target.value);
+                      if (emailFeedback) setEmailFeedback(null);
+                    }}
                     placeholder="executive@hotel.com"
                     className="flex-1 bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 text-xs text-zinc-100"
                   />
@@ -2330,10 +2371,10 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
                     type="button"
                     disabled={savingEmail}
                     onClick={() => handleSaveEmailConfig(true)}
-                    className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
                   >
                     <CheckCircle2 size={13} className="text-emerald-400" />
-                    <span>Send Test</span>
+                    <span>{savingEmail ? 'Sending...' : 'Send Test'}</span>
                   </button>
                 </div>
               </div>
