@@ -44,7 +44,7 @@ function isActualPaymentLedgerEntry(e: LedgerEntry): boolean {
   return false;
 }
 import { resolveEffectiveReservationTaxes } from '../../utils/taxSnapshot.ts';
-import { resolveFnbDebitTaxSplit } from '../../utils/receiptStayReconciliation.ts';
+import { resolveFnbDebitTaxSplit } from '../shared/fnbTaxSplit.ts';
 import type {
   ComputeMorningFiveInput,
   MorningFiveBenchmarkSummary,
