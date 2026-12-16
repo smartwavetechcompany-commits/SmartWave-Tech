@@ -608,8 +608,13 @@ function AppContent() {
 
 import { queryClient } from './queryClient';
 import { RequestManagerProvider } from './contexts/RequestManagerContext';
+import { installCopyProtectionGuard } from './utils/copyProtectionGuard';
 
 export default function App() {
+  React.useEffect(() => {
+    return installCopyProtectionGuard();
+  }, []);
+
   return (
     <QueryClientProvider client={queryClient}>
       <GlobalErrorBoundary>

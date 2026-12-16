@@ -142,6 +142,11 @@
     touch-action: manipulation;
   }
 
+  /* Prevent dragging images/logos/QR assets off the PMS while keeping text copy & paste intact */
+  img, svg {
+    -webkit-user-drag: none;
+  }
+
   /* ================================================================ */
   /* ACCESSIBLE UNIVERSAL SCROLLBAR ENGINE                            */
   /* High visibility, comfortable grab area (8-10px), visible tracks,  */
