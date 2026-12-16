@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { computeMorningFiveSnapshot, computeReviewSummary } from '../modules/morningFive/morningFiveEngine.ts';
 import { redactSnapshotFinancials } from '../modules/morningFive/morningFiveServerService.ts';
 import { computeOccupancyAnalytics } from '../utils/occupancyAnalytics.ts';
-import { hasPermission } from '../utils/permissions.ts';
+import { BASE_ROLE_PERMISSIONS, canAccessMorningFive, hasPermission } from '../utils/permissions.ts';
 import { callerCan } from '../utils/serverSecurity.ts';
 import type {
   CompetitorBenchmark,
@@ -876,7 +876,7 @@ check('FX-J & K6: Multi-platform review weighting, Comp Set indices, and fail-cl
   assert.equal(hasPermission(gmProfile, 'view_morning_five'), false);
   assert.equal(callerCan({ email: 'gm@tidehotels.com', profile: gmProfile }, 'view_morning_five', 'hotel_tides'), false);
 
-  // Admin has Morning Five by default
+  // Admin has Morning Five by default (primary hotelAdmin only)
   const adminProfile: UserProfile = {
     uid: 'adm_1',
     email: 'adm@tidehotels.com',
@@ -886,6 +886,58 @@ check('FX-J & K6: Multi-platform review weighting, Comp Set indices, and fail-cl
   } as any;
   assert.equal(hasPermission(adminProfile, 'view_morning_five'), true);
   assert.equal(hasPermission(adminProfile, 'view_financial_kpis'), true);
+  assert.equal(canAccessMorningFive(adminProfile, [], baseHotel), true);
+
+  // Created secondary admin without explicit view_morning_five must fail closed
+  const secondaryAdmin: UserProfile = {
+    uid: 'adm_sec',
+    email: 'sec@tidehotels.com',
+    name: 'Secondary Admin',
+    role: 'hotelAdmin',
+    hotelId: 'hotel_tides',
+    activationEmailSentBy: 'adm_1',
+    permissions: ['view_dashboard', 'view_reservations'],
+  } as any;
+  assert.equal(hasPermission(secondaryAdmin, 'view_morning_five'), false);
+  assert.equal(hasPermission(secondaryAdmin, 'view_financial_kpis'), false);
+  assert.equal(canAccessMorningFive(secondaryAdmin, [], { ...baseHotel, adminUIDs: ['adm_1', 'adm_sec'] }), false);
+  assert.equal(BASE_ROLE_PERMISSIONS.admin.includes('view_morning_five'), false);
+  assert.equal(BASE_ROLE_PERMISSIONS.admin.includes('view_financial_kpis'), false);
+
+  // Custom roles fail closed unless view_morning_five is explicitly granted & department allows it
+  const m5CustomRoles = [
+    { id: 'role_restaurant', status: 'active', permissions: ['view_fb_orders', 'manage_kitchen'] },
+    { id: 'role_ops_kpi', status: 'active', permissions: ['view_dashboard', 'view_morning_five'] },
+  ];
+  const restaurantStaff: UserProfile = {
+    uid: 'rest_1',
+    email: 'rest@tidehotels.com',
+    name: 'Restaurant Staff',
+    role: 'staff',
+    hotelId: 'hotel_tides',
+    customRoleId: 'role_restaurant',
+    department: 'Food & Beverage',
+  } as any;
+  assert.equal(canAccessMorningFive(restaurantStaff, m5CustomRoles, baseHotel), false);
+  assert.equal(callerCan({ email: 'rest@tidehotels.com', profile: restaurantStaff, customRoles: m5CustomRoles }, 'view_morning_five', 'hotel_tides'), false);
+
+  const allowedOpsStaff: UserProfile = {
+    uid: 'ops_1',
+    email: 'ops@tidehotels.com',
+    name: 'Ops KPI Viewer',
+    role: 'staff',
+    hotelId: 'hotel_tides',
+    customRoleId: 'role_ops_kpi',
+    department: 'Finance & Accounting',
+  } as any;
+  assert.equal(canAccessMorningFive(allowedOpsStaff, m5CustomRoles, { ...baseHotel, settings: { ...baseHotel.settings, security: { restrictByDepartment: true } } }), true);
+  assert.equal(hasPermission(allowedOpsStaff, 'view_financial_kpis', m5CustomRoles), false);
+
+  const siloBlockedStaff: UserProfile = {
+    ...allowedOpsStaff,
+    department: 'Housekeeping',
+  } as any;
+  assert.equal(canAccessMorningFive(siloBlockedStaff, m5CustomRoles, { ...baseHotel, settings: { ...baseHotel.settings, security: { restrictByDepartment: true } } }), false);
 
   // Server financial redaction test for custom role with view_morning_five ONLY (no view_financial_kpis)
   const rooms = make34Rooms().slice(0, 2);

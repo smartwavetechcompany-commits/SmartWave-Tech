@@ -37,7 +37,8 @@ export function RoleBuilderModal({ role, onClose, onSuccess }: Props) {
   const handleInheritChange = (baseRole: StaffRole | '') => {
     setInheritsFrom(baseRole);
     if (baseRole) {
-      const templatePerms = SYSTEM_ROLE_TEMPLATES[baseRole]?.permissions || BASE_ROLE_PERMISSIONS[baseRole] || [];
+      const templateKey = (baseRole as string) === 'hotelAdmin' ? 'admin' : baseRole;
+      const templatePerms = SYSTEM_ROLE_TEMPLATES[templateKey]?.permissions || BASE_ROLE_PERMISSIONS[templateKey] || [];
       const merged = normalizePermissionList([...selectedPermissions, ...templatePerms]) as Permission[];
       setSelectedPermissions(merged);
       toast.info(`Applied base permissions from ${baseRole}`);

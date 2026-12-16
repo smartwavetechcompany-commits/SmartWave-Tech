@@ -833,6 +833,11 @@
   min-height: 200px !important;
 }
 
+.m5-sparkline-wrap .recharts-responsive-container {
+  min-height: 36px !important;
+  height: 36px !important;
+}
+
 /* ================================================================ */
 /* MODERN POPUP OVERLAY & DIALOG ELEVATION ENGINE                    */
 /* Transforms plain flat overlays into a modern, cinematic, frosted  */

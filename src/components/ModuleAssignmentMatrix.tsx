@@ -37,7 +37,7 @@ import {
   Grid
 } from 'lucide-react';
 import { CustomRole } from '../types';
-import { Permission, SYSTEM_ROLE_TEMPLATES, BASE_ROLE_PERMISSIONS } from '../utils/permissions';
+import { Permission, SYSTEM_ROLE_TEMPLATES, BASE_ROLE_PERMISSIONS, isPrimaryHotelAdminUser } from '../utils/permissions';
 import { normalizePermissionList, normalizePermissionToken } from '../utils/rbacNavigation';
 import { useAuth } from '../contexts/AuthContext';
 import { cn } from '../utils';
@@ -520,7 +520,7 @@ export function ModuleAssignmentMatrix({
   onRoleDescriptionChange,
   disabled = false
 }: ModuleAssignmentMatrixProps) {
-  const { profile } = useAuth();
+  const { profile, hotel } = useAuth();
   const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -534,7 +534,7 @@ export function ModuleAssignmentMatrix({
     [normalizedSelectedPermissions]
   );
 
-  // Only Hotel Admin or Super Admin accounts may assign or revoke Email Templates permissions
+  // Only Hotel Admin or Super Admin accounts may assign or revoke Email Templates & Morning Five permissions
   const canAssignEmailModule = Boolean(
     profile &&
       (profile.role === 'superAdmin' ||
@@ -542,15 +542,31 @@ export function ModuleAssignmentMatrix({
         (profile.role as string) === 'hotel_admin')
   );
 
+  const canAssignMorningFiveModule = Boolean(
+    profile &&
+      (profile.role === 'superAdmin' || isPrimaryHotelAdminUser(profile, hotel))
+  );
+
   const isEmailModulePermission = (permId: string) => {
     const norm = normalizePermissionToken(permId);
     return norm === 'view_email_templates' || norm === 'manage_email_templates';
+  };
+
+  const isMorningFiveModulePermission = (permId: string) => {
+    const norm = normalizePermissionToken(permId);
+    return (
+      norm === 'view_morning_five' ||
+      norm === 'view_financial_kpis' ||
+      norm === 'manage_expense_data' ||
+      norm === 'manage_review_integrations'
+    );
   };
 
   // Toggle all permissions for a specific module
   const toggleModule = (module: ModuleDefinition) => {
     if (disabled) return;
     if (module.id === 'email_templates' && !canAssignEmailModule) return;
+    if (module.id === 'morning_five' && !canAssignMorningFiveModule) return;
     const allModulePerms = normalizePermissionList([
       ...module.primaryPermissions,
       ...module.granularPermissions.map(p => p.id)
@@ -571,6 +587,7 @@ export function ModuleAssignmentMatrix({
   const togglePermission = (permId: Permission) => {
     if (disabled) return;
     if (isEmailModulePermission(permId) && !canAssignEmailModule) return;
+    if (isMorningFiveModulePermission(permId) && !canAssignMorningFiveModule) return;
     const normPerm = normalizePermissionToken(permId);
     if (selectedPermSet.has(normPerm)) {
       onChange(normalizedSelectedPermissions.filter(p => p !== normPerm));
@@ -660,7 +677,10 @@ export function ModuleAssignmentMatrix({
 
       case 'all':
         targetPerms = PMS_MODULES
-          .filter(m => canAssignEmailModule || m.id !== 'email_templates')
+          .filter(m =>
+            (canAssignEmailModule || m.id !== 'email_templates') &&
+            m.id !== 'morning_five'
+          )
           .flatMap(m => [
             ...m.primaryPermissions,
             ...m.granularPermissions.map(p => p.id)
@@ -668,9 +688,10 @@ export function ModuleAssignmentMatrix({
         break;
 
       case 'clear':
-        targetPerms = canAssignEmailModule
-          ? []
-          : normalizedSelectedPermissions.filter(isEmailModulePermission);
+        targetPerms = normalizedSelectedPermissions.filter(p =>
+          (!canAssignEmailModule && isEmailModulePermission(p)) ||
+          (!canAssignMorningFiveModule && isMorningFiveModulePermission(p))
+        );
         break;
     }
 
@@ -839,7 +860,9 @@ export function ModuleAssignmentMatrix({
       <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
         {filteredModules.map((module) => {
           const Icon = module.icon;
-          const isLockedModule = module.id === 'email_templates' && !canAssignEmailModule;
+          const isLockedModule =
+            (module.id === 'email_templates' && !canAssignEmailModule) ||
+            (module.id === 'morning_five' && !canAssignMorningFiveModule);
           const allModulePerms = normalizePermissionList([
             ...module.primaryPermissions,
             ...module.granularPermissions.map(p => p.id)
@@ -876,7 +899,9 @@ export function ModuleAssignmentMatrix({
                     )}
                     title={
                       isLockedModule
-                        ? "Only Hotel Administrators can assign or modify Email Templates access"
+                        ? module.id === 'morning_five'
+                          ? "Only the Primary Hotel Admin or Super Admin can assign Morning Five KPI access"
+                          : "Only Hotel Administrators can assign or modify Email Templates access"
                         : isFullyAssigned
                           ? "Revoke module access"
                           : "Grant module access"

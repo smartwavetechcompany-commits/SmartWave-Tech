@@ -7,7 +7,7 @@ import { Room, Reservation, FinanceRecord, Hotel, OperationType, RoomBlocking, O
 import { formatCurrency, cn } from '../utils';
 import { isModuleEnabled } from '../utils/plans';
 import { getRoomDisplayStatus } from '../utils/roomUtils';
-import { hasFinancialVisibility, canViewTotalRevenueCollected } from '../utils/permissions';
+import { hasFinancialVisibility, canViewTotalRevenueCollected, canAccessMorningFive } from '../utils/permissions';
 import { computeReservationTaxAwareDisplay } from '../utils/receiptStayReconciliation';
 import {
   reconcileFinanceRecords,
@@ -53,6 +53,7 @@ import { DateFilterControl, DateFilterValue, getDefaultDateFilter } from './Date
 import { computeOccupancyAnalytics } from '../utils/occupancyAnalytics';
 import { DashboardOccupancyPanel } from './DashboardOccupancyPanel';
 import { MorningFivePanel } from './MorningFivePanel';
+import { PermissionGuard } from './PermissionGuard';
 
 const getRecordDateString = (ts: any): string => {
   if (!ts) return '';
@@ -1069,20 +1070,22 @@ export function Dashboard() {
         </div>
       </header>
 
-      {/* The Morning Five Executive Daily KPIs (Read-Only, Fail-Closed Permissions) */}
-      {!(profile?.role === 'superAdmin' && !hotel?.id) && (
-        <MorningFivePanel
-          hotel={hotelWithCatalog || hotel}
-          rooms={rooms}
-          reservations={reservations}
-          ledgerEntries={validLedgerEntries}
-          blockings={blockings}
-          currency={currency}
-          exchangeRate={exchangeRate}
-          profile={profile}
-          customRoles={customRoles}
-          isLight={isLight}
-        />
+      {/* The Morning Five Executive Daily KPIs (Read-Only, Fail-Closed RBAC & Department Silo Guard) */}
+      {!(profile?.role === 'superAdmin' && !hotel?.id) && canAccessMorningFive(profile, customRoles, hotel) && (
+        <PermissionGuard moduleId="morning_five" permission="view_morning_five" fallback={null}>
+          <MorningFivePanel
+            hotel={hotelWithCatalog || hotel}
+            rooms={rooms}
+            reservations={reservations}
+            ledgerEntries={validLedgerEntries}
+            blockings={blockings}
+            currency={currency}
+            exchangeRate={exchangeRate}
+            profile={profile}
+            customRoles={customRoles}
+            isLight={isLight}
+          />
+        </PermissionGuard>
       )}
 
       {/* Occupancy Date Range Selector (Day, Month, Year, Custom Range) */}

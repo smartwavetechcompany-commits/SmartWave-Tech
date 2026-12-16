@@ -558,7 +558,7 @@ export const SYSTEM_ROLE_TEMPLATES: Record<string, { name: string; description: 
 export const BASE_ROLE_PERMISSIONS: Record<string, Permission[]> = {
   superAdmin: ALL_PERMISSIONS,
   hotelAdmin: ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected'].includes(p)),
-  admin: ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected'].includes(p)),
+  admin: ALL_PERMISSIONS.filter(p => !['access_super_admin', 'view_total_revenue_collected', 'view_morning_five', 'view_financial_kpis', 'manage_expense_data', 'manage_review_integrations'].includes(p)),
   manager: SYSTEM_ROLE_TEMPLATES.hotelManager.permissions.filter(p => ![
     'manage_staff', 'manage_roles', 'manage_roles_admin', 'manage_permissions_admin',
     'create_users', 'edit_users', 'delete_users', 'assign_roles',
@@ -850,8 +850,27 @@ export const hasPermission = (
   }
 
   // Hotel Admins automatically have full administrative access within their property except superAdmin portal
+  // and Morning Five when the hotelAdmin profile was created as a staff account with explicit/custom permissions.
   if (role === 'hotelAdmin' || role === 'hotel_admin') {
-    return permission !== 'access_super_admin';
+    if (
+      permission === 'view_morning_five' ||
+      permission === 'view_financial_kpis' ||
+      permission === 'manage_expense_data' ||
+      permission === 'manage_review_integrations'
+    ) {
+      const isCreatedSecondaryAdmin =
+        Boolean(profile.activationEmailSentBy) ||
+        Boolean(profile.activationToken) ||
+        Boolean(profile.activationLink) ||
+        Boolean(profile.customRoleId) ||
+        Array.isArray(profile.permissions);
+      if (!isCreatedSecondaryAdmin) {
+        return true;
+      }
+      // Fall through to explicit customRoleId / profile.permissions evaluation below
+    } else {
+      return permission !== 'access_super_admin';
+    }
   }
 
   const synonyms = SYNONYM_MAP[permission] || [permission];
@@ -1342,6 +1361,30 @@ export const canViewTotalRevenueCollected = (
   }
 
   return false;
+};
+
+/**
+ * Fail-closed gate for The Morning Five executive KPI panel.
+ * - Super Admins and the Primary Hotel Admin always have access.
+ * - All other staff (including secondary created admins, managers, GMs, custom roles)
+ *   must be allowed by Department Silos and explicitly hold `view_morning_five`.
+ */
+export const canAccessMorningFive = (
+  profile: any,
+  customRoles: any[] = [],
+  hotel?: { adminUIDs?: string[]; settings?: any } | null
+): boolean => {
+  if (!profile) return false;
+  if (profile.status === 'suspended' || profile.status === 'inactive') return false;
+  if (profile.role === 'guest' || profile.role === 'corporate') return false;
+  if (profile.role === 'superAdmin') return true;
+  if (isPrimaryHotelAdminUser(profile, hotel)) return true;
+
+  if (!isDepartmentModuleAllowed(profile, 'morning_five', hotel)) {
+    return false;
+  }
+
+  return hasPermission(profile, 'view_morning_five', customRoles);
 };
 
 

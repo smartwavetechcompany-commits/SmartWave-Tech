@@ -19,7 +19,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Area, AreaChart, ResponsiveContainer, Tooltip as RechartsTooltip } from 'recharts';
+import { Area, AreaChart, ResponsiveContainer, Tooltip as RechartsTooltip, YAxis } from 'recharts';
 import { toast } from 'sonner';
 import { collection, getDocs } from 'firebase/firestore';
 import { auth, db } from '../firebase';
@@ -38,7 +38,7 @@ import type {
   UsaliExpenseGroup,
 } from '../types';
 import { cn, exportToCSV, formatCurrency } from '../utils';
-import { hasPermission } from '../utils/permissions';
+import { canAccessMorningFive, hasPermission } from '../utils/permissions';
 import { exportTableToPDF } from '../utils/pdfExport';
 import { computeMorningFiveSnapshot } from '../modules/morningFive/morningFiveEngine';
 import type {
@@ -135,15 +135,27 @@ function MiniSparkline({
   if (chartData.length < 2) return null;
 
   return (
-    <div className="h-9 w-full mt-2">
-      <ResponsiveContainer width="100%" height="100%" minWidth={60} minHeight={34}>
-        <AreaChart data={chartData} margin={{ top: 2, right: 0, bottom: 0, left: 0 }}>
+    <div
+      data-sparkline="true"
+      className="m5-sparkline-wrap h-9 w-full mt-2 overflow-hidden relative"
+      style={{ height: 36, minHeight: 36, width: '100%' }}
+    >
+      <ResponsiveContainer
+        width="100%"
+        height={36}
+        minWidth={60}
+        minHeight={34}
+        debounce={50}
+        initialDimension={{ width: 180, height: 36 }}
+      >
+        <AreaChart data={chartData} margin={{ top: 4, right: 2, bottom: 2, left: 2 }}>
           <defs>
             <linearGradient id={`m5_grad_${dataKey}`} x1="0" y1="0" x2="0" y2="1">
               <stop offset="5%" stopColor={stroke} stopOpacity={0.28} />
               <stop offset="95%" stopColor={stroke} stopOpacity={0.0} />
             </linearGradient>
           </defs>
+          <YAxis hide domain={[0, (dataMax: number) => (dataMax > 0 ? dataMax * 1.1 : 1)]} />
           <RechartsTooltip
             cursor={{ stroke: '#3f3f46', strokeWidth: 1 }}
             content={({ active, payload }) => {
@@ -201,10 +213,10 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
   customRoles,
 }) => {
   const displayCurrency: 'NGN' | 'USD' = currency === 'USD' ? 'USD' : 'NGN';
-  const canViewMorningFive = hasPermission(profile, 'view_morning_five', customRoles);
-  const canViewFinancials = hasPermission(profile, 'view_financial_kpis', customRoles);
-  const canManageExpenses = hasPermission(profile, 'manage_expense_data', customRoles);
-  const canManageReviews = hasPermission(profile, 'manage_review_integrations', customRoles);
+  const canViewMorningFive = canAccessMorningFive(profile, customRoles, hotel);
+  const canViewFinancials = canViewMorningFive && hasPermission(profile, 'view_financial_kpis', customRoles);
+  const canManageExpenses = canViewMorningFive && hasPermission(profile, 'manage_expense_data', customRoles);
+  const canManageReviews = canViewMorningFive && hasPermission(profile, 'manage_review_integrations', customRoles);
 
   const [preset, setPreset] = useState<MorningFivePeriodPreset>('yesterday');
   const [customStart, setCustomStart] = useState<string>(() => {
@@ -1169,7 +1181,9 @@ export const MorningFivePanel: React.FC<MorningFivePanelProps> = ({
                 <div className="text-[11px] text-zinc-400 mt-1 font-mono tabular-nums">
                   {cur.adr !== null && cur.occupancyPct !== null
                     ? `ADR × ${cur.occupancyPct.toFixed(1)}% occ`
-                    : 'No available rooms / sales'}
+                    : cur.roomsAvailable > 0
+                      ? '0 paid room sales'
+                      : 'No available rooms'}
                 </div>
               </>
             ) : (
