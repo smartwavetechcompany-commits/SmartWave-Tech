@@ -814,10 +814,10 @@ service cloud.firestore {
         allow delete: if isStrictHotelAdminOf(hotelId);
       }
 
-      // Morning Five KPI Snapshots (Server/Admin read-only analytics cache; never exposed without permission)
+      // Morning Five KPI Snapshots (Server/Admin read-only analytics cache; fail closed on financial KPIs)
       match /kpiSnapshots/{snapId} {
-        allow read: if hasMorningFivePermission(hotelId, 'view_morning_five');
-        allow create, update: if isSuperAdmin() || isStrictHotelAdminOf(hotelId) || hasMorningFivePermission(hotelId, 'view_morning_five');
+        allow read: if hasMorningFivePermission(hotelId, 'view_financial_kpis');
+        allow create, update: if isSuperAdmin() || isStrictHotelAdminOf(hotelId) || hasMorningFivePermission(hotelId, 'view_financial_kpis');
         allow delete: if isSuperAdmin() || isStrictHotelAdminOf(hotelId);
       }
 

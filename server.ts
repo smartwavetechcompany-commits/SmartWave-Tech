@@ -86,6 +86,7 @@ import {
   normalizeHotelEmailEvent,
 } from "./src/modules/emailCustomization/server/templateRegistry.ts";
 import type { EmailRenderContext } from "./src/modules/emailCustomization/shared/types.ts";
+import { mountMorningFiveRoutes } from "./src/modules/morningFive/morningFiveRoutes.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -7012,6 +7013,11 @@ async function startServer() {
   mountLoyaltyRoutes(app, {
     requireAuth,
     dispatchLoyaltyNotification: dispatchServerLoyaltyNotification,
+  });
+
+  // Mount Read-Only Morning Five Daily KPI Analytics & Executive Digest Routes
+  mountMorningFiveRoutes(app, {
+    requireAuth,
   });
 
   // API routes FIRST

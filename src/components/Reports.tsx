@@ -3,7 +3,7 @@ import { collection, onSnapshot, query, where, orderBy } from 'firebase/firestor
 import { db } from '../firebase';
 import { database } from '../utils/database';
 import { useAuth } from '../contexts/AuthContext';
-import { UserProfile, Hotel, Room, RoomType, CorporateRate, FinanceRecord, CorporateAccount, Reservation, LedgerEntry, Guest } from '../types';
+import { UserProfile, Hotel, Room, RoomType, CorporateRate, FinanceRecord, CorporateAccount, Reservation, LedgerEntry, Guest, RoomBlocking, OooHistoryEntry } from '../types';
 import { 
   BarChart3, 
   PieChart, 
@@ -74,6 +74,8 @@ import { calculateGuestAccount, calculateReservationAccount } from '../utils/fin
 import { PostStaySurveys } from './PostStaySurveys';
 import { Sparkles } from 'lucide-react';
 import { Pagination } from './Pagination';
+import { computeMorningFiveSnapshot } from '../modules/morningFive/morningFiveEngine';
+import { computeOccupancyAnalytics } from '../utils/occupancyAnalytics';
 
 export function Reports() {
   const { hotel, profile, currency, exchangeRate, customRoles, theme } = useAuth();
@@ -84,7 +86,15 @@ export function Reports() {
     end: format(new Date(), 'yyyy-MM-dd')
   });
   
-  const [stats, setStats] = useState({
+  const [stats, setStats] = useState<{
+    occupancy: number | null;
+    revPar: number | null;
+    adr: number | null;
+    totalGuests: number;
+    corporateRevenue: number;
+    individualRevenue: number;
+    totalRevenue: number;
+  }>({
     occupancy: 0,
     revPar: 0,
     adr: 0,
@@ -109,6 +119,8 @@ export function Reports() {
   const [accounts, setAccounts] = useState<any[]>([]);
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [staff, setStaff] = useState<any[]>([]);
+  const [roomBlockings, setRoomBlockings] = useState<RoomBlocking[]>([]);
+  const [oooHistory, setOooHistory] = useState<OooHistoryEntry[]>([]);
   const [rawLedgerEntries, setRawLedgerEntries] = useState<LedgerEntry[]>([]);
   const [resLoaded, setResLoaded] = useState(false);
   const [ledgerLoaded, setLedgerLoaded] = useState(false);
@@ -285,6 +297,17 @@ export function Reports() {
     });
     unsubs.push(unsubStaff);
 
+    // Room blockings & durable OOO history for period-accurate available room-nights
+    const unsubBlockings = onSnapshot(collection(db, 'hotels', hotel.id, 'room_blockings'), (snap) => {
+      setRoomBlockings(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as RoomBlocking)));
+    }, () => {});
+    unsubs.push(unsubBlockings);
+
+    const unsubOoo = onSnapshot(collection(db, 'hotels', hotel.id, 'oooHistory'), (snap) => {
+      setOooHistory(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as OooHistoryEntry)));
+    }, () => {});
+    unsubs.push(unsubOoo);
+
     // Financial collections (restricted to authorized users)
     if (canViewFinances) {
       const unsubLedger = onSnapshot(collection(db, 'hotels', hotel.id, 'ledger'), (snap) => {
@@ -341,14 +364,7 @@ export function Reports() {
   useEffect(() => {
     const startDate = startOfDay(new Date(dateRange.start));
     const endDate = endOfDay(new Date(dateRange.end));
-
-    // Current occupancy from live rooms & actively checked-in reservations
-    const activeCheckedInRoomIds = new Set(
-      reservations.filter(r => r.status === 'checked_in' && r.roomId).map(r => r.roomId)
-    );
-    const totalRooms = rooms.length;
-    const occupiedRooms = rooms.filter(d => d.status === 'occupied' || activeCheckedInRoomIds.has(d.id)).length;
-    const currentOccupancy = totalRooms > 0 ? Math.round((occupiedRooms / totalRooms) * 100) : 0;
+    const activeHotel = hotelWithCatalog || hotel;
 
     // Filter live reconciled ledger entries by current date interval
     const filteredEntries = validLedgerEntries.filter(entry => {
@@ -399,49 +415,61 @@ export function Reports() {
     const chartData = Object.entries(dailyRevenue).map(([name, revenue]) => ({ name, revenue }));
     setRevenueData(chartData.length > 0 ? chartData : [{ name: 'No Data', revenue: 0 }]);
 
-    const roomRevenue = filteredEntries
-      .filter(e => e.category === 'room' && e.type === 'debit')
-      .reduce((acc, curr) => acc + curr.amount, 0);
+    // Period-accurate Occupancy %, ADR & RevPAR using shared read-only Morning Five analytics engine
+    // (night-of-stay accrual, OOO subtraction, complimentary exclusion, net of reservation tax snapshots)
+    const occAnalytics = computeOccupancyAnalytics(
+      rooms,
+      reservations,
+      {
+        mode: 'range',
+        day: dateRange.start,
+        month: 0,
+        year: new Date().getFullYear(),
+        startDate: dateRange.start,
+        endDate: dateRange.end,
+      },
+      {
+        roomBlockings,
+        oooHistory,
+        hotel: activeHotel,
+      }
+    );
+
+    const m5Period = activeHotel
+      ? computeMorningFiveSnapshot({
+          hotel: activeHotel,
+          rooms,
+          reservations,
+          ledgerEntries: validLedgerEntries,
+          roomBlockings,
+          oooHistory,
+          preset: 'custom',
+          startDate: dateRange.start,
+          endDate: dateRange.end,
+        })
+      : null;
+
+    const periodOccupancy = m5Period ? m5Period.current.occupancyPct : occAnalytics.exactOccupancyRate;
+    const periodAdr = m5Period ? m5Period.current.adr : null;
+    const periodRevPar = m5Period ? m5Period.current.revpar : null;
 
     setStats({
-      occupancy: currentOccupancy,
-      revPar: totalRooms > 0 ? roomRevenue / totalRooms : 0,
-      adr: occupiedRooms > 0 ? roomRevenue / occupiedRooms : 0,
+      occupancy: periodOccupancy,
+      revPar: periodRevPar,
+      adr: periodAdr,
       totalGuests: new Set(filteredEntries.map(e => e.reservationId).filter(Boolean)).size,
       corporateRevenue: corpRev,
       individualRevenue: indivRev,
       totalRevenue
     });
 
-    // Calculate occupancy trend over interval
-    const trend: { name: string; rate: number }[] = [];
-    let curr = new Date(startDate);
-    while (curr <= endDate) {
-      const dayStr = format(curr, 'MMM d');
-      const activeOnDay = reservations.filter(res => {
-        if (res.status === 'cancelled' || res.status === 'no_show') return false;
-        const checkIn = startOfDay(new Date(res.checkIn));
-        let checkOut = endOfDay(new Date(res.checkOut));
-        if (res.status === 'checked_in') {
-          const today = endOfDay(new Date());
-          if (today > checkOut) checkOut = today;
-        }
-        if (res.overstayNights && res.overstayNights > 0) {
-          const extended = endOfDay(addDays(new Date(res.checkOut), res.overstayNights));
-          if (extended > checkOut) checkOut = extended;
-        }
-        return curr >= checkIn && curr <= checkOut;
-      }).length;
-      
-      trend.push({
-        name: dayStr,
-        rate: totalRooms > 0 ? Math.round((activeOnDay / totalRooms) * 100) : 0
-      });
-      
-      curr.setDate(curr.getDate() + 1);
-    }
-    setOccupancyData(trend);
-  }, [validLedgerEntries, rooms, reservations, dateRange]);
+    setOccupancyData(
+      occAnalytics.dailyPoints.map((pt) => ({
+        name: pt.label,
+        rate: pt.occupancyRate,
+      }))
+    );
+  }, [validLedgerEntries, rooms, reservations, roomBlockings, oooHistory, hotelWithCatalog, hotel, dateRange]);
 
   const getReportHeaders = (type: string): string[] => {
     const headers = (() => {
@@ -489,33 +517,29 @@ export function Reports() {
 
     switch (type) {
       case 'occupancy': {
-        const data: any[] = [];
-        let curr = new Date(startDate);
-        while (curr <= endDate) {
-          const dayStr = format(curr, 'yyyy-MM-dd');
-          const occupied = reservations.filter(res => {
-            if (res.status === 'cancelled' || res.status === 'no_show') return false;
-            const checkIn = startOfDay(new Date(res.checkIn));
-            let checkOut = endOfDay(new Date(res.checkOut));
-            if (res.status === 'checked_in') {
-              const today = endOfDay(new Date());
-              if (today > checkOut) checkOut = today;
-            }
-            if (res.overstayNights && res.overstayNights > 0) {
-              const extended = endOfDay(addDays(new Date(res.checkOut), res.overstayNights));
-              if (extended > checkOut) checkOut = extended;
-            }
-            return curr >= checkIn && curr <= checkOut && (res.status === 'checked_in' || res.status === 'checked_out');
-          }).length;
-          data.push({
-            Date: dayStr,
-            'Total Rooms': rooms.length,
-            Occupied: occupied,
-            'Occupancy %': rooms.length > 0 ? `${Math.round((occupied / rooms.length) * 100)}%` : '0%'
-          });
-          curr = addDays(curr, 1);
-        }
-        return data;
+        const occAnalytics = computeOccupancyAnalytics(
+          rooms,
+          reservations,
+          {
+            mode: 'range',
+            day: dateRange.start,
+            month: 0,
+            year: new Date().getFullYear(),
+            startDate: dateRange.start,
+            endDate: dateRange.end,
+          },
+          {
+            roomBlockings,
+            oooHistory,
+            hotel: hotelWithCatalog || hotel,
+          }
+        );
+        return occAnalytics.dailyPoints.map((pt) => ({
+          Date: pt.dateKey,
+          'Total Rooms': pt.totalRooms,
+          Occupied: pt.occupiedRooms,
+          'Occupancy %': pt.totalRooms > 0 ? `${pt.occupancyRate.toFixed(1)}%` : '-',
+        }));
       }
       case 'inhouse': {
         return reservations
@@ -934,28 +958,45 @@ export function Reports() {
           });
       }
       case 'occupancy_ratio': {
-        const activeCheckedInRoomIds = new Set(
-          reservations.filter(r => r.status === 'checked_in' && r.roomId).map(r => r.roomId)
-        );
         const distinctRoomTypes = Array.from(new Set(rooms.map(r => r.type).filter(Boolean)));
+        const activeHotel = hotelWithCatalog || hotel;
         return distinctRoomTypes.map(typeName => {
           const typeRooms = rooms.filter(r => r.type === typeName);
-          const typeTotal = typeRooms.length;
-          const occupiedCount = typeRooms.filter(r => r.status === 'occupied' || activeCheckedInRoomIds.has(r.id)).length;
-          const ratio = typeTotal > 0 ? `${Math.round((occupiedCount / typeTotal) * 100)}%` : '0%';
-          
-          const typeResIds = new Set(reservations.filter(r => typeRooms.some(tr => tr.id === r.roomId)).map(r => r.id));
-          const typeEntries = ledgerEntries.filter(e => e.reservationId && typeResIds.has(e.reservationId) && e.category === 'room' && e.type === 'debit');
-          const roomRev = typeEntries.reduce((acc, e) => acc + e.amount, 0);
-
+          const typeRoomIds = new Set(typeRooms.map(r => r.id));
+          if (activeHotel) {
+            const typeRes = reservations.filter(r => r.roomId && typeRoomIds.has(r.roomId));
+            const typeResIds = new Set(typeRes.map(r => r.id));
+            const typeLedger = validLedgerEntries.filter(e => e.reservationId && typeResIds.has(e.reservationId));
+            const typeSnap = computeMorningFiveSnapshot({
+              hotel: activeHotel,
+              rooms: typeRooms,
+              reservations: typeRes,
+              ledgerEntries: typeLedger,
+              roomBlockings,
+              oooHistory,
+              preset: 'custom',
+              startDate: dateRange.start,
+              endDate: dateRange.end,
+            });
+            const c = typeSnap.current;
+            return {
+              'Room Type': typeName,
+              'Total Rooms': c.roomsAvailable,
+              'Occupied Rooms': c.roomsSold,
+              'Occupancy %': c.occupancyPct !== null ? `${c.occupancyPct.toFixed(1)}%` : '-',
+              'Room Revenue': round2(c.netRoomRevenue),
+              ADR: c.adr !== null ? round2(c.adr) : 0,
+              RevPAR: c.revpar !== null ? round2(c.revpar) : 0,
+            };
+          }
           return {
             'Room Type': typeName,
-            'Total Rooms': typeTotal,
-            'Occupied Rooms': occupiedCount,
-            'Occupancy %': ratio,
-            'Room Revenue': round2(roomRev),
-            ADR: occupiedCount > 0 ? round2(roomRev / occupiedCount) : 0,
-            RevPAR: typeTotal > 0 ? round2(roomRev / typeTotal) : 0
+            'Total Rooms': typeRooms.length,
+            'Occupied Rooms': 0,
+            'Occupancy %': '-',
+            'Room Revenue': 0,
+            ADR: 0,
+            RevPAR: 0,
           };
         });
       }
@@ -1013,9 +1054,9 @@ export function Reports() {
       }
       case 'overview': {
         return [
-          { 'Performance Metric': 'Occupancy Rate', 'Current Value': `${stats.occupancy}%`, 'Metric Description': 'Occupied rooms vs total rooms in selected period' },
-          { 'Performance Metric': 'RevPAR', 'Current Value': formatForExport(stats.revPar), 'Metric Description': 'Revenue Per Available Room' },
-          { 'Performance Metric': 'ADR', 'Current Value': formatForExport(stats.adr), 'Metric Description': 'Average Daily Rate per occupied room' },
+          { 'Performance Metric': 'Occupancy Rate', 'Current Value': stats.occupancy !== null ? `${stats.occupancy.toFixed(1)}%` : '-', 'Metric Description': 'Paid room-nights sold vs available room-nights (net of OOO & comps)' },
+          { 'Performance Metric': 'RevPAR', 'Current Value': stats.revPar !== null ? formatForExport(stats.revPar) : '-', 'Metric Description': 'Net Room Revenue Per Available Room' },
+          { 'Performance Metric': 'ADR', 'Current Value': stats.adr !== null ? formatForExport(stats.adr) : '-', 'Metric Description': 'Average Daily Rate (Net Room Revenue / Paid Rooms Sold)' },
           { 'Performance Metric': 'Total Guests', 'Current Value': `${stats.totalGuests}`, 'Metric Description': 'Total unique guests with recorded reservations' },
           { 'Performance Metric': 'Total Operating Revenue', 'Current Value': formatForExport(stats.totalRevenue), 'Metric Description': 'Combined gross billing and posted charges' },
           { 'Performance Metric': 'Corporate Revenue', 'Current Value': formatForExport(stats.corporateRevenue), 'Metric Description': 'Revenue billed under corporate accounts' },
@@ -1356,7 +1397,9 @@ export function Reports() {
               <Bed size={16} />
             </div>
           </div>
-          <div className="text-xl font-bold text-zinc-50 mb-0.5">{stats.occupancy}%</div>
+          <div className="text-xl font-bold text-zinc-50 mb-0.5 font-mono tabular-nums">
+            {stats.occupancy !== null ? `${stats.occupancy.toFixed(1)}%` : '-'}
+          </div>
           <div className="text-[9px] font-bold text-zinc-500 uppercase tracking-widest">Occupancy Rate</div>
         </div>
         {canViewFinances && (
@@ -1367,7 +1410,9 @@ export function Reports() {
                   <TrendingUp size={16} />
                 </div>
               </div>
-              <div className="text-xl font-bold text-zinc-50 mb-0.5">{formatCurrency(stats.revPar, currency, exchangeRate)}</div>
+              <div className="text-xl font-bold text-zinc-50 mb-0.5 font-mono tabular-nums">
+                {stats.revPar !== null ? formatCurrency(stats.revPar, currency, exchangeRate) : '-'}
+              </div>
               <div className="text-[9px] font-bold text-zinc-500 uppercase tracking-widest">RevPAR</div>
             </div>
             <div className="bg-zinc-900 border border-zinc-800 p-4 rounded-xl">
@@ -1376,7 +1421,9 @@ export function Reports() {
                   <TrendingUp size={16} />
                 </div>
               </div>
-              <div className="text-xl font-bold text-zinc-50 mb-0.5">{formatCurrency(stats.adr, currency, exchangeRate)}</div>
+              <div className="text-xl font-bold text-zinc-50 mb-0.5 font-mono tabular-nums">
+                {stats.adr !== null ? formatCurrency(stats.adr, currency, exchangeRate) : '-'}
+              </div>
               <div className="text-[9px] font-bold text-zinc-500 uppercase tracking-widest">ADR</div>
             </div>
           </>

@@ -11,8 +11,13 @@ import {
   startOfYear,
   subDays,
 } from 'date-fns';
-import { Reservation, Room } from '../types';
+import { Hotel, OooHistoryEntry, Reservation, Room, RoomBlocking } from '../types';
 import { DateFilterValue } from '../components/DateFilterControl';
+import {
+  buildOooRoomsByDate,
+  isComplimentaryOrHouseUse,
+  resolveCurrentBusinessDate,
+} from '../modules/morningFive/morningFiveEngine';
 
 export type OccupancyGranularity = 'daily' | 'monthly' | 'yearly';
 
@@ -146,6 +151,9 @@ function parseReservationsForOccupancy(reservations: Reservation[], rooms: Room[
           ? `num:${res.roomNumber}`
           : `res:${res.id}`;
 
+    const isComp = isComplimentaryOrHouseUse(res);
+    if (isComp) continue;
+
     parsed.push({
       reservationId: res.id,
       roomKey,
@@ -261,7 +269,12 @@ export function resolveOccupancyDateBounds(
 export function computeOccupancyAnalytics(
   rooms: Room[],
   reservations: Reservation[],
-  filter: DateFilterValue
+  filter: DateFilterValue,
+  options?: {
+    roomBlockings?: RoomBlocking[];
+    oooHistory?: OooHistoryEntry[];
+    hotel?: Hotel | null;
+  }
 ): OccupancyPeriodSummary {
   const totalRooms = rooms.length;
   const todayStart = startOfDay(new Date());
@@ -277,8 +290,34 @@ export function computeOccupancyAnalytics(
   const evalEnd = startOfDay(endDate);
   const totalSpanDays = Math.min(MAX_RANGE_DAYS, Math.max(1, differenceInCalendarDays(evalEnd, evalStart) + 1));
 
+  // Build durable per-night OOO room map across all evaluated days (plus 7d single-day context)
+  const oooDates: string[] = [];
+  const startMs = evalStart.getTime();
+  for (let i = 0; i < totalSpanDays; i++) {
+    oooDates.push(format(new Date(startMs + i * DAY_MS), 'yyyy-MM-dd'));
+  }
+  if (isSingleDay) {
+    const contextStart = subDays(evalStart, 3);
+    for (let idx = 0; idx < 7; idx++) {
+      const dk = format(addDays(contextStart, idx), 'yyyy-MM-dd');
+      if (!oooDates.includes(dk)) oooDates.push(dk);
+    }
+    oooDates.sort();
+  }
+
+  const { businessDate: todayBiz } = resolveCurrentBusinessDate(options?.hotel);
+  const oooByDate = buildOooRoomsByDate(
+    rooms,
+    options?.roomBlockings || [],
+    options?.oooHistory || [],
+    todayBiz
+  );
+
   const buildDayPoint = (d: Date, includeStays: boolean): DailyOccupancyPoint => {
     const dayMs = d.getTime();
+    const dateKey = format(d, 'yyyy-MM-dd');
+    const oooCount = oooByDate.get(dateKey)?.size || 0;
+    const availDay = Math.max(0, totalRooms - oooCount);
     const occupiedSet = new Set<string>();
     const reservedSet = new Set<string>();
     const dayStays: DailyOccupancyPoint['stays'] = [];
@@ -320,21 +359,21 @@ export function computeOccupancyAnalytics(
     // Remove rooms from reservedSet that are already counted in occupiedSet
     occupiedSet.forEach(k => reservedSet.delete(k));
 
-    const occupiedRooms = totalRooms > 0 ? Math.min(totalRooms, occupiedSet.size) : occupiedSet.size;
+    const occupiedRooms = occupiedSet.size;
     const reservedRooms =
-      totalRooms > 0 ? Math.min(Math.max(0, totalRooms - occupiedRooms), reservedSet.size) : reservedSet.size;
+      availDay > 0 ? Math.min(Math.max(0, availDay - occupiedRooms), reservedSet.size) : reservedSet.size;
 
-    const occupancyRate = totalRooms > 0 ? Number(((occupiedRooms / totalRooms) * 100).toFixed(1)) : 0;
+    const occupancyRate = availDay > 0 ? Number(((occupiedRooms / availDay) * 100).toFixed(1)) : 0;
     const projectedRate =
-      totalRooms > 0 ? Number((((occupiedRooms + reservedRooms) / totalRooms) * 100).toFixed(1)) : 0;
+      availDay > 0 ? Number((((occupiedRooms + reservedRooms) / availDay) * 100).toFixed(1)) : 0;
 
     return {
-      dateKey: format(d, 'yyyy-MM-dd'),
+      dateKey,
       label: totalSpanDays <= 31 ? format(d, 'MMM d') : format(d, 'MMM d, yy'),
       fullLabel: format(d, 'EEE, MMM d, yyyy'),
       occupiedRooms,
       reservedRooms,
-      totalRooms,
+      totalRooms: availDay,
       occupancyRate,
       projectedRate,
       stays: dayStays,
@@ -378,7 +417,6 @@ export function computeOccupancyAnalytics(
   let peakRate = -1;
   let peakLabel = '—';
 
-  const startMs = evalStart.getTime();
   for (let i = 0; i < totalSpanDays; i++) {
     const d = new Date(startMs + i * DAY_MS);
     const point = buildDayPoint(d, isSingleDay);
@@ -386,7 +424,7 @@ export function computeOccupancyAnalytics(
 
     occupiedRoomNights += point.occupiedRooms;
     reservedRoomNights += point.reservedRooms;
-    availableRoomNights += totalRooms;
+    availableRoomNights += point.totalRooms;
 
     if (point.occupancyRate > peakRate) {
       peakRate = point.occupancyRate;
@@ -401,7 +439,7 @@ export function computeOccupancyAnalytics(
       existingMonth.daysCount += 1;
       existingMonth.occupiedRoomNights += point.occupiedRooms;
       existingMonth.reservedRoomNights += point.reservedRooms;
-      existingMonth.availableRoomNights += totalRooms;
+      existingMonth.availableRoomNights += point.totalRooms;
       if (point.occupancyRate > existingMonth.peakOccupancyRate) {
         existingMonth.peakOccupancyRate = point.occupancyRate;
       }
@@ -415,7 +453,7 @@ export function computeOccupancyAnalytics(
         daysCount: 1,
         occupiedRoomNights: point.occupiedRooms,
         reservedRoomNights: point.reservedRooms,
-        availableRoomNights: totalRooms,
+        availableRoomNights: point.totalRooms,
         peakOccupancyRate: point.occupancyRate,
       });
     }
@@ -426,7 +464,7 @@ export function computeOccupancyAnalytics(
       existingYear.daysCount += 1;
       existingYear.occupiedRoomNights += point.occupiedRooms;
       existingYear.reservedRoomNights += point.reservedRooms;
-      existingYear.availableRoomNights += totalRooms;
+      existingYear.availableRoomNights += point.totalRooms;
       if (point.occupancyRate > existingYear.peakOccupancyRate) {
         existingYear.peakOccupancyRate = point.occupancyRate;
       }
@@ -439,7 +477,7 @@ export function computeOccupancyAnalytics(
         daysCount: 1,
         occupiedRoomNights: point.occupiedRooms,
         reservedRoomNights: point.reservedRooms,
-        availableRoomNights: totalRooms,
+        availableRoomNights: point.totalRooms,
         peakOccupancyRate: point.occupancyRate,
       });
     }
@@ -504,10 +542,10 @@ export function computeOccupancyAnalytics(
 
   const exactOccupancyRate =
     availableRoomNights > 0 ? Number(((occupiedRoomNights / availableRoomNights) * 100).toFixed(1)) : 0;
-  const occupancyRate = Math.round(exactOccupancyRate);
+  const occupancyRate = exactOccupancyRate;
   const projectedRate =
     availableRoomNights > 0
-      ? Math.round(((occupiedRoomNights + reservedRoomNights) / availableRoomNights) * 100)
+      ? Number((((occupiedRoomNights + reservedRoomNights) / availableRoomNights) * 100).toFixed(1))
       : 0;
   const avgOccupiedRooms = totalSpanDays > 0 ? Number((occupiedRoomNights / totalSpanDays).toFixed(1)) : 0;
 

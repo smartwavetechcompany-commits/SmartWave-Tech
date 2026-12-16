@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { collection, collectionGroup, onSnapshot, query, where, limit, orderBy } from 'firebase/firestore';
 import { db, handleFirestoreError } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
-import { Room, Reservation, FinanceRecord, Hotel, OperationType, RoomBlocking, OutstandingDebt, LedgerEntry, RoomType, CorporateRate } from '../types';
+import { Room, Reservation, FinanceRecord, Hotel, OperationType, RoomBlocking, OutstandingDebt, LedgerEntry, RoomType, CorporateRate, OooHistoryEntry } from '../types';
 import { formatCurrency, cn } from '../utils';
 import { isModuleEnabled } from '../utils/plans';
 import { getRoomDisplayStatus } from '../utils/roomUtils';
@@ -52,6 +52,7 @@ import { GlobalErrorBoundary } from './GlobalErrorBoundary';
 import { DateFilterControl, DateFilterValue, getDefaultDateFilter } from './DateFilterControl';
 import { computeOccupancyAnalytics } from '../utils/occupancyAnalytics';
 import { DashboardOccupancyPanel } from './DashboardOccupancyPanel';
+import { MorningFivePanel } from './MorningFivePanel';
 
 const getRecordDateString = (ts: any): string => {
   if (!ts) return '';
@@ -205,6 +206,7 @@ export function Dashboard() {
     return [];
   });
   const [blockings, setBlockings] = useState<RoomBlocking[]>(() => cachedData?.blockings || []);
+  const [oooHistory, setOooHistory] = useState<OooHistoryEntry[]>([]);
   const [debts, setDebts] = useState<OutstandingDebt[]>(() => cachedData?.debts || []);
   const [finance, setFinance] = useState<FinanceRecord[]>(() => cachedData?.finance || []);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>(() => cachedData?.ledgerEntries || []);
@@ -229,7 +231,10 @@ export function Dashboard() {
 
   const [loading, setLoading] = useState(() => !cachedData);
   const [refreshing, setRefreshing] = useState(false);
-  const [occupancyFilter, setOccupancyFilter] = useState<DateFilterValue>(() => getDefaultDateFilter());
+  const [occupancyFilter, setOccupancyFilter] = useState<DateFilterValue>(() => ({
+    ...getDefaultDateFilter(),
+    mode: 'month',
+  }));
 
   const validLedgerEntries = useMemo(() => {
     return reconcileLedgerEntries(ledgerEntries, reservations, resLoaded);
@@ -289,6 +294,7 @@ export function Dashboard() {
     let unsubRooms = () => {};
     let unsubRes = () => {};
     let unsubBlockings = () => {};
+    let unsubOooHistory = () => {};
     let unsubDebts = () => {};
     let unsubFinance = () => {};
     let unsubLedger = () => {};
@@ -334,6 +340,11 @@ export function Dashboard() {
       // Live listener for room blockings
       unsubBlockings = onSnapshot(collection(db, 'hotels', hotel.id, 'room_blockings'), (snap) => {
         setBlockings(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as RoomBlocking)));
+      }, () => {});
+
+      // Live listener for durable OOO history
+      unsubOooHistory = onSnapshot(collection(db, 'hotels', hotel.id, 'oooHistory'), (snap) => {
+        setOooHistory(snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as OooHistoryEntry)));
       }, () => {});
 
       // Live listener for outstanding debts across the property (AR / Guest Debtors)
@@ -388,6 +399,7 @@ export function Dashboard() {
       unsubRooms();
       unsubRes();
       unsubBlockings();
+      unsubOooHistory();
       unsubDebts();
       unsubFinance();
       unsubLedger();
@@ -444,21 +456,40 @@ export function Dashboard() {
     return rooms.filter(r => inHouseReservations.some(res => res.roomId === r.id)).length;
   }, [rooms, inHouseReservations]);
 
-  const occupancyRate = rooms.length > 0 ? Math.round((occupiedRoomsCount / rooms.length) * 100) : 0;
+  const liveOooRoomsCount = useMemo(() => {
+    return rooms.filter(r => {
+      if (inHouseReservations.some(res => res.roomId === r.id)) return false;
+      const st = getRoomDisplayStatus(r, activeReservations, blockings);
+      return st === 'out_of_order' || st === 'out_of_service' || st === 'maintenance';
+    }).length;
+  }, [rooms, inHouseReservations, activeReservations, blockings]);
 
-  // Read-only date-range occupancy analytics (Daily, Monthly, Yearly, Custom Range)
+  const liveAvailableRoomsCount = Math.max(0, rooms.length - liveOooRoomsCount);
+  const occupancyRate =
+    liveAvailableRoomsCount > 0
+      ? Number(((occupiedRoomsCount / liveAvailableRoomsCount) * 100).toFixed(1))
+      : 0;
+
+  // Read-only date-range occupancy analytics (Daily, Monthly, Yearly, Custom Range) net of OOO/comps
   const occupancyAnalytics = useMemo(
-    () => computeOccupancyAnalytics(rooms, reservations, occupancyFilter),
-    [rooms, reservations, occupancyFilter]
+    () =>
+      computeOccupancyAnalytics(rooms, reservations, occupancyFilter, {
+        roomBlockings: blockings,
+        oooHistory,
+        hotel: hotelWithCatalog || hotel,
+      }),
+    [rooms, reservations, occupancyFilter, blockings, oooHistory, hotelWithCatalog, hotel]
   );
 
   const isOccupancyFiltered = occupancyFilter.mode !== 'all';
-  const displayedOccupancyRate = isOccupancyFiltered ? occupancyAnalytics.occupancyRate : occupancyRate;
+  const displayedOccupancyRate = isOccupancyFiltered
+    ? occupancyAnalytics.exactOccupancyRate
+    : occupancyRate;
   const displayedOccupancySubtitle = isOccupancyFiltered
     ? occupancyFilter.mode === 'day'
-      ? `${occupancyAnalytics.occupiedRoomNights} of ${rooms.length} rooms • ${occupancyAnalytics.periodLabel}`
-      : `Avg ${occupancyAnalytics.avgOccupiedRooms} of ${rooms.length}/day • ${occupancyAnalytics.periodLabel}`
-    : `${occupiedRoomsCount} of ${rooms.length} rooms occupied`;
+      ? `${occupancyAnalytics.occupiedRoomNights} of ${occupancyAnalytics.availableRoomNights} avail • ${occupancyAnalytics.periodLabel}`
+      : `Avg ${occupancyAnalytics.avgOccupiedRooms} of ${occupancyAnalytics.totalRooms}/day • ${occupancyAnalytics.periodLabel}`
+    : `${occupiedRoomsCount} of ${liveAvailableRoomsCount} avail (${liveOooRoomsCount} OOO)`;
 
   // Dirty rooms: vacant rooms that need cleaning
   const dirtyRoomsCount = useMemo(() => {
@@ -736,7 +767,7 @@ export function Dashboard() {
           { 
             label: isOccupancyFiltered ? 'Occupancy (Filtered)' : 'Occupancy', 
             subtitle: displayedOccupancySubtitle,
-            value: `${displayedOccupancyRate}%`, 
+            value: `${Number(displayedOccupancyRate).toFixed(1)}%`, 
             icon: BedDouble, 
             color: 'text-blue-500' 
           },
@@ -809,7 +840,7 @@ export function Dashboard() {
           { 
             label: isOccupancyFiltered ? 'Occupancy (Filtered)' : 'Occupancy', 
             subtitle: displayedOccupancySubtitle,
-            value: `${displayedOccupancyRate}%`, 
+            value: `${Number(displayedOccupancyRate).toFixed(1)}%`, 
             icon: BedDouble, 
             color: 'text-blue-500' 
           },
@@ -1037,6 +1068,22 @@ export function Dashboard() {
           </button>
         </div>
       </header>
+
+      {/* The Morning Five Executive Daily KPIs (Read-Only, Fail-Closed Permissions) */}
+      {!(profile?.role === 'superAdmin' && !hotel?.id) && (
+        <MorningFivePanel
+          hotel={hotelWithCatalog || hotel}
+          rooms={rooms}
+          reservations={reservations}
+          ledgerEntries={validLedgerEntries}
+          blockings={blockings}
+          currency={currency}
+          exchangeRate={exchangeRate}
+          profile={profile}
+          customRoles={customRoles}
+          isLight={isLight}
+        />
+      )}
 
       {/* Occupancy Date Range Selector (Day, Month, Year, Custom Range) */}
       {!(profile?.role === 'superAdmin' && !hotel?.id) && (
